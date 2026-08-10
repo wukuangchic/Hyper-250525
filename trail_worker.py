@@ -109,6 +109,7 @@ GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("5")
 GRID_P7_MIN_ACTIVE_PER_SIDE = 5
 GRID_P7_MIN_ORDER_AGE_SECONDS = 10 * 60
 GRID_P9_WITHDRAWABLE_THRESHOLD = Decimal("1")
+GRID_P3_P9_DEFERRED_STATUS = "p3_p9_deferred"
 GRID_P10_MARGIN_ADEQUACY_THRESHOLD = Decimal("1.1")
 GRID_P10_REQUIRED_ACTION_HEADROOM = 3
 GRID_P3_MAX_RESTORES_PER_RUN = 10
@@ -7730,6 +7731,72 @@ def lifecycle_submit_order(
                 order["p8_reaccumulate_price"] = decimal_to_plain(price)
                 order["p8_reaccumulate_value"] = decimal_to_plain(size * price)
                 return GRID_P8_REACCUMULATE_STATUS
+        p3_p9_projection = None
+        if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3:
+            account_key = lifecycle_row_account_key(
+                row,
+                str(row.get("network") or "mainnet"),
+                str(row.get("account") or ""),
+            )
+            projected_by_account = cache.setdefault(
+                "lifecycle_p3_projected_withdrawable_by_account", {}
+            )
+            p3_withdrawable = decimal_or_none(projected_by_account.get(account_key))
+            p3_p9_projection = lifecycle_p3_p9_projection(
+                cache.get("grid_rows") or [row],
+                str(row.get("network") or "mainnet"),
+                account_key[1],
+                row,
+                order,
+                current_mid,
+                p3_withdrawable,
+            )
+            if p3_p9_projection is not None and p3_p9_projection["self_cancel"]:
+                order["p3_p9_deferred_at"] = now
+                order["p3_p9_candidate_score"] = decimal_to_plain(
+                    p3_p9_projection["candidate_score"]
+                )
+                order["p3_p9_candidate_margin"] = decimal_to_plain(
+                    p3_p9_projection["candidate_margin"]
+                )
+                order["p3_p9_projected_withdrawable"] = decimal_to_plain(
+                    p3_p9_projection["projected_withdrawable"]
+                )
+                competing_score = p3_p9_projection.get("competing_score")
+                order["p3_p9_competing_score"] = (
+                    decimal_to_plain(competing_score)
+                    if competing_score is not None
+                    else None
+                )
+                audit_grid_action(
+                    "grid_p3_p9_self_cancel_deferred",
+                    coin=coin,
+                    grid_id=row.get("id"),
+                    economic_chain_id=economic_chain_id(row, order),
+                    p3_queue_seq=order.get("p3_queue_seq"),
+                    price=decimal_to_plain(price),
+                    size=decimal_to_plain(order.get("size")),
+                    current_mid=decimal_to_plain(current_mid),
+                    current_withdrawable=decimal_to_plain(p3_withdrawable),
+                    projected_withdrawable=decimal_to_plain(
+                        p3_p9_projection["projected_withdrawable"]
+                    ),
+                    candidate_score=decimal_to_plain(
+                        p3_p9_projection["candidate_score"]
+                    ),
+                    candidate_margin=decimal_to_plain(
+                        p3_p9_projection["candidate_margin"]
+                    ),
+                    candidate_deviation_rate=decimal_to_plain(
+                        p3_p9_projection["candidate_deviation_rate"]
+                    ),
+                    competing_score=(
+                        decimal_to_plain(competing_score)
+                        if competing_score is not None
+                        else None
+                    ),
+                )
+                return GRID_P3_P9_DEFERRED_STATUS
         try:
             oid, state, submit_status = submit_grid_child_order(
                 exchange,
@@ -7776,6 +7843,10 @@ def lifecycle_submit_order(
                     "sz": filled.get("totalSz", filled.get("sz", order.get("size"))),
                     "time": now * 1000,
                 }
+        if p3_p9_projection is not None:
+            projected_by_account[account_key] = p3_p9_projection[
+                "projected_withdrawable"
+            ]
         return "submitted"
     return defer("ALO outward search exhausted")
 
@@ -8073,6 +8144,67 @@ def lifecycle_p9_order_score(
     estimated_margin = price * size / leverage
     deviation_rate = abs(mid - price) / mid
     return estimated_margin * deviation_rate, estimated_margin, deviation_rate
+
+
+def lifecycle_p3_p9_projection(
+    rows: list[dict[str, Any]],
+    network: str,
+    account: str,
+    row: dict[str, Any],
+    entry: dict[str, Any],
+    current_mid: Decimal,
+    withdrawable: Decimal | None,
+) -> dict[str, Decimal | bool | None] | None:
+    """Predict whether a newly restored P3 order would be P9's immediate victim."""
+    if (
+        withdrawable is None
+        or withdrawable <= 0
+        or bool(entry.get("reduce_only"))
+    ):
+        return None
+    protected = grid_order_is_never_cancel(entry)
+    scoring_row = dict(row)
+    scoring_row["lifecycle_mid"] = decimal_to_plain(current_mid)
+    score_parts = lifecycle_p9_order_score(scoring_row, entry)
+    if score_parts is None:
+        return None
+    candidate_score, candidate_margin, candidate_deviation_rate = score_parts
+    projected_withdrawable = withdrawable - candidate_margin
+    if projected_withdrawable >= GRID_P9_WITHDRAWABLE_THRESHOLD:
+        return {
+            "self_cancel": False,
+            "candidate_score": candidate_score,
+            "candidate_margin": candidate_margin,
+            "candidate_deviation_rate": candidate_deviation_rate,
+            "projected_withdrawable": projected_withdrawable,
+            "competing_score": None,
+        }
+    competing = lifecycle_p9_candidate(rows, network, account)
+    competing_score = competing[2] if competing is not None else None
+    competing_key = (
+        (competing[2], competing[3], competing[4])
+        if competing is not None
+        else None
+    )
+    candidate_key = (
+        candidate_score,
+        candidate_margin,
+        candidate_deviation_rate,
+    )
+    return {
+        # P9 keeps the existing older order on an exact score tie because its
+        # final tie-breaker prefers the smaller OID.  Defer only when the new
+        # P3 order would rank strictly worse, or when no other candidate exists.
+        "self_cancel": (
+            not protected
+            and (competing_key is None or candidate_key > competing_key)
+        ),
+        "candidate_score": candidate_score,
+        "candidate_margin": candidate_margin,
+        "candidate_deviation_rate": candidate_deviation_rate,
+        "projected_withdrawable": projected_withdrawable,
+        "competing_score": competing_score,
+    }
 
 
 def lifecycle_p9_candidate(
@@ -10746,6 +10878,17 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         changed = changed or phase_changed
 
     elif phase == GRID_LIFECYCLE_PHASE_P3:
+        account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
+        projected_by_account = cache.setdefault(
+            "lifecycle_p3_projected_withdrawable_by_account", {}
+        )
+        previous_projected = decimal_or_none(projected_by_account.get(account_key))
+        if ctx["withdrawable"] is not None:
+            projected_by_account[account_key] = (
+                min(previous_projected, ctx["withdrawable"])
+                if previous_projected is not None
+                else ctx["withdrawable"]
+            )
         if "lifecycle_p3_restore_budget" not in cache:
             cache["lifecycle_p3_restore_budget"] = lifecycle_p3_restore_budget(ctx["withdrawable"])
         restore_budget = int(cache.get("lifecycle_p3_restore_budget") or 0)
@@ -10782,7 +10925,20 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     allow_non_reduce_only_fallback=True,
                 )
                 changed = True
-                if result == "submitted":
+                if result == GRID_P3_P9_DEFERRED_STATUS:
+                    cache["lifecycle_p3_restore_attempts"] = max(
+                        0,
+                        int(cache.get("lifecycle_p3_restore_attempts") or 0) - 1,
+                    )
+                    entry.pop("p3_queue_seq", None)
+                    lifecycle_assign_p3_queue_seq(entry, cache)
+                    if entry in levels:
+                        levels.remove(entry)
+                        levels.append(entry)
+                    counters["p3_p9_deferred"] = int(
+                        counters.get("p3_p9_deferred") or 0
+                    ) + 1
+                elif result == "submitted":
                     counters["p3_restored"] = int(counters.get("p3_restored") or 0) + 1
                 elif result == GRID_P8_REACCUMULATE_STATUS:
                     size = decimal_or_none(entry.get("size")) or Decimal("0")

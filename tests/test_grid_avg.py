@@ -43,6 +43,7 @@ from hl_order import (
     user_action_rate_limit_metrics,
 )
 from trail_worker import (
+    GRID_P3_P9_DEFERRED_STATUS,
     GridActionBudgetUnavailable,
     WorkerApiProxy,
     active_grid_oids,
@@ -112,6 +113,7 @@ from trail_worker import (
     lifecycle_migrate_oversized_p8_debts,
     lifecycle_prepare_economic_chain_ids,
     lifecycle_p3_pending_pool,
+    lifecycle_p3_p9_projection,
     lifecycle_p3_failure_is_unknown,
     lifecycle_p3_restore_budget,
     lifecycle_accumulate_p8_partial_debt,
@@ -2695,6 +2697,139 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(cache["lifecycle_p3_restore_budget"], 2)
         self.assertEqual(cache["lifecycle_p3_restore_attempts"], 2)
         self.assertEqual(submitted, ["BTC", "ETH"])
+
+    def test_p3_p9_projection_defers_when_new_order_would_be_cancelled(self) -> None:
+        existing = {
+            "side": "buy", "status": "active", "oid": 10,
+            "price": "80", "size": "1", "reduce_only": False,
+        }
+        candidate = {
+            "side": "buy", "status": GRID_CHAIN_DEBT_STATUS,
+            "price": "60", "size": "1", "reduce_only": False,
+        }
+        row = {
+            "type": "grid", "status": "active", "network": "mainnet",
+            "account": "0xabc", "coin": "BTC", "lifecycle_mid": "100",
+            "lifecycle_leverage": "10", "levels": [existing, candidate],
+        }
+
+        projection = lifecycle_p3_p9_projection(
+            [row], "mainnet", "0xabc", row, candidate,
+            Decimal("100"), Decimal("1.1"),
+        )
+
+        self.assertTrue(projection["self_cancel"])
+        self.assertEqual(projection["candidate_score"], Decimal("2.4"))
+        self.assertEqual(projection["competing_score"], Decimal("1.6"))
+        self.assertEqual(projection["projected_withdrawable"], Decimal("-4.9"))
+
+    def test_p3_p9_projection_allows_replacing_a_worse_existing_order(self) -> None:
+        existing = {
+            "side": "buy", "status": "active", "oid": 10,
+            "price": "60", "size": "1", "reduce_only": False,
+        }
+        candidate = {
+            "side": "buy", "status": GRID_CHAIN_DEBT_STATUS,
+            "price": "80", "size": "1", "reduce_only": False,
+        }
+        row = {
+            "type": "grid", "status": "active", "network": "mainnet",
+            "account": "0xabc", "coin": "BTC", "lifecycle_mid": "100",
+            "lifecycle_leverage": "10", "levels": [existing, candidate],
+        }
+
+        projection = lifecycle_p3_p9_projection(
+            [row], "mainnet", "0xabc", row, candidate,
+            Decimal("100"), Decimal("1.1"),
+        )
+
+        self.assertFalse(projection["self_cancel"])
+        self.assertEqual(projection["candidate_score"], Decimal("1.6"))
+        self.assertEqual(projection["competing_score"], Decimal("2.4"))
+
+    def test_p3_p9_projection_allows_exact_tie_to_replace_older_order(self) -> None:
+        existing = {
+            "side": "buy", "status": "active", "oid": 10,
+            "price": "80", "size": "1", "reduce_only": False,
+        }
+        candidate = {
+            "side": "buy", "status": GRID_CHAIN_DEBT_STATUS,
+            "price": "80", "size": "1", "reduce_only": False,
+        }
+        row = {
+            "type": "grid", "status": "active", "network": "mainnet",
+            "account": "0xabc", "coin": "BTC", "lifecycle_mid": "100",
+            "lifecycle_leverage": "10", "levels": [existing, candidate],
+        }
+
+        projection = lifecycle_p3_p9_projection(
+            [row], "mainnet", "0xabc", row, candidate,
+            Decimal("100"), Decimal("1.1"),
+        )
+
+        self.assertFalse(projection["self_cancel"])
+        self.assertEqual(projection["candidate_score"], projection["competing_score"])
+
+    def test_p3_p9_projection_never_defers_protected_p10_reverse(self) -> None:
+        candidate = {
+            "side": "buy", "status": GRID_CHAIN_DEBT_STATUS,
+            "price": "60", "size": "1", "reduce_only": False,
+            "p10_never_cancel": True,
+        }
+        row = {
+            "type": "grid", "status": "active", "network": "mainnet",
+            "account": "0xabc", "coin": "BTC", "lifecycle_mid": "100",
+            "lifecycle_leverage": "10", "levels": [candidate],
+        }
+
+        projection = lifecycle_p3_p9_projection(
+            [row], "mainnet", "0xabc", row, candidate,
+            Decimal("100"), Decimal("1.1"),
+        )
+
+        self.assertFalse(projection["self_cancel"])
+        self.assertEqual(projection["projected_withdrawable"], Decimal("-4.9"))
+
+    def test_p3_p9_deferred_candidate_moves_to_global_queue_tail_without_attempt(self) -> None:
+        first = {
+            "side": "buy", "is_buy": True, "status": GRID_CHAIN_DEBT_STATUS,
+            "grid_leg": 1, "price": "60", "size": "1", "p3_queue_seq": 3,
+        }
+        second = {
+            "side": "sell", "is_buy": False, "status": GRID_CHAIN_DEBT_STATUS,
+            "grid_leg": 1, "price": "110", "size": "1", "p3_queue_seq": 4,
+        }
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "gap_rate": "0.01", "levels": [first, second],
+        }
+        ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 2}, "exchange": object(), "info": object(),
+            "now": 123, "now_ms": 123000, "position_size": Decimal("0"),
+            "position_value": Decimal("0"), "current_mid": Decimal("100"),
+            "best_bid": Decimal("99"), "best_ask": Decimal("101"),
+            "withdrawable": Decimal("2.1"), "liquidation_px": None,
+            "open_orders": [], "open_oids": set(), "fills_by_oid": {},
+        }
+
+        cache = {
+            "grid_rows": [row], "grid_action_phase": "p3",
+            "action_limit_raw_deficit": -1, "lifecycle_p3_target": first,
+        }
+        with (
+            patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch(
+                "trail_worker.lifecycle_submit_order",
+                return_value=GRID_P3_P9_DEFERRED_STATUS,
+            ),
+        ):
+            maintain_grid(row, cache)
+
+        self.assertEqual(first["p3_queue_seq"], 5)
+        self.assertEqual([entry["side"] for entry in row["levels"]], ["sell", "buy"])
+        self.assertEqual(cache["lifecycle_p3_restore_attempts"], 0)
 
     def test_p3_forces_protected_p10_debt_to_non_reduce_only(self) -> None:
         debt = {
