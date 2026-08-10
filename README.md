@@ -189,7 +189,7 @@ JPY both 20 --offset 2% --tp 1% --sl 0.7%
 
 ## 服务器真实网格单
 
-`grid` 现在是有限订单链，不再维持固定数量或固定密度。新建 grid 初始为空，不提交任何格子单。P4 `limit-chase` 只保留减少绝对仓位的 IOC 市价回归单，并按实际 `avgPx` 在反方向出生 `grid_leg=1` GTC 子单；P4 不再具有任何加风险路径。P10 可在仓位越过 `--limit` 最小边界时，把离盘口最近的一张同方向 active 加风险单上提：如果原单与当前 mid 的相对距离严格小于 `1 * gap`，则不执行 P10；否则在撤单前按“当前 withdrawable + 原单价值 ÷ 当前杠杆”估算撤单后可用保证金，并同时预算原单剩余 size 的 IOC 最坏成交保证金和反向单可能开出反向仓位所需的保证金，同时复核不会越过最大仓位边界；总覆盖率严格大于 `1.1` 才确认撤掉原单。撤单成功后立即重新读取交易所真实 withdrawable，并按同一份双重预算再次要求覆盖率严格大于 `1.1`，否则不提交市价单，原单进入 P3 恢复队列。市价成交后再读取一次 withdrawable；足够覆盖实际反向单时，以 `2 × 实际成交价 - 原挂单价` 挂一张强制非 reduce-only 的反向 GTC，允许穿过零仓并开出反向仓位；不足时先作为 P3 债务等待。该反向单带 `p10_never_cancel`，程序不会通过 P1、P7 或 P9 撤掉它，交易所异常撤单后也返回 P3，并在它成交前锁住同一经济链的下一次 P10。P10 要求该分支最近一次净 size 回到 0 时的累计已实现盈余严格大于 0；不再要求该盈余完全覆盖本次暂时追价成本。新 P0/P4 链、历史无法追溯链和尚未实现正盈余的链按 0 处理；旧格式 ID 只要经济账本已确认正盈余也可参与。反向 GTC 与实际市价成交之间的最小距离取配置 gap 和“账户实际 taker 费率 + maker 费率 + 一个最小价格跳动”两者较大值，避免完整配对后被手续费吃成负数。P10 每个账户每轮每币种最多执行一次，不增加计划总数量，但会把原本更远的风险提前兑现。near 位于 `2 * gap`；默认 far 不近于 near 与反向最远 active 单的价格中点。实际市价成交量超过 `3 * base_size` 时，依据 `floor(fill_size / base_size)` 扩展为 near、far1、far2……，各 far 依次放在 near 到最远 active 单之间的 `1/N、2/N……(N-1)/N` 处。该方向没有比 near 更远的 active 时，则从成交价的 `3 * gap` 开始逐层向外排列。任一 far 候选价如果与同方向 active/pending 或本次已生成子单的距离不超过 `0.95 * gap`，会每次向远离盘口方向外移 `1 * gap`，直到找到空档。后续成交由 P2 按 `1 ↔ 0` 延续。
+`grid` 现在是有限订单链，不再维持固定数量或固定密度。新建 grid 初始为空，不提交任何格子单。P4 `limit-chase` 只处理减少绝对仓位的 IOC 市价回归单；需要增加风险才能回到 `--limit` 范围时，由 P10 从已有 active 单中晋级，不凭空增加计划总数量。各阶段的触发条件、撤单、恢复和子单出生规则见下方阶段说明。
 
 `grid_leg=1` 表示当前往复尚未闭合，是必须继续处理的“链债务”；`grid_leg=0` 表示上一组往复已经闭合，在 withdrawable 紧张时可以终结。P0/P4 的 IOC 市价单是无格属性的出生事件，只有成交后派生的反向限价单带格属性。
 
@@ -218,7 +218,7 @@ BTC grid --limit -300 0
 - 不写 `--gap`，或写 `--gap 0` / `--gap 0%` 时，默认使用 `最小价格变动百分比 + 折扣后 takerFee + 折扣后 makerFee`。
 - `--trend`：数量倾向，默认 `0`；正数让买入数量大于卖出数量，负数让卖出数量大于买入数量。取消趋势用 `--modify --trend 0`。
 - `--avg` / `--trend` 只保留为基础下单 size 的兼容配置，不再驱动 top-up、密度或动态间距维护。
-- 修改 `--gap` 只影响后续 P0/P2/P3/P4/P6 生成或外移的订单，以及 P7 重组、P8 聚合后交给 P3 的新债务单；既有 active 单不会被主动改价。
+- 修改 `--gap` 只影响后续 P0/P2/P3/P4/P6/P10 生成或外移的订单，以及 P7 重组、P8 聚合后交给 P3 的新债务单；既有 active 单不会被主动改价。P10 的已有 source 单也不会因为修改配置而立即撤单。
 - `--min 20`：每张子单价值至少 20；不填时按交易所最小名义价值。
 - `--total`、旧 `--max` 和旧 `--long` / `--short` / `--abs` 都不再作为推荐 grid 参数；新命令使用 `--limit MIN MAX`。
 - P0 `panic`：沿用 `panic_ratio` 触发条件。IOC reduce-only 市价减仓目标量先取 `abs(当前仓位) * 20%` 与 `2 * base_size` 的较大值，再以 `abs(当前仓位) * 40%` 封顶。若 40% 仓位严格小于一张经最小名义金额校正后的 `base_size`，当轮直接跳过 P0，避免逐仓小仓位被最小单量反复 panic 平仓。确认成交后，以实际 `avgPx` 为锚点出生动态分层的反向 `grid_leg=1` GTC 单。空 grid 没有可用于计算 ratio 的 active 减仓格时，P0 不会凭空出生订单。
@@ -231,11 +231,35 @@ BTC grid --limit -300 0
 - P7 `debt-restructure`：仅在 `raw deficit < -100` 且 `withdrawable < 5` 时运行；每个账户（跨 DEX、跨币种合并）每轮最多操作一组，且该币种 BUY/SELL 两侧 active 数量都必须 `> 5`。候选币种按债务估值降序处理：`min(active leg1 BUY 总数量, active leg1 SELL 总数量) × 该币种最小下单 value ÷ maxLeverage`；最小下单 value 取该 Grid 的 `min_order_value`，缺省使用系统最小值。已有未完成的 P7 撤单意图优先续处理。满足后选择 active `grid_leg=1` 的最远 BUY 和 SELL（不筛选 reduce-only），撤销两腿后按原跨度围绕当前 mid 对称规划；共同 size 取两腿较小值，较大一腿的剩余 size 按原价格、原方向进入同 Grid 的 P8 桶，不在两侧之间凭空增减。平移后的 BUY 继续继承原 BUY 的 `economic_chain_id`，SELL 继续继承原 SELL 的链号。两腿都撤销成功后，成对重组的新单以 `chain_debt` 写入，下一轮进入普通 P3 队列；尾数严格大于 `10 USDC` 时由同轮 P8 晋升，否则继续本地累计。若只有一腿撤销成功，则把已撤销的一腿按原属性恢复为 P3 债务。网络错误和部分撤单结果会持久化意图并在后续轮次重试。
 - P8 `partial-debt accumulator`：只处理本地持久化状态，不请求交易所。按同一 Grid 内的 BUY/SELL 分桶，使用 `Σ(剩余 size × 原挂单 price) ÷ Σ剩余 size` 计算加权平均价；累计 value 严格 `> 10 USDC` 后合并为一张保持原总 size 的 `grid_leg=1 + chain_debt`，分配新的 FIFO seq 并进入下一轮 P3 队尾。等于 `10 USDC` 仍留在 P8；不同方向、币种、DEX 或 Grid 永不合并。
 - P9 `withdrawable-tail`：P0-P8 全部完成后，清除账户余额缓存并重新读取一次 withdrawable；严格 `< 1 USDC` 时，每个账户每轮从全部 Grid、DEX、币种的 active 非 reduce-only 单中最多撤一张。排序分数为 `(订单价格 × size ÷ 当前杠杆) × abs(mid - 订单价格) ÷ mid`，即预估占用保证金乘以相对盘口偏离率；选择最高分，交易所确认撤单后保留原 `grid_leg`，以新的 FIFO seq 加入下一轮 P3 队尾。`withdrawable = 1` 不触发。
+- P10 `promotion`：仓位越出 `--limit` 且需要增加风险才能回到范围时，从同方向已有 active 非 reduce-only 单中选择最近的一张晋级；每账户每币种每轮最多一张。晋级前后都必须通过严格大于 `1.1` 的 IOC+反向单保证金覆盖率检查；撤单后检查失败时不提交 IOC，原单恢复为 `chain_debt` 并回到 P3。成功成交后生成受保护的 `p10_never_cancel` 反向 GTC，详细流程见下方 P10 小节。
 - 每轮严格按 `P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8 → P9 → P10` 执行。P0/P1/P2 必须扫描；P3/P4 仅在 raw deficit `< 0` 时执行；P5 仅在 raw deficit `< -100` 时执行；P6 只受自己的过渡余额条件控制；P7 只受自己的债务重组条件控制；P8 无余额和 action-limit 门槛，只做本地累计与入队；P9 在重新读取的 withdrawable 严格 `< 1` 时执行；P10 每账户每轮每币种最多上提一张已有 active 单，原单与 mid 距离严格 `< 1 * gap` 时跳过，可追溯的单链累计已实现盈余必须严格 `> 0`，并要求撤单、市价单、非 reduce-only 反向单至少预留 3 次 action headroom，市价追单与反向开仓的合计保证金覆盖率严格大于 `1.1`。
 - P2/P3/P5/P6 的限价单使用 ALO。若价格已经穿盘、ALO 被 post-only 拒绝，或与同侧已有 active 单距离不足，会沿远离盘口方向每次外移 `1 * gap` 后继续尝试；距离检查只看真实 active 单，不把旧 paused 记录当占位。P3 每次只处理当前队列目标，下一项等待后续队列处理。
 - P0/P4 派生的 near/far 分层单直接使用 GTC。P0/P4 的 IOC 市价单本身没有 `grid_leg`，只有确认成交后派生的反向格子单带属性。同次子单共享出生 `cloid`，并分别持久化 `birth_slot=near/far` 或 `near/far1/far2/...`；市价提交前会先持久化出生意图，写请求超时或进程中断后，下一轮按 `cloid` 查单并以实际成交价、数量补齐缺失的子单，避免漏单或重复单。
 - v2 生命周期不再执行 top-up、每侧 active-cap、固定 16 格、dense regrid、ROE/risk-density 暂停、普通 pause/recovery 或保活单逻辑。
 - Worker 继续输出 Info/Exchange/API 初始化调用的耗时统计，并把完整明细追加到 `logs/trail-api-timing.jsonl`。
+
+#### P10：加风险晋级
+
+P10 不是普通 replacement，也不是低 `withdrawable` 时的紧急撤单。它只处理仓位越出 `--limit MIN MAX` 后、需要沿加风险方向回到范围内的情况：signed 仓位低于下限时晋级 BUY，高于上限时晋级 SELL。P4 仍然只负责减仓，不能用 P4 代替 P10。
+
+P10 每个账户、每个币种、每轮最多启动一笔新的晋级；已经持久化的 P10 意图在后续轮次仍会优先继续对账。候选单必须同时满足：
+
+1. 是当前方向离盘口最近的 active 非 reduce-only 单；
+2. 仍在盘口被动侧，且不是会减少当前仓位的单；
+3. 与当前 mid 的相对距离不小于 `1 * gap`；严格小于该距离时跳过，等于时允许；
+4. 同一经济链最近一次净 size 回到 `0` 时的累计已实现盈余严格大于 `0`，并且没有尚未完成的 `p10_never_cancel` 反向单；
+5. 预估成交后不会越过 `--limit` 最大边界，并至少保留 `3` 次交易 action headroom。
+
+P10 的撤单和保证金检查分两次进行：
+
+1. 撤单前，先用 `当前 withdrawable + 原单价格 × 剩余 size ÷ 当前杠杆` 估算撤单后的余额；同时计算原单剩余 size 的 IOC 最坏成交保证金和反向单保证金。`预计 withdrawable ÷ (IOC 保证金 + 反向单保证金)` 必须严格大于 `1.1`，才会持久化晋级意图并撤掉原单。
+2. 撤单成功后，立即清除缓存并重新读取交易所真实 `withdrawable`，再用同一份 IOC/反向单预算重新检查，覆盖率仍必须严格大于 `1.1`。如果失败，不提交市价单，原单恢复为 `chain_debt`，分配新的 `p3_queue_seq`，下一轮由 P3 重试。
+3. 两次检查都通过后，按原单剩余 size 提交带滑点保护的非 reduce-only IOC。IOC 成交后再次读取 `withdrawable`；反向单保证金覆盖率不足时，反向 GTC 暂缓并作为 P3 债务等待。
+4. 反向单价格以实际 IOC 成交价和原挂单价计算：`2 × 实际成交价 - 原挂单价`，再与手续费安全间距和配置 gap 取更安全的一侧。反向单强制使用非 reduce-only，并标记 `p10_never_cancel`；在它成交前，同一经济链不会再次启动 P10。若交易所异常撤掉该反向单，也会恢复为 P3 债务。
+
+若实际 IOC 成交量超过 `3 × base_size`，P10 会按 `floor(fill_size / base_size)` 扩展 near、far1、far2……子单。near 使用 `2 * gap`；far 优先落在 near 与同方向最远 active 单之间的等分位置，没有更远 active 单时从成交价外侧 `3 * gap` 开始。候选价与同方向 active、pending 或本轮已生成子单的距离不超过 `0.95 * gap` 时，会每次向外移动 `1 * gap` 直到找到空档。后续成交仍由 P2 按 `grid_leg=1 ↔ 0` 延续。
+
+P10 相关状态可通过 `grid --query` 和 `trail-action-audit.jsonl` 对照：`p10_promotion_intent` 表示撤单/晋级意图，`p10_source_oid` 表示原单，`p10_restore` 表示未能晋级后回到 P3，`p10_never_cancel` 表示受保护的反向单；常见结果包括 `skipped_pre_cancel_safety`、`skipped_post_cancel_margin`、`deferred_reverse_margin` 和 `submitted`。
 
 ### 修改
 
