@@ -2940,6 +2940,55 @@ class GridAvgTests(unittest.TestCase):
         self.assertFalse(order["reduce_only"])
         self.assertEqual(order["oid"], 99)
 
+    def test_p3_reduce_only_capacity_fallback_happens_before_submit(self) -> None:
+        row = {
+            "gap_rate": "0.01",
+            "base_buy_size": "1",
+            "base_sell_size": "1",
+            "min_order_value": "10",
+            "levels": [
+                {
+                    "side": "sell",
+                    "is_buy": False,
+                    "status": "active",
+                    "oid": 10,
+                    "price": "110",
+                    "size": "0.25",
+                    "reduce_only": True,
+                }
+            ],
+        }
+        asset = {"szDecimals": 2, "maxLeverage": 20}
+        order = grid_order_entry(
+            row, "BTC", asset, False, Decimal("120"), True,
+            size=Decimal("1"), preserve_size=True,
+        )
+
+        class FakeExchange:
+            def __init__(self) -> None:
+                self.reduce_only_calls = []
+
+            def order(self, coin, is_buy, size, price, order_type, *, reduce_only=False):
+                self.reduce_only_calls.append(reduce_only)
+                return {"status": "ok", "response": {"data": {"statuses": [
+                    {"resting": {"oid": 99}},
+                ]}}}
+
+        exchange = FakeExchange()
+        result = lifecycle_submit_order(
+            exchange, "BTC", order, 100, row, asset,
+            Decimal("0.5"), Decimal("55"), None, None, set(), [],
+            {"action_limit_headroom": 20, "grid_action_phase": "p3"},
+            search_outward=False,
+        )
+
+        self.assertEqual(result, "submitted")
+        self.assertEqual(exchange.reduce_only_calls, [False])
+        self.assertFalse(order["reduce_only"])
+        self.assertEqual(order["p3_reduce_only_capacity_requested_size"], "1")
+        self.assertEqual(order["p3_reduce_only_capacity_reserved_size"], "0.25")
+        self.assertEqual(order["p3_reduce_only_capacity_available_size"], "0.25")
+
     def test_p7_restructures_farthest_leg1_pair_into_next_round_p3_debt(self) -> None:
         row = {
             "gap_rate": "0.01",
@@ -4936,6 +4985,36 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(market["plan"]["min_notional_buffer"], Decimal("11.00"))
         self.assertIsNotNone(replacement)
         self.assertEqual(replacement["size"], "0.14")
+
+    def test_limit_chase_reduce_can_use_position_capped_size_below_buffer(self) -> None:
+        class FakeExchange:
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return Decimal(str(reference_price))
+
+        row = {
+            "gap_rate": "0.000229283623295875877017854087",
+            "base_buy_size": "0.09",
+            "base_sell_size": "0.09",
+            "sz_decimals": 2,
+            "min_order_value": "10",
+        }
+
+        market = build_grid_limit_chase_market_order(
+            FakeExchange(),
+            row,
+            "xyz:SKHY",
+            {"szDecimals": 2, "maxLeverage": 20},
+            Decimal("136.26"),
+            False,
+            max_size=Decimal("0.08"),
+            target_size=Decimal("0.08"),
+        )
+
+        self.assertIsNotNone(market)
+        self.assertEqual(market["size"], "0.08")
+        self.assertEqual(market["plan"]["min_notional_buffer"], Decimal("11.00"))
+        self.assertEqual(market["plan"]["min_notional_floor"], Decimal("10"))
+        self.assertGreaterEqual(market["plan"]["reference_notional"], Decimal("10"))
 
 
     def test_panic_reduce_order_uses_min_notional_buffer(self) -> None:

@@ -1616,7 +1616,14 @@ def grid_reduce_only_capacity_available(
     requested_size = decimal_or_none(order.get("size")) or Decimal("0")
     if requested_size <= 0 or position_size == 0:
         return False
-    reserved_size = Decimal("0")
+    available_size, reserved_size = grid_reduce_only_available_size(
+        row,
+        order,
+        position_size,
+        include_protected_reductions=withdrawable_protected_restore,
+    )
+    if requested_size > available_size:
+        return False
     reserved_notional = Decimal("0")
     for entry in active_grid_entries(row, str(order.get("side"))):
         if entry is order:
@@ -1626,12 +1633,9 @@ def grid_reduce_only_capacity_available(
             and grid_order_reduces_position(entry, position_size)
         ):
             continue
-        entry_size = decimal_or_none(entry.get("size")) or Decimal("0")
         entry_price = decimal_or_none(entry.get("price", entry.get("limit_px"))) or Decimal("0")
-        reserved_size += entry_size
+        entry_size = decimal_or_none(entry.get("size")) or Decimal("0")
         reserved_notional += entry_size * entry_price
-    if reserved_size + requested_size > abs(position_size):
-        return False
     if withdrawable_protected_restore:
         return True
     policy = grid_limit_policy_from_row(row)
@@ -1651,6 +1655,30 @@ def grid_reduce_only_capacity_available(
     else:
         projected_value = signed_value - reserved_notional - requested_notional
     return lower_bound <= projected_value <= upper_bound
+
+
+def grid_reduce_only_available_size(
+    row: dict[str, Any],
+    order: dict[str, Any],
+    position_size: Decimal,
+    *,
+    include_protected_reductions: bool = False,
+) -> tuple[Decimal, Decimal]:
+    """Return (unreserved_position_size, reserved_reduce_only_size)."""
+    if position_size == 0:
+        return Decimal("0"), Decimal("0")
+    reserved_size = Decimal("0")
+    for entry in active_grid_entries(row, str(order.get("side"))):
+        if entry is order:
+            continue
+        if not bool(entry.get("reduce_only", False)) and not (
+            include_protected_reductions
+            and grid_order_reduces_position(entry, position_size)
+        ):
+            continue
+        reserved_size += decimal_or_none(entry.get("size")) or Decimal("0")
+    available_size = max(Decimal("0"), abs(position_size) - reserved_size)
+    return available_size, reserved_size
 
 
 def grid_order_reduces_position(order: dict[str, Any], position_size: Decimal) -> bool:
@@ -2833,6 +2861,7 @@ def build_grid_limit_chase_market_order(
     is_buy: bool,
     max_size: Decimal | None = None,
     target_size: Decimal | None = None,
+    allow_dust_position_flip: bool = False,
 ) -> dict[str, Any] | None:
     if current_mid <= 0:
         return None
@@ -2846,7 +2875,8 @@ def build_grid_limit_chase_market_order(
     if base_size <= 0:
         return None
     row_min_notional = decimal_or_none(row.get("min_order_value")) or MIN_NOTIONAL
-    min_notional = max(MIN_NOTIONAL, row_min_notional) * GRID_LIMIT_CHASE_MIN_NOTIONAL_MULTIPLIER
+    exchange_min_notional = max(MIN_NOTIONAL, row_min_notional)
+    min_notional = exchange_min_notional * GRID_LIMIT_CHASE_MIN_NOTIONAL_MULTIPLIER
     base_size = grid_size_for_min_notional(base_size, current_mid, sz_decimals, min_notional)
     size = base_size * Decimal("2")
     if target_size is not None and target_size > 0:
@@ -2856,8 +2886,23 @@ def build_grid_limit_chase_market_order(
     size = (size / step).to_integral_value(rounding=ROUND_FLOOR) * step
     if size <= 0:
         return None
-    if size * current_mid < min_notional:
-        return None
+    # P4 is normally reduce-only and may be capped by the position itself. In
+    # that case a small position can be below the buffered target while still
+    # being valid for the exchange. Keep the buffer for normal sizing, but do
+    # not strand a position between the real exchange floor and that buffer.
+    # A position below the real exchange floor cannot be closed with a normal
+    # reduce-only order. The narrowly-scoped dust path instead raises the IOC
+    # to the smallest exchange-valid size, intentionally crossing zero by the
+    # smallest size-precision increment; the actual fill remains the source of
+    # the normal replacement order.
+    dust_position_flip = False
+    if size * current_mid < exchange_min_notional:
+        if not allow_dust_position_flip:
+            return None
+        size = grid_size_for_min_notional(
+            size, current_mid, sz_decimals, exchange_min_notional
+        )
+        dust_position_flip = True
     slippage = Decimal(str(row.get("slippage") or DEFAULT_SLIPPAGE))
     limit_px = Decimal(str(exchange._slippage_price(coin, is_buy, float(slippage), float(current_mid))))
     limit_px = rounded_perp_price(limit_px, sz_decimals)
@@ -2870,8 +2915,9 @@ def build_grid_limit_chase_market_order(
         "size": decimal_to_plain(size),
         "price": decimal_to_plain(limit_px),
         "limit_px": decimal_to_plain(limit_px),
-        "reduce_only": True,
+        "reduce_only": not dust_position_flip,
         "limit_chase_order": True,
+        "limit_chase_cross_zero": dust_position_flip,
         "plan": {
             "label": "grid-limit-chase",
             "coin": coin,
@@ -2879,7 +2925,7 @@ def build_grid_limit_chase_market_order(
             "size": size,
             "limit_px": limit_px,
             "order_type": {"limit": {"tif": "Ioc"}},
-            "reduce_only": True,
+            "reduce_only": not dust_position_flip,
             "mode": "market",
             "notional": notional,
             "target_notional": notional,
@@ -2887,8 +2933,10 @@ def build_grid_limit_chase_market_order(
             "reference_price": current_mid,
             "reference_notional": size * current_mid,
             "min_notional_buffer": min_notional,
+            "min_notional_floor": exchange_min_notional,
             "limit_chase_target_size": target_size,
             "limit_chase_reduce_to_boundary": True,
+            "limit_chase_cross_zero": dust_position_flip,
             "price_source": f"mid with {slippage} slippage protection",
         },
     }
@@ -7612,6 +7660,46 @@ def lifecycle_mark_deferred_or_discarded(
     return "discarded"
 
 
+def lifecycle_p3_reduce_only_capacity_fallback(
+    row: dict[str, Any],
+    order: dict[str, Any],
+    position_size: Decimal,
+    now: int,
+    coin: str,
+    cache: dict[str, Any],
+) -> bool:
+    """Allow a P3 order to cross zero when its reduce-only capacity is short."""
+    if (
+        cache.get("grid_action_phase") != GRID_LIFECYCLE_PHASE_P3
+        or not bool(order.get("reduce_only", False))
+    ):
+        return False
+    requested_size = decimal_or_none(order.get("size")) or Decimal("0")
+    available_size, reserved_size = grid_reduce_only_available_size(
+        row, order, position_size
+    )
+    if requested_size <= 0 or requested_size <= available_size:
+        return False
+    set_grid_order_reduce_only(order, False)
+    order["p3_reduce_only_capacity_fallback_at"] = now
+    order["p3_reduce_only_capacity_position_size"] = decimal_to_plain(position_size)
+    order["p3_reduce_only_capacity_requested_size"] = decimal_to_plain(requested_size)
+    order["p3_reduce_only_capacity_reserved_size"] = decimal_to_plain(reserved_size)
+    order["p3_reduce_only_capacity_available_size"] = decimal_to_plain(available_size)
+    audit_grid_action(
+        "grid_p3_reduce_only_capacity_fallback",
+        coin=coin,
+        grid_id=row.get("id"),
+        economic_chain_id=economic_chain_id(row, order),
+        p3_queue_seq=order.get("p3_queue_seq"),
+        position_size=decimal_to_plain(position_size),
+        requested_size=decimal_to_plain(requested_size),
+        reserved_reduce_only_size=decimal_to_plain(reserved_size),
+        available_reduce_only_size=decimal_to_plain(available_size),
+    )
+    return True
+
+
 def lifecycle_submit_order(
     exchange: Any,
     coin: str,
@@ -7678,6 +7766,10 @@ def lifecycle_submit_order(
         ensure_grid_order_min_notional(row, asset, order)
     if adopt_matching_open_grid_order(open_orders, coin, order, now, row):
         return "submitted"
+    lifecycle_p3_reduce_only_capacity_fallback(
+        row, order, position_size, now, coin, cache
+    )
+    reduce_only = bool(order.get("reduce_only", False))
 
     def retry_without_reduce_only(error_text: str) -> str | None:
         if not (
@@ -10696,6 +10788,14 @@ def lifecycle_submit_limit_chase(row: dict[str, Any], ctx: dict[str, Any], cache
         is_buy,
         max_size=abs(ctx["position_size"]),
         target_size=reduction_target,
+        allow_dust_position_flip=(
+            ctx["position_value"] > 0
+            and ctx["position_value"]
+            < max(
+                MIN_NOTIONAL,
+                decimal_or_none(row.get("min_order_value")) or MIN_NOTIONAL,
+            )
+        ),
     )
     if market is None:
         return False
@@ -10724,6 +10824,7 @@ def lifecycle_submit_limit_chase(row: dict[str, Any], ctx: dict[str, Any], cache
         price=market.get("price"),
         size=market.get("size"),
         reduce_only=bool(plan.get("reduce_only")),
+        cross_zero=bool(market.get("limit_chase_cross_zero")),
         economic_chain_id=lifecycle_birth_intent_economic_chain_id(intent),
         birth_source="limit_chase",
         grid_id=row.get("id"),
