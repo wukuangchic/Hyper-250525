@@ -75,6 +75,7 @@ from trail_worker import (
     grid_active_cap_pause_candidates,
     replacement_active_cap_submit_allowed,
     grid_limit_chase_direction,
+    grid_position_opposes_limit_target,
     grid_margin_pause_active,
     grid_bypassed_replacement_margin_pause_candidates,
     grid_missing_recovery_allowed,
@@ -1783,6 +1784,99 @@ class GridAvgTests(unittest.TestCase):
         self.assertRegex(chain_id, r"^C[0-9]{10}[A-Za-z]{4}$")
         self.assertEqual(market["economic_chain_id"], chain_id)
         self.assertNotEqual(chain_id, updated["birth_market_intents"][0]["cloid"])
+
+    def test_p0_wrong_direction_waits_for_p10_without_marking_p0_attempt(self) -> None:
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "position_limit_mode": "limit",
+            "min_position_value": "150", "max_position_value": "250",
+            "levels": [],
+        }
+        ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": object(),
+            "info": object(), "now": 123, "now_ms": 123000,
+            "position_size": Decimal("-1"), "position_value": Decimal("100"),
+            "current_mid": Decimal("100"), "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
+            "withdrawable": Decimal("10"), "liquidation_px": Decimal("120"),
+            "open_orders": [], "open_oids": set(), "fills_by_oid": {},
+        }
+        cache = {
+            "grid_action_phase": "p0", "grid_rows": [row], "action_limit_headroom": 200,
+        }
+
+        with (
+            patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
+            patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
+            patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("100")),
+            patch("trail_worker.build_grid_panic_reduce_order") as panic_builder,
+            patch("trail_worker.lifecycle_process_p10", return_value=True) as p10_process,
+            patch("trail_worker.audit_grid_action") as audit_mock,
+        ):
+            updated, changed = maintain_grid(row, cache)
+            cache["grid_action_phase"] = "p10"
+            _updated, p10_changed = maintain_grid(row, cache)
+
+        self.assertTrue(changed)
+        self.assertTrue(p10_changed)
+        self.assertTrue(updated["p0_wrong_direction_waiting_for_p10"])
+        self.assertNotIn(
+            ("mainnet", "0xabc", "BTC"),
+            cache.get("lifecycle_p0_attempted_coins", set()),
+        )
+        panic_builder.assert_not_called()
+        p10_process.assert_called_once()
+        self.assertEqual(
+            [call.args[0] for call in audit_mock.call_args_list],
+            ["grid_p0_wrong_direction_skipped"],
+        )
+
+    def test_p0_wrong_direction_only_applies_to_opposite_sign(self) -> None:
+        long_row = {
+            "position_limit_mode": "limit",
+            "min_position_value": "150", "max_position_value": "250",
+        }
+        short_row = {
+            "position_limit_mode": "limit",
+            "min_position_value": "-250", "max_position_value": "-150",
+        }
+        crossing_row = {
+            "position_limit_mode": "limit",
+            "min_position_value": "-50", "max_position_value": "50",
+        }
+
+        self.assertTrue(
+            grid_position_opposes_limit_target(
+                long_row, Decimal("-1"), Decimal("100")
+            )
+        )
+        self.assertFalse(
+            grid_position_opposes_limit_target(
+                long_row, Decimal("1"), Decimal("100")
+            )
+        )
+        self.assertTrue(
+            grid_position_opposes_limit_target(
+                short_row, Decimal("1"), Decimal("100")
+            )
+        )
+        self.assertFalse(
+            grid_position_opposes_limit_target(
+                short_row, Decimal("-1"), Decimal("100")
+            )
+        )
+        self.assertFalse(
+            grid_position_opposes_limit_target(
+                crossing_row, Decimal("-1"), Decimal("100")
+            )
+        )
+        self.assertFalse(
+            grid_position_opposes_limit_target(
+                long_row, Decimal("0"), Decimal("0")
+            )
+        )
 
     def test_p0_attempt_blocks_new_p4_and_p10_for_coin_in_same_worker_round(self) -> None:
         market = {

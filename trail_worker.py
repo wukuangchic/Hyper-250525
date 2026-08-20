@@ -1549,6 +1549,25 @@ def grid_limit_chase_direction(
     return None
 
 
+def grid_position_opposes_limit_target(
+    row: dict[str, Any],
+    position_size: Decimal,
+    position_value: Decimal,
+) -> bool:
+    """Return whether a signed position points outside the configured target side."""
+    if grid_limit_policy_from_row(row) != "limit" or position_size == 0:
+        return False
+    minimum = Decimal(str(row.get("min_position_value") or "0"))
+    maximum = Decimal(str(row.get("max_position_value") or "0"))
+    lower_bound, upper_bound = grid_position_bounds("limit", minimum, maximum)
+    signed_value = signed_position_value(position_size, position_value)
+    if lower_bound >= 0 and upper_bound > 0:
+        return signed_value < 0
+    if upper_bound <= 0 and lower_bound < 0:
+        return signed_value > 0
+    return False
+
+
 def grid_limit_chase_reduction_target_size(
     row: dict[str, Any],
     position_size: Decimal,
@@ -6084,6 +6103,32 @@ def maintain_grid_legacy(row: dict[str, Any], cache: dict[str, Any] | None = Non
     panic_ratio = grid_panic_ratio(row, position_size, current_mid, liquidation_px)
     panic_threshold = grid_panic_ratio_threshold(row)
     panic_reduced = 0
+    wrong_direction = grid_position_opposes_limit_target(
+        row, position_size, position_value
+    )
+    was_waiting_for_p10 = bool(row.get("p0_wrong_direction_waiting_for_p10"))
+    if wrong_direction:
+        row["p0_wrong_direction_waiting_for_p10"] = True
+        if not was_waiting_for_p10:
+            audit_grid_action(
+                "grid_p0_wrong_direction_skipped",
+                coin=coin,
+                grid_id=row.get("id"),
+                position_size=decimal_to_plain(position_size),
+                position_value=decimal_to_plain(
+                    signed_position_value(position_size, position_value)
+                ),
+                min_position_value=decimal_to_plain(min_position_value),
+                max_position_value=decimal_to_plain(max_position_value),
+                panic_ratio=(
+                    decimal_to_plain(panic_ratio) if panic_ratio is not None else None
+                ),
+                panic_threshold=decimal_to_plain(panic_threshold),
+            )
+            changed = True
+    elif "p0_wrong_direction_waiting_for_p10" in row:
+        row.pop("p0_wrong_direction_waiting_for_p10", None)
+        changed = True
     row["panic_ratio_threshold"] = decimal_to_plain(panic_threshold)
     row["panic_ratio"] = decimal_to_plain(panic_ratio) if panic_ratio is not None else None
     row["panic_liquidation_px"] = decimal_to_plain(liquidation_px) if liquidation_px is not None else None
@@ -6108,7 +6153,12 @@ def maintain_grid_legacy(row: dict[str, Any], cache: dict[str, Any] | None = Non
         row.get("roe_min_position_value"),
     ):
         changed = True
-    if allow_p0 and panic_ratio is not None and panic_ratio < panic_threshold:
+    if (
+        allow_p0
+        and not wrong_direction
+        and panic_ratio is not None
+        and panic_ratio < panic_threshold
+    ):
         panic_order = build_grid_panic_reduce_order(exchange, row, coin, asset, current_mid, position_size)
         if panic_order is not None:
             panic_order["panic_ratio"] = decimal_to_plain(panic_ratio)
@@ -10917,9 +10967,44 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         changed = lifecycle_reconcile_birth_intents(row, ctx, cache) or changed
         ratio = grid_panic_ratio(row, ctx["position_size"], ctx["current_mid"], ctx["liquidation_px"])
         threshold = grid_panic_ratio_threshold(row)
+        wrong_direction = grid_position_opposes_limit_target(
+            row, ctx["position_size"], ctx["position_value"]
+        )
+        was_waiting_for_p10 = bool(row.get("p0_wrong_direction_waiting_for_p10"))
+        if wrong_direction:
+            row["p0_wrong_direction_waiting_for_p10"] = True
+            if not was_waiting_for_p10:
+                minimum = Decimal(str(row.get("min_position_value") or "0"))
+                maximum = Decimal(str(row.get("max_position_value") or "0"))
+                audit_grid_action(
+                    "grid_p0_wrong_direction_skipped",
+                    network=ctx["network"],
+                    account=ctx["account"],
+                    coin=ctx["coin"],
+                    grid_id=row.get("id"),
+                    position_size=decimal_to_plain(ctx["position_size"]),
+                    position_value=decimal_to_plain(
+                        signed_position_value(
+                            ctx["position_size"], ctx["position_value"]
+                        )
+                    ),
+                    min_position_value=decimal_to_plain(minimum),
+                    max_position_value=decimal_to_plain(maximum),
+                    panic_ratio=(decimal_to_plain(ratio) if ratio is not None else None),
+                    panic_threshold=decimal_to_plain(threshold),
+                )
+                changed = True
+        elif "p0_wrong_direction_waiting_for_p10" in row:
+            row.pop("p0_wrong_direction_waiting_for_p10", None)
+            changed = True
         row["panic_ratio"] = decimal_to_plain(ratio) if ratio is not None else None
         row["panic_ratio_threshold"] = decimal_to_plain(threshold)
-        if ratio is not None and ratio < threshold and not lifecycle_has_birth_intent(row, "panic"):
+        if (
+            not wrong_direction
+            and ratio is not None
+            and ratio < threshold
+            and not lifecycle_has_birth_intent(row, "panic")
+        ):
             market = build_grid_panic_reduce_order(
                 ctx["exchange"], row, ctx["coin"], ctx["asset"], ctx["current_mid"], ctx["position_size"]
             )
