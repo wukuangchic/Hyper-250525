@@ -441,6 +441,33 @@ class P10PromotionTests(unittest.TestCase):
             Decimal("63857") * Decimal("0.00016") * Decimal("0.000576"),
         )
 
+    def test_p10_replacement_rounds_small_fill_above_minimum_notional(self) -> None:
+        row, _source = make_row()
+        intent = {
+            "source_price": "90",
+            "market_is_buy": True,
+            "source_grid_leg": 1,
+            "source_iteration": 4,
+            "source_oid": 11,
+            "economic_chain_id": "C2608031200AbCd",
+            "cloid": "0x00000000000000000000000000000001",
+        }
+
+        child = lifecycle_p10_replacement_from_fill(
+            row, make_ctx(FakeExchange()), intent, Decimal("95"), Decimal("0.09")
+        )
+
+        self.assertIsNotNone(child)
+        self.assertEqual(child["price"], "100")
+        self.assertEqual(child["size"], "0.11")
+        self.assertEqual(child["replacement_expanded_min_notional_from"], "0.09")
+        self.assertEqual(child["replacement_expanded_min_notional_at"], "9")
+        self.assertEqual(child["replacement_min_notional"], "10")
+        self.assertGreater(
+            Decimal(child["size"]) * Decimal(child["price"]), Decimal("10")
+        )
+        self.assertEqual(child["plan"]["size"], Decimal("0.11"))
+
     def test_positive_profit_records_chase_cost_and_gap_buffer(self) -> None:
         row, _source = make_row()
         exchange = FakeExchange()

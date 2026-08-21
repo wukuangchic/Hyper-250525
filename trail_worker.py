@@ -8975,6 +8975,31 @@ def lifecycle_p10_replacement_from_fill(
             "preserve_fill_size": True,
         }
     )
+    original_notional = fill_size * target_price
+    if original_notional < MIN_NOTIONAL:
+        sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
+        expanded_size = grid_size_for_min_notional(
+            fill_size,
+            target_price,
+            sz_decimals,
+            MIN_NOTIONAL,
+        )
+        if expanded_size <= 0:
+            return None
+        size_step = Decimal(1).scaleb(-sz_decimals)
+        while expanded_size * target_price <= MIN_NOTIONAL:
+            expanded_size += size_step
+        child["size"] = decimal_to_plain(expanded_size)
+        plan = child.get("plan")
+        if isinstance(plan, dict):
+            plan["size"] = expanded_size
+            expanded_notional = expanded_size * target_price
+            plan["notional"] = expanded_notional
+            plan["target_notional"] = expanded_notional
+            plan["worst_notional"] = expanded_notional
+        child["replacement_expanded_min_notional_from"] = decimal_to_plain(fill_size)
+        child["replacement_expanded_min_notional_at"] = decimal_to_plain(original_notional)
+        child["replacement_min_notional"] = decimal_to_plain(MIN_NOTIONAL)
     return child
 
 
