@@ -431,7 +431,7 @@ def resolve_account(info: Info, configured_account: str, signer_address: str) ->
     return configured_account, role
 
 
-def build_clients(network: str, timeout: float, raw_coin: str, need_exchange: bool = True) -> tuple[Any, Any | None, str, str, dict[str, Any]]:
+def build_clients(network: str, timeout: float, raw_coin: str, need_exchange: bool = True, *, perp_dexs: list[str] | None = None) -> tuple[Any, Any | None, str, str, dict[str, Any]]:
     import eth_account
     from hyperliquid.utils import constants
 
@@ -444,7 +444,7 @@ def build_clients(network: str, timeout: float, raw_coin: str, need_exchange: bo
     wallet = eth_account.Account.from_key(secret_key)
     base_url = constants.TESTNET_API_URL if network == "testnet" else constants.MAINNET_API_URL
     dex = coin_dex(raw_coin)
-    perp_dexs = ["", dex] if dex else None
+    perp_dexs = list(dict.fromkeys(["", *perp_dexs, dex])) if perp_dexs is not None else (["", dex] if dex else None)
 
     if need_exchange:
         from hyperliquid.exchange import Exchange

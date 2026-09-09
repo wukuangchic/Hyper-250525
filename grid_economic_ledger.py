@@ -9,6 +9,8 @@ constructs an Exchange client and cannot submit, modify, or cancel orders.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -394,19 +396,35 @@ def ingest_audit(connection: sqlite3.Connection, path: Path, reset: bool = False
     stat = path.stat()
     stored_inode = meta_get(connection, "audit_inode")
     stored_offset = int(meta_get(connection, "audit_offset") or 0)
+    offset_base = int(meta_get(connection, "audit_offset_base") or 0)
+    if reset and offset_base:
+        raise RuntimeError('audit was rotated; restore the complete archive before rebuilding audit')
+    inserted = 0
+    if not reset and stored_inode is not None and stored_inode != str(stat.st_ino):
+        # A maintenance crash may leave the previous generation uncompressed.
+        # Drain it before assigning a new, non-overlapping logical offset range.
+        previous = next((p for p in path.parent.glob(path.name + ".rotated-*")
+                         if not p.name.endswith((".gz", ".tmp")) and str(p.stat().st_ino) == stored_inode), None)
+        if previous is not None:
+            inserted += ingest_audit(connection, previous)
     if reset or stored_inode != str(stat.st_ino) or stored_offset > stat.st_size:
         stored_offset = 0
         if reset:
             connection.execute("DELETE FROM actions")
             connection.execute("DELETE FROM order_map")
             connection.execute("DELETE FROM fill_chain_allocations")
-    inserted = 0
+        offset_base = 0 if reset else connection.execute(
+            "SELECT COALESCE(MAX(source_offset), -1) + 1 FROM actions"
+        ).fetchone()[0]
     with path.open("rb") as handle:
         handle.seek(stored_offset)
         while True:
             offset = handle.tell()
             raw = handle.readline()
             if not raw:
+                break
+            if not raw.endswith(b"\n"):
+                handle.seek(offset)
                 break
             try:
                 record = json.loads(raw.decode("utf-8"))
@@ -415,12 +433,13 @@ def ingest_audit(connection: sqlite3.Connection, path: Path, reset: bool = False
             if not isinstance(record, dict):
                 continue
             before = connection.total_changes
-            ingest_action_record(connection, offset, record)
+            ingest_action_record(connection, offset_base + offset, record)
             if connection.total_changes > before:
                 inserted += 1
         final_offset = handle.tell()
     meta_set(connection, "audit_inode", stat.st_ino)
     meta_set(connection, "audit_offset", final_offset)
+    meta_set(connection, "audit_offset_base", offset_base)
     return inserted
 
 
@@ -844,7 +863,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+@contextlib.contextmanager
+def ledger_lock(db_path: Path, *, blocking: bool = True):
+    with Path(str(db_path) + ".lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    args.db_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_lock(args.db_path):
+        return run_locked(args)
+
+
+def run_locked(args: argparse.Namespace) -> dict[str, Any]:
     connection = connect_db(args.db_path)
     try:
         audit_inserted = ingest_audit(connection, args.audit_path, reset=args.rebuild_audit)

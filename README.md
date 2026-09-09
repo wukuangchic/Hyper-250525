@@ -743,6 +743,25 @@ exchange = Exchange(wallet, constants.MAINNET_API_URL, account_address="0x主账
 
 ## Grid 经济账本（服务器子程序）
 
+### Worker 性能与日志维护
+
+Worker 每轮为同 network/timeout 的全部活跃 DEX 共用一组 SDK 客户端，
+避免重复加载 spot/perp 元数据和账户角色；缓存不跨轮保留，既有阶段边界的
+仓位、保证金、成交与盘口刷新继续执行。不同 timeout、network 和只读/交易客户端分开。
+
+`simple-hyper-log-maintenance.timer` 每五分钟检查三份 `trail-*.jsonl` 专用日志。
+单文件达到 32 MiB 时轮转并 gzip 压缩，压缩归档保留 30 天；不清理 SQLite 账本。
+维护先非阻塞获取 worker batch 锁和账本锁，忙时延后；先摄入所有完整审计记录，
+再切换文件代次。账本将代次映射到不重叠的逻辑 offset，避免新文件从字节 0
+开始与历史 action 主键冲突；未完成的末行留待下轮，轮转中断可从旧 inode 续读。
+压缩在释放 worker 锁后运行。不得用通用 copytruncate/logrotate 另行轮转审计日志。
+轮转后 `--rebuild-audit` 会拒绝只用当前文件重建，须先还原完整审计历史。
+
+安装 `systemd/simple-hyper-log-maintenance.{service,timer}` 后执行
+`systemctl daemon-reload` 和 `systemctl enable --now simple-hyper-log-maintenance.timer`。
+用 `systemctl start simple-hyper-log-maintenance.service` 可立即检查一次；
+维护进程与账本 CLI 通过 `grid-economic-ledger.sqlite3.lock` 协调。
+
 `grid_economic_ledger.py` 是只读观察进程：它读取 worker 的 action audit、
 `server_batch.json` 和 Hyperliquid 公共历史接口，不加载私钥，也没有下单、改单或撤单能力。
 

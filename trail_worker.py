@@ -347,10 +347,23 @@ def build_worker_clients(
     *,
     need_exchange: bool = True,
 ) -> tuple[Any, Any | None, str, str, dict[str, Any]]:
+    # One SDK client can resolve all DEX assets. Share only within this run;
+    # account/price/order caches still refresh at the existing phase boundaries.
+    dex_names = sorted({
+        str(row.get("dex") or "")
+        for row in cache.get("grid_rows", [])
+        if row.get("status") == "active"
+        and str(row.get("network") or "mainnet") == network
+    })
+    shared_key = (network, timeout, need_exchange, tuple(dex_names))
+    shared = cache.setdefault("shared_worker_clients", {})
+    if len(dex_names) > 1 and shared_key in shared:
+        return shared[shared_key]
     started_at = time.monotonic()
     error = False
     try:
-        clients = build_clients(network, timeout, raw_coin, need_exchange=need_exchange)
+        kwargs = {"perp_dexs": dex_names} if len(dex_names) > 1 else {}
+        clients = build_clients(network, timeout, raw_coin, need_exchange=need_exchange, **kwargs)
     except Exception:
         error = True
         raise
@@ -362,7 +375,10 @@ def build_worker_clients(
             time.monotonic() - started_at,
             error,
         )
-    return instrument_worker_client_tuple(clients, cache)
+    result = instrument_worker_client_tuple(clients, cache)
+    if len(dex_names) > 1:
+        shared[shared_key] = result
+    return result
 
 
 def worker_api_stats_payload(cache: dict[str, Any]) -> dict[str, Any] | None:
