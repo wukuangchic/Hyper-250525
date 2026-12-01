@@ -195,37 +195,19 @@ JPY both 20 --offset 2% --tp 1% --sl 0.7%
 
 每张格子单同时持久化 `iteration`。旧 P0/P4 意图的 near/far 首批 GTC 单都从 `0` 开始；此后每次真实提交 ALO 都加 `1`。若 ALO 因 post-only 被拒并外移后重挂，外移重挂几次就继续累加几次。`grid --query` 的订单明细通过 `iter` 列显示该值；升级前已有单兼容记为 `0`。
 
-### 创建
+### 自动接管持仓
 
-```bash
-BTC grid --limit -300 300 --gap 0.5% --trend 10%
-BTC grid --limit 0 300 --gap 0.5% --min 20
-BTC grid --limit 200 300 --gap 0.5%
-BTC grid --limit 100 400 --avg 200
-BTC grid --limit -300 0
-```
+Worker 每轮读取已配置交易账户在原生和 HIP-3 DEX 的永续持仓。发现没有 Grid 的非零持仓时，为该账户和标的创建一条空 Grid，并让它参与本轮 P4 检查。P4、P3 和 P2 统一以零持仓为长期目标，现有经济链照常续单。重复读到同一仓位不会重复创建。
 
-仓位限制统一使用 `--limit MIN MAX`，按 signed 仓位价值表示范围：空仓为负数，多仓为正数。
+新建和现有 Grid 统一按 **maker 费率 + taker 费率 + 最小价格刻度相对中间价的比例** 计算固定 Gap。现有 Grid 在首次成功取得中间价和费率时重算一次，后续新单、续单及重挂外移使用该 Gap。现有挂单保留原价。自动创建的首档名义目标为 11 USDC（按交易所数量精度向上取整）；P4 仍按实际剩余的可减持仓限制数量。
 
-- `--limit -200 400`：仓位下限为空仓 200，上限为多仓 400。
-- `--limit 200 400`：永远保持多仓，范围为 200–400；低于 200 时不再减仓，高于 400 时不再加仓。
-- `--limit -400 0`：永远保持空仓，最多空仓 400。
-- `--limit -300 300`：多空都可以开，最大绝对仓位价值 300。
+### Worker 阶段
 
-参数：
-
-- `--gap`：P2、P3 和 P4 使用各 Grid 保存的固定间距。默认公式为 maker 费率 + taker 费率 + 最小价格刻度相对锚点价格的比例。
-- 不写 `--gap`，或写 `--gap 0` / `--gap 0%` 时，默认使用 `最小价格变动百分比 + 折扣后 takerFee + 折扣后 makerFee`。
-- `--trend`：数量倾向，默认 `0`；正数让买入数量大于卖出数量，负数让卖出数量大于买入数量。取消趋势用 `--modify --trend 0`。
-- `--avg` / `--trend` 只保留为基础下单 size 的兼容配置，不再驱动 top-up、密度或动态间距维护。
-- 修改 `--gap` 只影响后续 P0/P2/P3/P4/P6/P10 生成或外移的订单，以及 P7 重组、P8 聚合后交给 P3 的新债务单；既有 active 单不会被主动改价。P10 的已有 source 单也不会因为修改配置而立即撤单。
-- `--min 20`：每张子单价值至少 20；不填时按交易所最小名义价值。
-- `--total`、旧 `--max` 和旧 `--long` / `--short` / `--abs` 都不再作为推荐 grid 参数；新命令使用 `--limit MIN MAX`。
 - P0 `panic`：沿用 panic 比率和数量上限执行紧急只减仓。新版 P0 成交后记录实际减仓，不再派生反向开仓；升级前已存在的意图照常对账。
 - P1 `terminal`：当账户 `withdrawable < 10` 时，每个账户（跨 DEX 合并计算）每轮最多撤一张真正占用保证金的非 reduce-only、`grid_leg=0` active 单，并按交易所订单时间从旧到新选择。reduce-only 挂单不占用保证金，P1 不撤；交易所确认撤单成功后才从 batch 移除，后续不再维护。
 - P2 `replacement`：处理确认成交的 active 格子单，以实际成交价为锚点在反方向 `1 * gap` 提交 ALO。部分成交还要先看原单属性：原单 `grid_leg=1` 且余单被交易所取消时，已成交部分终结、不衍生下一腿，未成交部分进入 P8；原单 `grid_leg=0` 时才按实际成交量衍生新的 `grid_leg=1`。衍生单提交前按实际成交量和衍生价格预判订单价值；严格 `< 10 USDC` 时，按该币种数量精度向上扩充到可提交的最小 size，使订单价值至少达到 `10 USDC`，然后正常提交；等于 `10 USDC` 时不扩充。提交前仍按当前仓位判断 reduce-only。
 - P3 `debt queue`：所有未能挂出的 `grid_leg=1` 都是必须重试的债务队列项；只有交易所明确返回保证金不足时状态才记为 `margin`，超时、限流、网络或其他提交失败记为 `chain_debt`。交易所明确返回最低成交金额不足（包括 `minTradeNtlRejected`）时不在 P3 逐笔重试，而是保持原 size 进入同 Grid、同方向 P8 聚合；已有同类 P3 债务也会自动迁移。每轮 P3 根据当前快照构建队列，按 `p3_queue_seq` 从大到小（后进先出）逐项恢复；保留所有已有队列号，不重编号。同一轮使用固定快照，重新入队项不会在该轮再次处理，进入 P3 时读取 `withdrawable` 并锁定本轮额度：`withdrawable > 1` 可处理 1 笔、`> 2` 可处理 2 笔，依此递增，`> 10` 时封顶 10 笔；等于整数门槛时不进入下一档。交易所每轮元数据标记 `isDelisted=true` 的品种不进入可恢复候选池，不占扫描位或恢复额度；其原记录、状态、size、经济链和 seq 全部保留，每轮审计 `grid_p3_delisted_skipped`。提交路径也检查该标记，后续新一轮元数据确认可交易后才重新具备候选资格，不写死币种黑名单。P3 成功提交后会从本轮预计余额中扣除该单按当前杠杆估算的保证金。若预计提交后会触发 P9，则先用 P9 同一套“预计保证金 × 相对 mid 偏离率”给新单和现有 active 非 reduce-only 单评分：新单会成为 P9 第一撤单目标时不请求交易所，保留原队列号并继续检查下一项，不因本地预测推迟启动或延长 P9 冷却；若另一张现有订单得分更高，则允许提交，让后续 P9 完成从远单到近单的资金重排。P3 仍要求 raw deficit `< 0` 才提交，成功提交后退出 P3 队列（通常回到 active，若立即成交则交由 P2）；提交前若本单按当前持仓方向被判为 reduce-only、但数量超过当前持仓扣除同方向已有 reduce-only 挂单后的可减仓容量，则改为非 reduce-only，允许按 P3 风险门槛穿过零；若交易所仍明确返回“会增加仓位”，同一笔继续保留即时非 reduce-only fallback；未知失败移到队尾，已知可重试失败保留原队列号。`grid_leg=0` 提交失败则直接终结。P7 重组和 P8 聚合产生的订单也以 `chain_debt` 写入，等下一轮进入同一队列；P8 债务保持原累计 size，若向外移价后 value 回落到 `<= 10 USDC`，不扩量并退回 P8 继续累计。 标记为零目标减仓的债务保留只减仓属性。
-- P4 `zero-target`：当同币种的绝对预计净敞口严格大于 10 USDC，且实际仍有同方向仓位时，优先给最新可用的 P3 减仓债务分配全局最大 seq + 1。找不到候选时，以 mid ± 固定 gap 生成一张只减仓债务，数量受可减持仓和最低金额约束。P3 在下一轮按降序恢复。
+- P4 `zero-target`：当同币种的绝对预计净敞口严格大于 10 USDC，且实际仍有同方向仓位时，优先给最新可用的 P3 减仓债务分配全局最大 seq + 1。找不到候选时，以 mid 上方 2 × Gap 挂卖单减多仓，或以 mid 下方 2 × Gap 挂买单减空仓。每轮最多新建一张只减仓阶梯单并加入 P3，数量受可减持仓和最低金额约束。P3 在下一轮按降序恢复。
 - P5 `anomaly`：只在 raw deficit `< -100` 时运行。记录中的 OID 异常消失后，只有找到同一 OID 的成交记录，才确认 partial fill：`grid_leg=0` 按实际成交量交给 P2，`grid_leg=1` 的已成交部分终结、剩余部分按原挂单价格进入 P8。仅凭交易所状态里的 `origSz > sz` 不足以证明成交，因为订单可能先被原地改单缩小；若找不到同一 OID 的成交记录，则按未成交整单处理，`grid_leg=1` 保留本地原始 size，以新的队列 seq 加入 P3 队尾，`grid_leg=0` 直接从 batch 移除。P5→P3 只重置 `p3_queue_seq`，保留原有 `economic_chain_id`。
 - P6 `legacy-pause`：仅用于过渡。升级时现有 active 统一记为 `grid_leg=0`，现有 paused 统一转为 `legacy_pause + grid_leg=1`。当 `withdrawable > 3` 时，每个账户（跨 DEX 合并计算）每轮只恢复一张相对盘口最近的 legacy pause；`withdrawable <= 3` 不恢复。恢复后进入普通 P3 债务队列。
 - P7 `debt-restructure`：仅在 `raw deficit < -100` 且 `withdrawable < 5` 时运行；每个账户（跨 DEX、跨币种合并）每轮最多操作一组，且该币种 BUY/SELL 两侧 active 数量都必须 `> 5`。候选币种按债务估值降序处理：`min(active leg1 BUY 总数量, active leg1 SELL 总数量) × 该币种最小下单 value ÷ maxLeverage`；最小下单 value 取该 Grid 的 `min_order_value`，缺省使用系统最小值。已有未完成的 P7 撤单意图优先续处理。满足后选择 active `grid_leg=1` 的最远 BUY 和 SELL（不筛选 reduce-only），撤销两腿后按原跨度围绕当前 mid 对称规划；共同 size 取两腿较小值，较大一腿的剩余 size 按原价格、原方向进入同 Grid 的 P8 桶，不在两侧之间凭空增减。平移后的 BUY 继续继承原 BUY 的 `economic_chain_id`，SELL 继续继承原 SELL 的链号。两腿都撤销成功后，成对重组的新单以 `chain_debt` 写入，下一轮进入普通 P3 队列；尾数严格大于 `10 USDC` 时由同轮 P8 晋升，否则继续本地累计。若只有一腿撤销成功，则把已撤销的一腿按原属性恢复为 P3 债务。网络错误和部分撤单结果会持久化意图并在后续轮次重试。
@@ -242,41 +224,17 @@ BTC grid --limit -300 0
 
 上线前已进入 P10 的订单继续按交易所状态核对。未撤的原单保留，确认撤单但尚未发送 IOC 的原单回到 P3。已发送的 IOC 继续按 cloid 和成交记录对账。
 
-### 修改
+### 查询和取消
+
+网页 Grid 面板和 `BTC grid --query` 用于查看状态。手动创建、修改、反转和接管已有挂单的 Grid 命令已停用。普通买卖命令仍可用于手动建仓。
 
 ```bash
-BTC grid --modify --limit -500 500
-BTC grid --modify --limit -300 0
-BTC grid --modify --limit 200 500
-BTC grid --modify --gap 0.3%
-BTC grid --modify --gap 0
-BTC grid --modify --trend 0
-BTC grid --modify --avg 200
-BTC grid --modify --min 20
-BTC grid --modify --add 10
-BTC grid --modify --add -10
-xyz:SPCX grid --reverse
-```
-
-- 所有 `--modify` 都只更新策略配置，不会主动撤销或重铺现有 grid 子单；新参数从以后生成的新单开始生效。
-- `--modify --add N` 会把当前 signed `limit` 的上下限同时加上 `N` 美元；如果当前配置了 `avg`，也会同时加上 `N`。例如 `--limit -300 300 --avg 50` 执行 `--modify --add 10` 后变为 `--limit -290 310 --avg 60`；`--add -10` 则三项都减去 10。未设置 `avg` 时只平移 `limit`。
-- `grid --reverse` 会原地翻转当前策略的 signed 仓位范围和 `avg`，不会主动撤销或重铺现有子单。例如 `--limit -25 500 --avg 50` 会变为 `--limit -500 25 --avg -50`；未设置 `avg` 时仍保持未设置。
-- 模式、仓位范围或最低下单额变化不会触发旧式批量撤单；现有订单成交后的下一张 replacement 才按最新配置和仓位重新判断方向与 reduce-only。
-- 从 `avg` 模式切回无方向的普通网格可使用 `--modify --trend 0`。
-- `--modify` 只改变命令中明确提供的参数；例如只传 `--trend` 时会沿用原来的 gap，只传 `--gap` 时也会沿用原来的 trend。`--modify --gap 0` 会按当前价格和费率重算默认 gap。
-- P4 按零目标和实际敞口判断，不使用 `--limit` 作为减仓目标。
-
-### 查询、恢复、取消
-
-```bash
-BTC grid --recover --limit -300 300 --gap 0.5%
 BTC grid --query
 BTC --cancel grid
 ```
 
-- `BTC grid --recover --limit -300 300 --gap 0.5%` 会把当前该币普通 limit open orders 接管为 `grid_leg=0`，用于服务器断点或 JSON 丢失后的人工恢复。
 - `BTC grid --query` 会展示该币 grid 的 limit/min/gap/仓位、买卖两边 active 数量，并把订单分成两个互不重复的区域：`Grid Orders` 不显示 `margin/chain_debt`，列出 side/leg/iter/source/price/size/value/economic_chain_id/链盈亏/oid/updated；`P3 Queue` 只显示本次查询币种的债务，列出 seq/side/leg/iter/source/status/price/size/value/economic_chain_id/链盈亏/updated。链盈亏从只读经济账本加载，未闭合或尚无成交的链显示 `0`，账本不可读时显示 `-`。账户总览仍显示跨币种的完整 P3 队列。
-- `BTC --cancel grid` 会取消服务器维护的网格和所有活跃子单。
+- `BTC --cancel grid` 会取消当前 Grid 和所有活跃子单。如果交易所仍有该标的持仓，Worker 在后续轮次可再次创建 Grid。
 
 ### Worker 行为
 

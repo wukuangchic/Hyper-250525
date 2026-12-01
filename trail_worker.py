@@ -27,7 +27,9 @@ from hl_order import (  # noqa: E402
     DEFAULT_SLIPPAGE,
     GRID_TARGET_ORDERS_PER_SIDE,
     SERVER_BATCH_PATH,
+    all_dex_names,
     asset_requires_isolated_margin,
+    coin_dex,
     build_clients,
     build_grid_limit_order_plan,
     build_trigger_order_plan,
@@ -1790,27 +1792,45 @@ def lifecycle_zero_target_available_size(ctx: dict[str, Any], position_size: Dec
     return max(Decimal("0"), abs(position_size) - reserved_size)
 
 
-def lifecycle_p4_use_fixed_fee_gap(row: dict[str, Any], ctx: dict[str, Any]) -> bool:
-    """Resolve legacy custom spacing once, using the existing fee and tick formula."""
+GRID_GAP_FORMULA_VERSION = 1
+
+
+def fixed_grid_gap_fields(
+    info: Any, account: str, asset: dict[str, Any], dex: str, mid: Decimal
+) -> dict[str, Any]:
+    args = Namespace(gap=None)
+    gap = resolve_grid_spacing(args, info, account, asset, dex, mid)
+    gap_text = decimal_to_plain(gap)
+    return {
+        "gap": args.resolved_grid_gap_spec[0],
+        "gap_rate": gap_text,
+        "effective_gap_rate": gap_text,
+        "grid_gap_formula_version": GRID_GAP_FORMULA_VERSION,
+        "grid_gap_anchor_mid": decimal_to_plain(mid),
+    }
+
+
+def lifecycle_use_fixed_fee_gap(row: dict[str, Any], ctx: dict[str, Any]) -> bool:
+    """Migrate existing Grid spacing once without changing its order records."""
     if (
-        not row.get("gap")
-        or "minTick" in str(row["gap"])
+        row.get("grid_gap_formula_version") == GRID_GAP_FORMULA_VERSION
         or ctx["asset"].get("isDelisted") is True
-        or not ctx.get("current_mid")
     ):
         return False
-    args = Namespace(gap=None)
-    gap = resolve_grid_spacing(
-        args, ctx["info"], ctx["account"], ctx["asset"], ctx["dex"], ctx["current_mid"]
-    )
+    mid = ctx.get("current_mid")
+    if mid is None or not mid.is_finite() or mid <= 0:
+        return False
+    try:
+        fields = fixed_grid_gap_fields(ctx["info"], ctx["account"], ctx["asset"], ctx["dex"], mid)
+    except Exception as exc:
+        print(f"trail_worker: fixed gap deferred for {ctx['coin']}: {type(exc).__name__}")
+        return False
     old_gap = row.get("gap_rate")
-    row["gap"] = args.resolved_grid_gap_spec[0]
-    row["gap_rate"] = decimal_to_plain(gap)
-    row["effective_gap_rate"] = row["gap_rate"]
+    row.update(fields)
     audit_grid_action(
         "grid_fixed_fee_gap_set",
         coin=ctx["coin"], grid_id=row.get("id"), previous_gap_rate=old_gap,
-        gap_rate=row["gap_rate"], anchor=decimal_to_plain(ctx["current_mid"]),
+        gap_rate=row["gap_rate"], anchor=row["grid_gap_anchor_mid"],
     )
     return True
 
@@ -1889,7 +1909,8 @@ def lifecycle_p4_zero_target_reduce(
     is_buy = reduce_side == "buy"
     gap_rate = decimal_or_none(row.get("gap_rate")) or Decimal("0")
     sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
-    raw_price = current_mid * (Decimal("1") - gap_rate if is_buy else Decimal("1") + gap_rate)
+    price_offset = current_mid * (2 * gap_rate)
+    raw_price = current_mid - price_offset if is_buy else current_mid + price_offset
     price = rounded_perp_price(raw_price, sz_decimals)
     if gap_rate <= 0 or price <= 0:
         if row.get("p4_zero_target_status") != "invalid_gap_or_price":
@@ -2875,7 +2896,10 @@ def next_outward_grid_price(row: dict[str, Any], asset: dict[str, Any], order: d
     if price is None or price <= 0:
         return None
     plan = order.get("plan")
-    gap = decimal_or_none(plan.get("grid_gap")) if isinstance(plan, dict) else None
+    if row.get("grid_gap_formula_version") == GRID_GAP_FORMULA_VERSION:
+        gap = decimal_or_none(row.get("gap_rate"))
+    else:
+        gap = decimal_or_none(plan.get("grid_gap")) if isinstance(plan, dict) else None
     if gap is None or gap <= 0:
         gap = Decimal(str(row["gap_rate"]))
     is_buy = bool(order.get("is_buy"))
@@ -11472,6 +11496,8 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
     counters = cache.setdefault("grid_lifecycle_counters", {}).setdefault(id(row), {})
 
     if phase == GRID_LIFECYCLE_PHASE_P0:
+        if cache.get("apply_fixed_grid_gap"):
+            changed = lifecycle_use_fixed_fee_gap(row, ctx) or changed
         changed = lifecycle_reconcile_birth_intents(row, ctx, cache) or changed
         ratio = grid_panic_ratio(row, ctx["position_size"], ctx["current_mid"], ctx["liquidation_px"])
         threshold = grid_panic_ratio_threshold(row)
@@ -11640,7 +11666,6 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     break
 
     elif phase == GRID_LIFECYCLE_PHASE_P4:
-        changed = lifecycle_p4_use_fixed_fee_gap(row, ctx) or changed
         account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
         attempt_key = (*account_key, ctx["coin"])
         if attempt_key in cache.setdefault("lifecycle_p0_attempted_coins", set()):
@@ -11779,12 +11804,113 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
     return row, changed
 
 
-def run_once() -> None:
+def discover_position_grids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Discover nonzero perp positions for the configured account before P0."""
+    networks = {"mainnet"} | {
+        str(row.get("network") or "mainnet")
+        for row in rows
+        if row.get("type") == "grid" and row.get("status") in {"active", "error"}
+    }
+    known = {
+        (str(row.get("network") or "mainnet"), str(row.get("account") or "").lower(),
+         batch_row_raw_coin(row).upper())
+        for row in rows
+        if row.get("type") == "grid" and row.get("coin")
+        and row.get("status") in {"active", "error"}
+    }
+    created = []
+    now = int(time.time())
+    for network in sorted(networks):
+        try:
+            info, _, account, _, _ = build_clients(network, 5, "BTC", need_exchange=False)
+            dex_names = all_dex_names(info)
+        except Exception as exc:
+            print(f"trail_worker: grid discovery {network} unavailable: {type(exc).__name__}")
+            continue
+        for dex in dex_names:
+            try:
+                positions = info.user_state(account, dex=dex).get("assetPositions", [])
+            except Exception as exc:
+                print(f"trail_worker: grid discovery {network}:{dex} unavailable: {type(exc).__name__}")
+                continue
+            for item in positions or []:
+                position = item.get("position") if isinstance(item, dict) else None
+                if not isinstance(position, dict):
+                    continue
+                raw_coin = str(position.get("coin") or "")
+                try:
+                    size = decimal_or_none(position.get("szi"))
+                except ArithmeticError:
+                    continue
+                if not raw_coin or size is None or not size.is_finite() or size == 0:
+                    continue
+                if dex and ":" not in raw_coin:
+                    raw_coin = f"{dex}:{raw_coin}"
+                if coin_dex(raw_coin) != dex:
+                    continue
+                key = (network, account.lower(), raw_coin.upper())
+                # Older rows without an account are already bound to this worker.
+                if key in known or (network, "", raw_coin.upper()) in known:
+                    continue
+                try:
+                    coin, asset = resolve_perp_asset(info, raw_coin)
+                    key = (network, account.lower(), coin.upper())
+                    if key in known or asset.get("isDelisted") is True:
+                        continue
+                    mid = decimal_or_none(info.all_mids(dex).get(coin))
+                    if mid is None or not mid.is_finite() or mid <= 0:
+                        continue
+                    gap_fields = fixed_grid_gap_fields(info, account, asset, dex, mid)
+                    sz_decimals = int(asset["szDecimals"])
+                    # The default first step has room for the reverse price
+                    # to move without immediately falling below the minimum.
+                    base_size = grid_size_for_min_notional(
+                        Decimal("0"), mid, sz_decimals, MIN_NOTIONAL * Decimal("1.1")
+                    )
+                except Exception as exc:
+                    print(f"trail_worker: grid discovery {network}:{raw_coin} deferred: {type(exc).__name__}")
+                    continue
+                known.add(key)
+                size_text = decimal_to_plain(base_size)
+                created.append({
+                    "id": f"{now}-grid-{network}-{uuid.uuid4().hex[:8]}",
+                    "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+                    "network": network, "account": account, "coin": coin,
+                    "raw_coin": coin, "dex": dex, "side": "grid",
+                    "target_position_value": "0", "position_limit_mode": "limit",
+                    "min_position_value": "-50", "max_position_value": "50",
+                    **gap_fields,
+                    "min_order_value": decimal_to_plain(MIN_NOTIONAL),
+                    "base_buy_size": size_text, "base_sell_size": size_text,
+                    "buy_size": size_text, "sell_size": size_text,
+                    "grid_tif": "Alo", "slippage": DEFAULT_SLIPPAGE, "sz_decimals": sz_decimals,
+                    "created_at": now, "updated_at": now, "levels": [],
+                    "grid_creation_source": "position_discovery",
+                })
+    return created
+
+
+def run_once(*, discover_positions: bool = False) -> None:
     rows = load_server_batch()
     rows, cancelled_grids_pruned = prune_cancelled_grid_rows(rows)
     cancelled_levels_pruned = prune_grid_level_history(rows)
     if cancelled_grids_pruned or cancelled_levels_pruned:
         save_server_batch(rows)
+    if discover_positions:
+        created = discover_position_grids(rows)
+        rows.extend(created)
+        normalized = False
+        for row in rows:
+            if grid_row_recoverable_from_error(row) and row.get("target_position_value") != "0":
+                row["target_position_value"] = "0"
+                normalized = True
+        if created or normalized:
+            save_server_batch(rows)
+        for row in created:
+            audit_grid_action(
+                "grid_created_from_position", network=row["network"], coin=row["coin"],
+                grid_id=row["id"], gap_rate=row["gap_rate"],
+            )
     lifecycle_prepare_economic_chain_ids(rows)
     active_trail_indexes = [
         index
@@ -11804,6 +11930,7 @@ def run_once() -> None:
     mids_cache: dict[tuple[str, str], dict[str, Any]] = {}
     grid_cache: dict[str, Any] = {
         "grid_rows": rows,
+        "apply_fixed_grid_gap": discover_positions,
         "run_started_at": int(time.time()),
         "run_monotonic_started_at": time.monotonic(),
         "p10_chain_realized_surplus": load_economic_chain_realized_surplus_map(),
@@ -11965,7 +12092,7 @@ def main() -> None:
         if not acquired:
             print("trail_worker: previous run still active, skipping")
             return
-        run_once()
+        run_once(discover_positions=True)
 
 
 if __name__ == "__main__":

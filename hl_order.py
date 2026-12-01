@@ -2178,6 +2178,7 @@ def query_grid(args: argparse.Namespace) -> None:
         summary = [
             ("coin", coin),
             ("status", str(row.get("status", ""))),
+            ("target_position_value", str(row.get("target_position_value", "0"))),
             ("limit", grid_limit_display(row)),
             ("min", str(row.get("min_order_value", MIN_NOTIONAL))),
             ("position", f"{decimal_to_plain(position_size)} / {decimal_to_display(position_value)}"),
@@ -5405,6 +5406,9 @@ def place_order(args: argparse.Namespace) -> None:
         query_account(args)
         return
 
+    if args.grid:
+        raise ValueError("Grid is created from open positions by the worker. Use COIN grid --query to view it.")
+
     info, exchange, account, signer, role = build_clients(args.network, args.timeout, args.coin)
     coin, asset = resolve_perp_asset(info, args.coin)
     dex = coin_dex(coin)
@@ -5503,56 +5507,6 @@ def place_order(args: argparse.Namespace) -> None:
             max_leverage,
             price_rate,
         )
-        return
-
-    if args.grid:
-        if args.grid_recover:
-            recover_grid_batch_order(
-                args,
-                info,
-                account,
-                coin,
-                dex,
-                asset,
-                current_mid,
-                slippage,
-                price_rate,
-            )
-            return
-        if args.grid_modify or args.grid_reverse:
-            modify_grid_batch_order(
-                args,
-                exchange,
-                info,
-                account,
-                coin,
-                dex,
-                asset,
-                max_leverage,
-                current_mid,
-                slippage,
-                price_rate,
-            )
-            return
-        ensure_no_duplicate_grid_batch(load_server_batch(), args.network, account, coin)
-        plans = build_grid_orders(args, info, account, dex, exchange, coin, asset, amount, current_mid, slippage)
-        if args.verbose:
-            print("dex:", dex or "default")
-            print("current_mid:", mids.get(coin))
-            print("max_leverage:", max_leverage)
-            print("grid_orders:", 0)
-            print("grid_birth:", "waiting for P4 limit-chase")
-        # Finite-chain grids start empty.  P4 limit-chase is the only birth
-        # source for a new empty grid; it creates the first grid_leg=1 order
-        # only after its IOC market order has actually filled.
-        row = build_grid_batch_row(args, account, coin, dex, asset, plans, [], amount, slippage)
-        row["levels"] = []
-        row["grid_lifecycle_version"] = 2
-        row.pop("target_orders_per_side", None)
-        row["note"] = "finite-chain grid waiting for P4 limit-chase birth"
-        if not args.dry_run:
-            append_server_batch_or_cancel_orders(row, exchange, coin, set())
-        print_grid_batch_status(row, price_rate)
         return
 
     is_buy = parse_side(args.side)
@@ -6334,7 +6288,7 @@ def parse_args() -> argparse.Namespace:
         if len(selected_grid_limits) > 1:
             parser.error("grid accepts only one position range option; use --limit MIN MAX")
         if not args.query and not args.grid_modify and not args.grid_reverse and not selected_grid_limits:
-            parser.error("grid orders require --limit MIN MAX")
+            parser.error("Grid creation is automatic. Use COIN grid --query to view an active grid.")
         if args.grid_recover and not selected_grid_limits:
             parser.error("grid --recover requires --limit MIN MAX")
         try:

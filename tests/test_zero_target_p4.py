@@ -1,13 +1,18 @@
 import unittest
+from argparse import Namespace
 from decimal import Decimal
 from unittest.mock import patch
 
+from hl_order import place_order
 from trail_worker import (
     GRID_CHAIN_DEBT_STATUS,
+    discover_position_grids,
     lifecycle_p3_pending_pool,
     lifecycle_p3_reduce_only_capacity_fallback,
-    lifecycle_p4_use_fixed_fee_gap,
+    lifecycle_use_fixed_fee_gap,
+    next_outward_grid_price,
     lifecycle_p4_zero_target_reduce,
+    run_once,
 )
 
 
@@ -26,8 +31,10 @@ class ZeroTargetP4Tests(unittest.TestCase):
         }
         self.cache = {"grid_rows": [self.row]}
 
-    def test_legacy_custom_gap_is_resolved_once(self):
-        self.row["gap"] = "1%"
+    def test_existing_gap_is_resolved_once_even_if_old_formula_is_labeled(self):
+        self.row["gap"] = "1% (minTick + maker + taker)"
+        resting = {"price": "100", "status": "active", "is_buy": False, "plan": {"grid_gap": "0.01"}}
+        self.row["levels"] = [resting]
         self.ctx.update(info=object(), account="account", dex="xyz")
 
         def resolve(args, *unused):
@@ -36,10 +43,14 @@ class ZeroTargetP4Tests(unittest.TestCase):
 
         with patch("trail_worker.resolve_grid_spacing", side_effect=resolve) as calculate:
             with patch("trail_worker.audit_grid_action"):
-                self.assertTrue(lifecycle_p4_use_fixed_fee_gap(self.row, self.ctx))
-                self.assertFalse(lifecycle_p4_use_fixed_fee_gap(self.row, self.ctx))
+                self.assertTrue(lifecycle_use_fixed_fee_gap(self.row, self.ctx))
+                self.assertFalse(lifecycle_use_fixed_fee_gap(self.row, self.ctx))
         calculate.assert_called_once()
         self.assertEqual(self.row["gap_rate"], "0.0002")
+        self.assertEqual(self.row["grid_gap_anchor_mid"], "100")
+        self.assertEqual(resting["price"], "100")
+        self.assertEqual(resting["plan"]["grid_gap"], "0.01")
+        self.assertEqual(next_outward_grid_price(self.row, self.ctx["asset"], resting), Decimal("100.02"))
 
     def test_promotes_a_single_existing_reduction_each_round(self):
         debt = {
@@ -71,7 +82,7 @@ class ZeroTargetP4Tests(unittest.TestCase):
             self.assertEqual(lifecycle_p4_zero_target_reduce(self.row, self.ctx, self.cache),
                              ("enqueued", True))
         order, = self.row["levels"]
-        self.assertEqual((order["side"], order["price"], order["size"]), ("sell", "101", "0.12"))
+        self.assertEqual((order["side"], order["price"], order["size"]), ("sell", "102", "0.12"))
         self.assertTrue(order["zero_target_reduce_only"])
         self.ctx["open_orders"] = [
             {"coin": "xyz:SPCX", "side": "A", "limitPx": "100", "sz": "0.13", "reduceOnly": True},
@@ -82,3 +93,92 @@ class ZeroTargetP4Tests(unittest.TestCase):
                          ("within_threshold", True))
         self.assertEqual(self.row["p4_zero_target_projected_value"], "10")
         self.assertEqual(len(self.row["levels"]), 1)
+
+
+
+class AutomaticGridTests(unittest.TestCase):
+    def test_worker_discovers_native_and_hip3_positions_once(self):
+        class Info:
+            def perp_dexs(self):
+                return [None, {"name": "xyz"}, {"name": "other"}]
+
+            def user_state(self, account, dex):
+                if dex == "other":
+                    raise TimeoutError
+                sizes = {"": {"BTC": "1", "FLAT": "0"}, "xyz": {"SPCX": "-1", "OLD": "1"}}
+                return {"assetPositions": [
+                    {"position": {"coin": coin, "szi": size}}
+                    for coin, size in sizes[dex].items()
+                ]}
+
+            def meta(self, dex):
+                names = ["BTC"] if not dex else ["xyz:SPCX", "xyz:OLD"]
+                return {"universe": [
+                    {"name": name, "szDecimals": 2, "isDelisted": name.endswith("OLD")}
+                    for name in names
+                ]}
+
+            def all_mids(self, dex):
+                return {"BTC": "100"} if not dex else {"xyz:SPCX": "100"}
+
+        def resolve(args, *unused):
+            args.resolved_grid_gap_spec = ["1% (minTick + maker + taker)"]
+            return Decimal("0.01")
+
+        with (
+            patch("trail_worker.build_clients", return_value=(Info(), None, "account", "", {})) as clients,
+            patch("trail_worker.resolve_grid_spacing", side_effect=resolve) as spacing,
+            patch("trail_worker.audit_grid_action"),
+        ):
+            rows = discover_position_grids([])
+            self.assertEqual([row["coin"] for row in rows], ["BTC", "xyz:SPCX"])
+            self.assertEqual(discover_position_grids(rows), [])
+            self.assertEqual(spacing.call_count, 2)
+            self.assertTrue(all(c.kwargs["need_exchange"] is False for c in clients.call_args_list))
+            for row, inventory in zip(rows, (Decimal("1"), Decimal("-1"))):
+                self.assertEqual(row["target_position_value"], "0")
+                self.assertEqual(row["grid_gap_formula_version"], 1)
+                self.assertEqual(row["levels"], [])
+                ctx = {
+                    "coin": row["coin"], "asset": {"szDecimals": 2},
+                    "position_size": inventory, "position_value": Decimal("100"),
+                    "current_mid": Decimal("100"), "now": 123, "open_orders": [],
+                }
+                self.assertEqual(lifecycle_p4_zero_target_reduce(row, ctx, {}), ("enqueued", True))
+                order, = row["levels"]
+                self.assertEqual(order["price"], "102" if inventory > 0 else "98")
+                self.assertTrue(order["reduce_only"])
+
+    def test_new_grid_is_persisted_before_first_p4_scan(self):
+        new = {
+            "id": "auto-1", "coin": "BTC", "type": "grid", "status": "active",
+            "target_position_value": "0", "levels": [],
+        }
+        seen = []
+
+        def maintain(row, cache):
+            seen.append(cache["grid_action_phase"])
+            self.assertIs(row, new)
+            return row, False
+
+        with (
+            patch("trail_worker.load_server_batch", return_value=[]),
+            patch("trail_worker.discover_position_grids", return_value=[new]),
+            patch("trail_worker.save_server_batch") as save,
+            patch("trail_worker.load_economic_chain_realized_surplus_map", return_value={}),
+            patch("trail_worker.audit_grid_action") as audit,
+            patch("trail_worker.maintain_grid", side_effect=maintain),
+        ):
+            # Creation audit uses the persisted network and gap.
+            new.update(network="mainnet", gap_rate="0.01")
+            run_once(discover_positions=True)
+            save.assert_called_once_with([new])
+            audit.assert_called_once()
+            self.assertIn("p4", seen)
+            self.assertNotIn("p3", seen)
+
+    def test_manual_grid_write_is_rejected_before_connecting(self):
+        with patch("hl_order.build_clients") as connect:
+            with self.assertRaisesRegex(ValueError, "created from open positions"):
+                place_order(Namespace(grid=True, query=False))
+        connect.assert_not_called()

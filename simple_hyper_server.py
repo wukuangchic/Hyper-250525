@@ -1018,30 +1018,6 @@ GRID_HTML = r"""<!doctype html>
       line-height: 1.25;
     }
 
-    .modify-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 9px;
-    }
-
-    .modify-grid .wide {
-      grid-column: 1 / -1;
-    }
-
-    .command-preview {
-      margin: 0;
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      padding: 9px;
-      background: #fff;
-      color: var(--muted);
-      font-family: "SF Mono", Menlo, Consolas, monospace;
-      font-size: 11px;
-      line-height: 1.45;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-
     .metric {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -1150,7 +1126,7 @@ GRID_HTML = r"""<!doctype html>
         grid-template-columns: minmax(320px, 0.8fr) minmax(560px, 1.2fr);
         grid-template-areas:
           "controls active"
-          "modify summary"
+          "summary summary"
           "raw orders";
       }
 
@@ -1160,10 +1136,6 @@ GRID_HTML = r"""<!doctype html>
 
       .active-panel {
         grid-area: active;
-      }
-
-      .modify-panel {
-        grid-area: modify;
       }
 
       .summary-panel {
@@ -1230,53 +1202,6 @@ GRID_HTML = r"""<!doctype html>
         </div>
       </section>
 
-      <section class="panel modify-panel">
-        <h2 class="section-title">Quick Modify</h2>
-        <form id="modifyForm" class="modify-grid" autocomplete="off">
-          <div class="field">
-            <label for="limitMode">Limit</label>
-            <select id="limitMode">
-              <option value="abs">abs</option>
-              <option value="long">long</option>
-              <option value="short">short</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="maxPosition">Max</label>
-            <input id="maxPosition" inputmode="decimal" autocomplete="off" placeholder="300">
-          </div>
-          <div class="field">
-            <label for="minPosition">Min</label>
-            <input id="minPosition" inputmode="decimal" autocomplete="off" placeholder="0">
-          </div>
-          <div class="field">
-            <label for="gap">Gap</label>
-            <input id="gap" autocomplete="off" placeholder="0.5%">
-          </div>
-          <div class="field">
-            <label for="minOrder">Min Order</label>
-            <input id="minOrder" inputmode="decimal" autocomplete="off" placeholder="20">
-          </div>
-          <div class="field">
-            <label for="strategyMode">Strategy</label>
-            <select id="strategyMode">
-              <option value="keep">keep</option>
-              <option value="avg">avg</option>
-              <option value="trend">trend</option>
-            </select>
-          </div>
-          <div class="field wide">
-            <label for="strategyValue">Strategy Value</label>
-            <input id="strategyValue" autocomplete="off" placeholder="200 or 10%">
-          </div>
-          <div class="field wide">
-            <label>Command</label>
-            <pre id="modifyCommand" class="command-preview">Pick an active grid.</pre>
-          </div>
-          <button id="applyModify" type="submit" class="full wide" disabled>Apply Modify</button>
-        </form>
-      </section>
-
       <section class="panel summary-panel">
         <h2 class="section-title">Summary</h2>
         <div id="summary" class="summary">
@@ -1320,7 +1245,6 @@ GRID_HTML = r"""<!doctype html>
       $("refresh").disabled = busy;
       $("detailRefresh").disabled = busy;
       $("clear").disabled = busy;
-      $("applyModify").disabled = busy || !state.selected_grid;
       setStatus(busy ? "Loading" : "Ready", !busy);
     }
 
@@ -1354,18 +1278,6 @@ GRID_HTML = r"""<!doctype html>
       return data;
     }
 
-    async function apiRun(command) {
-      const response = await fetch("/api/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...credentials(), command }),
-      });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok || data.ok === false) {
-        throw new Error(data.error || `HTTP ${response.status}`);
-      }
-      return data;
-    }
 
     function cleanCell(value) {
       return String(value || "").trim();
@@ -1513,10 +1425,8 @@ GRID_HTML = r"""<!doctype html>
         const meta = document.createElement("div");
         meta.className = "grid-card-meta";
         const items = [
-          ["limit", `${grid.limit_mode} ${grid.min_position_value || "0"}..${grid.max_position_value || "-"}`],
+          ["target", "0 USDC"],
           ["gap", grid.gap || "-"],
-          ["avg", grid.avg || "-"],
-          ["trend", grid.trend || "0"],
           ["active", `B${grid.active_buy} / S${grid.active_sell}`],
           ["min", grid.min_order_value || "-"],
         ];
@@ -1530,62 +1440,9 @@ GRID_HTML = r"""<!doctype html>
       }
     }
 
-    function populateModifyForm(grid) {
-      $("limitMode").value = grid.limit_mode || "abs";
-      $("minPosition").value = grid.min_position_value || "0";
-      $("maxPosition").value = grid.max_position_value || "";
-      $("gap").value = grid.gap || "";
-      $("minOrder").value = grid.min_order_value || "";
-      if (grid.avg) {
-        $("strategyMode").value = "avg";
-        $("strategyValue").value = grid.avg;
-      } else if (grid.trend && grid.trend !== "0") {
-        $("strategyMode").value = "trend";
-        $("strategyValue").value = grid.trend;
-      } else {
-        $("strategyMode").value = "keep";
-        $("strategyValue").value = "";
-      }
-      updateModifyPreview();
-    }
-
-    function shellQuote(value) {
-      const text = String(value || "");
-      if (/^[A-Za-z0-9_:%+.,=-]+$/.test(text)) return text;
-      return `'${text.replace(/'/g, "'\\''")}'`;
-    }
-
-    function buildModifyCommand() {
-      const coin = normalizeCoin($("coin").value);
-      if (!coin) return "";
-      const args = [coin, "grid", "--modify"];
-      const maxPosition = $("maxPosition").value.trim();
-      const minPosition = $("minPosition").value.trim();
-      if (maxPosition) {
-        args.push(`--${$("limitMode").value}`);
-        if (minPosition && minPosition !== "0") args.push(minPosition);
-        args.push(maxPosition);
-      }
-      const gap = $("gap").value.trim();
-      if (gap) args.push("--gap", gap);
-      const minOrder = $("minOrder").value.trim();
-      if (minOrder) args.push("--min", minOrder);
-      const strategyMode = $("strategyMode").value;
-      const strategyValue = $("strategyValue").value.trim();
-      if (strategyMode === "avg" && strategyValue) args.push("--avg", strategyValue);
-      if (strategyMode === "trend" && strategyValue) args.push("--trend", strategyValue);
-      return args.map(shellQuote).join(" ");
-    }
-
-    function updateModifyPreview() {
-      $("modifyCommand").textContent = buildModifyCommand() || "Pick an active grid.";
-      $("applyModify").disabled = !state.selected_grid;
-    }
-
     async function selectGrid(grid) {
       state.selected_grid = grid;
       $("coin").value = grid.coin || "";
-      populateModifyForm(grid);
       renderActiveGrids(state.active_grids);
       await loadDetail();
     }
@@ -1624,7 +1481,6 @@ GRID_HTML = r"""<!doctype html>
         renderActiveGrids(state.active_grids);
         if (state.selected_grid) {
           $("coin").value = state.selected_grid.coin;
-          populateModifyForm(state.selected_grid);
           await loadDetail();
         } else {
           renderSummary([]);
@@ -1641,28 +1497,6 @@ GRID_HTML = r"""<!doctype html>
       }
     }
 
-    async function applyModify(event) {
-      event.preventDefault();
-      if (!state.selected_grid) return;
-      const command = buildModifyCommand();
-      if (!command) return;
-      if (!confirm(`Run modify command?\n\n${command}`)) return;
-      try {
-        setBusy(true);
-        render(await apiRun(command));
-        const grids = await apiGrids();
-        state.active_grids = grids.grids || [];
-        state.selected_grid = state.active_grids.find((grid) => grid.coin === normalizeCoin($("coin").value)) || state.selected_grid;
-        renderActiveGrids(state.active_grids);
-        if (state.selected_grid) populateModifyForm(state.selected_grid);
-      } catch (error) {
-        $("raw").textContent = `error: ${error.message}`;
-        setStatus("Error", false);
-      } finally {
-        setBusy(false);
-      }
-    }
-
     function clearPage() {
       $("raw").textContent = "Ready.";
       renderSummary([]);
@@ -1670,13 +1504,11 @@ GRID_HTML = r"""<!doctype html>
       state.active_grids = [];
       state.selected_grid = null;
       renderActiveGrids([]);
-      $("modifyCommand").textContent = "Pick an active grid.";
       setStatus("Ready", false);
     }
 
     $("gridForm").addEventListener("submit", refresh);
     $("detailRefresh").addEventListener("click", () => loadDetail());
-    $("modifyForm").addEventListener("submit", applyModify);
     $("clear").addEventListener("click", clearPage);
     $("activeGrids").addEventListener("click", (event) => {
       if (!(event.target instanceof Element)) return;
@@ -1685,10 +1517,6 @@ GRID_HTML = r"""<!doctype html>
       const grid = state.active_grids.find((item) => item.id === button.dataset.gridId);
       if (grid) selectGrid(grid);
     });
-    for (const id of ["coin", "limitMode", "maxPosition", "minPosition", "gap", "minOrder", "strategyMode", "strategyValue"]) {
-      $(id).addEventListener("input", updateModifyPreview);
-      $(id).addEventListener("change", updateModifyPreview);
-    }
   </script>
 </body>
 </html>
@@ -1763,7 +1591,7 @@ README_HTML = r"""<!doctype html>
         <li><code>tp/sl</code>: <code>--tp</code>, <code>--sl</code></li>
         <li><code>--reduce-only</code></li>
       </ul>
-      <p><code>both</code> creates two symmetric limit orders: buy below the center and sell above it. Use <code>--offset 2%</code> or <code>--offset 1500</code>; <code>--price</code> sets the center, otherwise current mid is used. Grid <code>--avg</code> targets a position value; far-side topups keep size fixed and widen the risk-adding side's gap with an asymptotic multiplier, and it is mutually exclusive with <code>--trend</code>. <code>--stop</code> / <code>--take</code> are entry triggers. <code>--stop</code> is breakout style and <code>--take</code> is if-touched style. You can append <code>+50</code>, <code>-50</code>, <code>+0.2%</code>, or <code>-0.2%</code> to set the post-trigger limit price; without a suffix the order is a market trigger. <code>--stop-limit</code> / <code>--take-limit</code> still work as explicit equivalents. Percent is literal: <code>70000+2%</code> means <code>71400</code>, while <code>70140</code> is <code>70000+0.2%</code>. These trigger-limit styles are not <code>ALO</code>; only plain limit orders use <code>--tif</code>. <code>--tp</code> / <code>--sl</code> also accept absolute prices, absolute prices plus offsets, or relative percentages from the entry / position price such as <code>2%+0.1%</code>. Unsigned TP/SL percentages auto-follow side: long TP up and SL down, short TP down and SL up. You can append <code>d0.6</code> or <code>d60%</code> to close only part of the order. <code>--for COUNT STEP</code> is a count ladder, <code>--while END STEP</code> is a range ladder, and <code>--while END --for COUNT</code> auto-calculates the step so the ladder has exactly <code>COUNT</code> legs. <code>--range START END STEP</code> is shorthand for <code>--price START --while END STEP</code>; <code>--range START END --for COUNT</code> auto-calculates the step from explicit start to end. <code>--total</code> divides total notional across ladder or symmetric legs. Use <code>--explain</code> to print the parsed plan without submitting. Ordinary ladders can also carry <code>--tp</code> / <code>--sl</code>, with each ladder leg getting its own bracket. Trigger ladders can also use <code>--stop</code> / <code>--take</code> so each leg gets its own trigger anchor. That trigger-ladder mode can work with <code>--reduce-only</code>, but it cannot share the same submit with <code>--tp</code> / <code>--sl</code> because <code>normalTpsl</code> requires a non-trigger main order. It is different from <code>--scale</code>, which splits a total amount evenly. <code>--level</code> sets the same-side book depth.</p>
+      <p><code>both</code> creates two symmetric limit orders: buy below the center and sell above it. Use <code>--offset 2%</code> or <code>--offset 1500</code>; <code>--price</code> sets the center, otherwise current mid is used. Grid automatically follows open perpetual positions toward a zero inventory target. Use the Grid page to view it. <code>--stop</code> / <code>--take</code> are entry triggers. <code>--stop</code> is breakout style and <code>--take</code> is if-touched style. You can append <code>+50</code>, <code>-50</code>, <code>+0.2%</code>, or <code>-0.2%</code> to set the post-trigger limit price; without a suffix the order is a market trigger. <code>--stop-limit</code> / <code>--take-limit</code> still work as explicit equivalents. Percent is literal: <code>70000+2%</code> means <code>71400</code>, while <code>70140</code> is <code>70000+0.2%</code>. These trigger-limit styles are not <code>ALO</code>; only plain limit orders use <code>--tif</code>. <code>--tp</code> / <code>--sl</code> also accept absolute prices, absolute prices plus offsets, or relative percentages from the entry / position price such as <code>2%+0.1%</code>. Unsigned TP/SL percentages auto-follow side: long TP up and SL down, short TP down and SL up. You can append <code>d0.6</code> or <code>d60%</code> to close only part of the order. <code>--for COUNT STEP</code> is a count ladder, <code>--while END STEP</code> is a range ladder, and <code>--while END --for COUNT</code> auto-calculates the step so the ladder has exactly <code>COUNT</code> legs. <code>--range START END STEP</code> is shorthand for <code>--price START --while END STEP</code>; <code>--range START END --for COUNT</code> auto-calculates the step from explicit start to end. <code>--total</code> divides total notional across ladder or symmetric legs. Use <code>--explain</code> to print the parsed plan without submitting. Ordinary ladders can also carry <code>--tp</code> / <code>--sl</code>, with each ladder leg getting its own bracket. Trigger ladders can also use <code>--stop</code> / <code>--take</code> so each leg gets its own trigger anchor. That trigger-ladder mode can work with <code>--reduce-only</code>, but it cannot share the same submit with <code>--tp</code> / <code>--sl</code> because <code>normalTpsl</code> requires a non-trigger main order. It is different from <code>--scale</code>, which splits a total amount evenly. <code>--level</code> sets the same-side book depth.</p>
     </section>
     <section>
       <h2>Flow</h2>
