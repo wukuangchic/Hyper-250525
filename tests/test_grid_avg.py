@@ -632,7 +632,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertTrue(exchange.request[-1])
         self.assertEqual(info.book_calls, 1)
 
-    def test_p2_limit_return_buy_crosses_zero_without_reduce_only(self) -> None:
+    def test_p2_reducing_buy_keeps_reduce_only_outside_legacy_limit(self) -> None:
         class FakeInfo:
             def l2_snapshot(self, coin):
                 return {"levels": [[{"px": "119.9"}], [{"px": "120.1"}]]}
@@ -668,9 +668,9 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(count, 1)
         child = row["levels"][0]
         self.assertEqual(child["side"], "buy")
-        self.assertFalse(exchange.request[-1])
-        self.assertFalse(child["reduce_only"])
-        self.assertTrue(child["p2_limit_return_non_reduce_only"])
+        self.assertTrue(exchange.request[-1])
+        self.assertTrue(child["reduce_only"])
+        self.assertTrue(child["zero_target_reduce_only"])
 
     def test_limit_return_non_reduce_only_only_applies_toward_breached_range(self) -> None:
         row = {
@@ -1593,7 +1593,7 @@ class GridAvgTests(unittest.TestCase):
                 {**ctx, "coin": "BTC"},
                 {**ctx, "coin": "ETH"},
             ]),
-            patch("trail_worker.lifecycle_submit_limit_chase", return_value=True) as submit_mock,
+            patch("trail_worker.lifecycle_p4_zero_target_reduce", return_value=("enqueued", True)) as submit_mock,
         ):
             for row in rows:
                 maintain_grid(row, cache)
@@ -1785,7 +1785,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(market["economic_chain_id"], chain_id)
         self.assertNotEqual(chain_id, updated["birth_market_intents"][0]["cloid"])
 
-    def test_p0_wrong_direction_waits_for_p10_without_marking_p0_attempt(self) -> None:
+    def test_p0_protects_opposite_inventory_without_p10_promotion(self) -> None:
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
@@ -1811,7 +1811,7 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("100")),
-            patch("trail_worker.build_grid_panic_reduce_order") as panic_builder,
+            patch("trail_worker.build_grid_panic_reduce_order", return_value=None) as panic_builder,
             patch("trail_worker.lifecycle_process_p10", return_value=True) as p10_process,
             patch("trail_worker.audit_grid_action") as audit_mock,
         ):
@@ -1819,18 +1819,17 @@ class GridAvgTests(unittest.TestCase):
             cache["grid_action_phase"] = "p10"
             _updated, p10_changed = maintain_grid(row, cache)
 
-        self.assertTrue(changed)
         self.assertTrue(p10_changed)
-        self.assertTrue(updated["p0_wrong_direction_waiting_for_p10"])
+        self.assertNotIn("p0_wrong_direction_waiting_for_p10", updated)
         self.assertNotIn(
             ("mainnet", "0xabc", "BTC"),
             cache.get("lifecycle_p0_attempted_coins", set()),
         )
-        panic_builder.assert_not_called()
-        p10_process.assert_called_once()
+        panic_builder.assert_called_once()
+        p10_process.assert_not_called()
         self.assertEqual(
             [call.args[0] for call in audit_mock.call_args_list],
-            ["grid_p0_wrong_direction_skipped"],
+            ["grid_p10_new_promotion_disabled_zero_target"],
         )
 
     def test_p0_wrong_direction_only_applies_to_opposite_sign(self) -> None:
@@ -1911,7 +1910,7 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
             patch("trail_worker.build_grid_panic_reduce_order", return_value=market),
             patch("trail_worker.submit_grid_panic_reduce", side_effect=TimeoutError("unknown result")),
-            patch("trail_worker.lifecycle_submit_limit_chase") as p4_submit,
+            patch("trail_worker.lifecycle_p4_zero_target_reduce") as p4_submit,
             patch("trail_worker.lifecycle_process_p10") as p10_process,
             patch("trail_worker.audit_grid_action") as audit_mock,
             patch("trail_worker.save_server_batch"),
@@ -1930,7 +1929,7 @@ class GridAvgTests(unittest.TestCase):
         p10_process.assert_not_called()
         self.assertEqual(
             [call.args[0] for call in audit_mock.call_args_list],
-            ["grid_p4_after_p0_skipped", "grid_p10_after_p0_skipped"],
+            ["grid_p4_after_p0_skipped", "grid_p10_new_promotion_disabled_zero_target"],
         )
 
     def test_p0_attempt_does_not_block_existing_p10_intent_reconciliation(self) -> None:
@@ -1956,7 +1955,7 @@ class GridAvgTests(unittest.TestCase):
 
         with (
             patch("trail_worker.lifecycle_context", return_value=ctx),
-            patch("trail_worker.lifecycle_process_p10", return_value=True) as p10_process,
+            patch("trail_worker.lifecycle_reconcile_p10_zero_target_intent", return_value=True) as p10_process,
         ):
             _updated, changed = maintain_grid(row, cache)
 
@@ -2692,8 +2691,8 @@ class GridAvgTests(unittest.TestCase):
                 ("BTC", "p1"),
                 ("ETH", "p2"),
                 ("BTC", "p2"),
-                ("BTC", "p3"),
                 ("ETH", "p3"),
+                ("BTC", "p3"),
                 ("ETH", "p4"),
                 ("BTC", "p4"),
                 ("ETH", "p5"),
@@ -2712,7 +2711,7 @@ class GridAvgTests(unittest.TestCase):
         )
         save_server_batch.assert_called_once()
 
-    def test_lifecycle_p3_pending_pool_preserves_grid_and_level_order(self) -> None:
+    def test_lifecycle_p3_pending_pool_uses_descending_sequence_across_grids(self) -> None:
         eth_first = {"status": GRID_CHAIN_DEBT_STATUS, "id": "eth-first", "p3_queue_seq": 0}
         eth_second = {"status": "margin", "id": "eth-second", "p3_queue_seq": 1}
         btc_first = {"status": GRID_CHAIN_DEBT_STATUS, "id": "btc-first", "p3_queue_seq": 2}
@@ -2725,8 +2724,13 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(
             [(index, entry["id"]) for index, entry in pool],
-            [(1, "eth-first"), (1, "eth-second"), (0, "btc-first")],
+            [(0, "btc-first"), (1, "eth-second"), (1, "eth-first")],
         )
+        self.assertEqual([eth_first["p3_queue_seq"], eth_second["p3_queue_seq"], btc_first["p3_queue_seq"]], [0, 1, 2])
+        # The snapshot is fixed even if a deferred entry gets a newer sequence.
+        eth_first["p3_queue_seq"] = 3
+        self.assertEqual([entry["id"] for _, entry in pool], ["btc-first", "eth-second", "eth-first"])
+        self.assertEqual(lifecycle_p3_pending_pool(rows, [0, 1])[0][1]["id"], "eth-first")
 
     def test_lifecycle_p3_restore_budget_uses_strict_withdrawable_ladder(self) -> None:
         cases = [
@@ -2884,7 +2888,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertFalse(projection["self_cancel"])
         self.assertEqual(projection["projected_withdrawable"], Decimal("-4.9"))
 
-    def test_p3_p9_deferred_candidate_moves_to_global_queue_tail_without_attempt(self) -> None:
+    def test_p3_p9_prediction_preserves_queue_sequence_without_attempt(self) -> None:
         first = {
             "side": "buy", "is_buy": True, "status": GRID_CHAIN_DEBT_STATUS,
             "grid_leg": 1, "price": "60", "size": "1", "p3_queue_seq": 3,
@@ -2921,8 +2925,9 @@ class GridAvgTests(unittest.TestCase):
         ):
             maintain_grid(row, cache)
 
-        self.assertEqual(first["p3_queue_seq"], 5)
-        self.assertEqual([entry["side"] for entry in row["levels"]], ["sell", "buy"])
+        self.assertEqual(first["p3_queue_seq"], 3)
+        self.assertEqual([entry["side"] for entry in row["levels"]], ["buy", "sell"])
+        self.assertNotIn("p9_restore_not_before", first)
         self.assertEqual(cache["lifecycle_p3_restore_attempts"], 0)
 
     def test_p3_forces_protected_p10_debt_to_non_reduce_only(self) -> None:
@@ -3427,6 +3432,8 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(candidate["grid_leg"], 0)
         self.assertEqual(candidate["p3_queue_seq"], 5)
         self.assertTrue(candidate["p9_restore"])
+        self.assertEqual(candidate["p9_restore_not_before"], candidate["p9_cancel_confirmed_at"] + 3600)
+        self.assertGreaterEqual(candidate["p9_cancel_confirmed_at"], 100)
         self.assertEqual(candidate["p9_score"], "2.4")
         self.assertEqual(maintained["levels"], [prior_debt, candidate])
 
@@ -3556,7 +3563,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(
             p3_targets,
-            [("BTC", "btc"), ("ETH", "eth-first"), ("ETH", "eth-second")],
+            [("ETH", "eth-second"), ("ETH", "eth-first"), ("BTC", "btc")],
         )
 
     def test_run_once_limits_p3_pending_pool_to_ten_entries_per_round(self) -> None:
@@ -3582,7 +3589,7 @@ class GridAvgTests(unittest.TestCase):
         ):
             run_once()
 
-        self.assertEqual(p3_targets, [f"debt-{index}" for index in range(10)])
+        self.assertEqual(p3_targets, [f"debt-{index}" for index in range(11, 1, -1)])
 
     def test_run_once_stops_p3_scan_when_snapshotted_budget_is_spent(self) -> None:
         levels = [
@@ -3609,7 +3616,7 @@ class GridAvgTests(unittest.TestCase):
         ):
             run_once()
 
-        self.assertEqual(p3_targets, ["debt-0", "debt-1"])
+        self.assertEqual(p3_targets, ["debt-4", "debt-3"])
 
     def test_run_once_refreshes_position_and_market_caches_between_action_phases(self) -> None:
         rows = [{"type": "grid", "status": "active", "coin": "BTC", "levels": []}]

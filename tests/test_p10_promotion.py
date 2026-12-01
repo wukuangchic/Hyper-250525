@@ -481,7 +481,7 @@ class P10PromotionTests(unittest.TestCase):
         self.assertEqual(row["p10_chain_realized_surplus"], "2.13")
         self.assertEqual(row["p10_required_surplus"], "2.12")
 
-    def test_p10_allows_one_new_promotion_per_coin_per_round(self) -> None:
+    def test_worker_disables_new_p10_promotions(self) -> None:
         btc_row, _ = make_row()
         duplicate_btc_row, _ = make_row()
         duplicate_btc_row["id"] = "grid-p10-btc-2"
@@ -506,11 +506,9 @@ class P10PromotionTests(unittest.TestCase):
             maintain_grid(duplicate_btc_row, cache)
             maintain_grid(eth_row, cache)
 
-        self.assertEqual(process_mock.call_count, 2)
-        self.assertEqual(
-            cache["lifecycle_p10_coins"],
-            {("mainnet", "0xabc", "BTC"), ("mainnet", "0xabc", "ETH")},
-        )
+        process_mock.assert_not_called()
+        for row in (btc_row, duplicate_btc_row, eth_row):
+            self.assertEqual(row["p10_status"], "disabled_zero_target")
 
     def test_margin_budget_failure_never_cancels_source(self) -> None:
         row, source = make_row()
