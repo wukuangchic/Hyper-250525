@@ -110,14 +110,13 @@ GRID_LEGACY_PAUSE_STATUS = "legacy_pause"
 GRID_MARGIN_STATUS = "margin"
 GRID_CHAIN_DEBT_STATUS = "chain_debt"
 GRID_BIRTH_INTENT_UNKNOWN_GRACE_SECONDS = 120
-GRID_P6_WITHDRAWABLE_THRESHOLD = Decimal("3")
-GRID_P7_RAW_DEFICIT_THRESHOLD = -100
-GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("5")
-GRID_P7_MIN_ACTIVE_PER_SIDE = 5
-GRID_P7_MIN_ORDER_AGE_SECONDS = 10 * 60
-GRID_P9_WITHDRAWABLE_THRESHOLD = Decimal("1")
-GRID_P9_RESTORE_COOLDOWN_SECONDS = 60 * 60
-GRID_P3_P9_DEFERRED_STATUS = "p3_p9_deferred"
+GRID_P5_RAW_DEFICIT_THRESHOLD = -100
+GRID_P5_WITHDRAWABLE_THRESHOLD = Decimal("5")
+GRID_P5_MIN_ACTIVE_PER_SIDE = 5
+GRID_P5_MIN_ORDER_AGE_SECONDS = 10 * 60
+GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("1")
+GRID_P7_RESTORE_COOLDOWN_SECONDS = 60 * 60
+GRID_P3_P7_DEFERRED_STATUS = "p3_p7_deferred"
 GRID_MIN_NOTIONAL_DEFERRED_RESULT = "minimum_notional_deferred"
 GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT = "zero_target_capacity_deferred"
 GRID_P10_MARGIN_ADEQUACY_THRESHOLD = Decimal("1.1")
@@ -167,11 +166,13 @@ GRID_LIFECYCLE_PHASE_P1 = "p1"
 GRID_LIFECYCLE_PHASE_P2 = "p2"
 GRID_LIFECYCLE_PHASE_P3 = "p3"
 GRID_LIFECYCLE_PHASE_P4 = "p4"
-GRID_LIFECYCLE_PHASE_P5 = "p5"
-GRID_LIFECYCLE_PHASE_P6 = "p6"
-GRID_LIFECYCLE_PHASE_P7 = "p7"
-GRID_LIFECYCLE_PHASE_P8 = "p8"
-GRID_LIFECYCLE_PHASE_P9 = "p9"
+# Dispatch numbering is contiguous. The underlying feature helpers and
+# persisted keys retain their historical names for state compatibility.
+GRID_LIFECYCLE_PHASE_P5 = "p5"  # debt restructure (historically P7)
+GRID_LIFECYCLE_PHASE_P6 = "p6"  # partial-debt accumulator (historically P8)
+GRID_LIFECYCLE_PHASE_P7 = "p7"  # withdrawable tail (historically P9)
+# Retained only for legacy P10 order/intent helper compatibility. The phase is
+# intentionally absent from GRID_LIFECYCLE_PHASES and is never dispatched.
 GRID_LIFECYCLE_PHASE_P10 = "p10"
 GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P0,
@@ -182,9 +183,6 @@ GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P5,
     GRID_LIFECYCLE_PHASE_P6,
     GRID_LIFECYCLE_PHASE_P7,
-    GRID_LIFECYCLE_PHASE_P8,
-    GRID_LIFECYCLE_PHASE_P9,
-    GRID_LIFECYCLE_PHASE_P10,
 )
 GRID_P8_REACCUMULATE_STATUS = "p8_reaccumulate"
 GRID_MAX_LEVELS_PER_SIDE = 1024
@@ -604,7 +602,7 @@ def raw_action_limit_deficit(cache: dict[str, Any] | None) -> int:
 
 
 def lifecycle_p3_cooling_down(entry: dict[str, Any], now: int) -> bool:
-    """Only confirmed P9 cancellations set this persisted restore deadline."""
+    """Only confirmed P7 cancellations set the legacy p9 restore deadline."""
     try:
         return now < int(entry.get("p9_restore_not_before") or 0)
     except (TypeError, ValueError):
@@ -806,7 +804,7 @@ def lifecycle_p7_farthest_pair(
             except (TypeError, ValueError):
                 submitted_at = 0
             # Missing/invalid timestamps are treated as infinitely old by policy.
-            if submitted_at > 0 and now - submitted_at < GRID_P7_MIN_ORDER_AGE_SECONDS:
+            if submitted_at > 0 and now - submitted_at < GRID_P5_MIN_ORDER_AGE_SECONDS:
                 continue
         side = str(entry.get("side") or "")
         if side == "buy":
@@ -814,8 +812,8 @@ def lifecycle_p7_farthest_pair(
         elif side == "sell":
             sells.append((price, entry))
     if (
-        active_buy_count <= GRID_P7_MIN_ACTIVE_PER_SIDE
-        or active_sell_count <= GRID_P7_MIN_ACTIVE_PER_SIDE
+        active_buy_count <= GRID_P5_MIN_ACTIVE_PER_SIDE
+        or active_sell_count <= GRID_P5_MIN_ACTIVE_PER_SIDE
         or not buys
         or not sells
     ):
@@ -824,7 +822,7 @@ def lifecycle_p7_farthest_pair(
 
 
 def lifecycle_p7_debt_value(row: dict[str, Any]) -> Decimal | None:
-    """Estimate the reworkable leg-1 debt value for P7 prioritization."""
+    """Estimate the reworkable leg-1 debt value for P5 prioritization."""
     if lifecycle_p7_farthest_pair(row) is None:
         return None
     buy_size = Decimal("0")
@@ -851,8 +849,8 @@ def lifecycle_p7_debt_value(row: dict[str, Any]) -> Decimal | None:
     return min(buy_size, sell_size) * min_order_value / leverage
 
 
-def lifecycle_p7_priority_indexes(rows: list[dict[str, Any]], indexes: list[int]) -> list[int]:
-    """Order P7 work by debt value, while finishing persisted intents first."""
+def lifecycle_p5_restructure_priority_indexes(rows: list[dict[str, Any]], indexes: list[int]) -> list[int]:
+    """Order P5 work by debt value, while finishing persisted intents first."""
     def priority(index: int) -> tuple[int, Decimal]:
         row = rows[index]
         value = lifecycle_p7_debt_value(row)
@@ -884,14 +882,14 @@ def lifecycle_p7_cancel_result(
     requests: list[dict[str, int]],
     cache: dict[str, Any],
 ) -> tuple[set[int], list[str]]:
-    """Cancel a P7 pair while retaining partial-success information."""
+    """Cancel a P5 pair while retaining legacy P7 state information."""
     try:
         reserve_grid_exchange_actions(cache, len(requests))
         result = exchange.bulk_cancel(requests)
     except Exception as exc:
         return set(), [str(exc)]
     audit_grid_action(
-        "grid_p7_restructure_cancel",
+        "grid_p5_restructure_cancel",
         coin=coin,
         requests=requests,
         result=result,
@@ -902,16 +900,16 @@ def lifecycle_p7_cancel_result(
     return successful_cancel_oids(result, requests)
 
 
-def lifecycle_process_p7(row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]) -> tuple[bool, int]:
+def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]) -> tuple[bool, int]:
     """Compress one remote leg-1 pair and defer its replacement to next-round P3."""
     if (
-        raw_action_limit_deficit(cache) >= GRID_P7_RAW_DEFICIT_THRESHOLD
+        raw_action_limit_deficit(cache) >= GRID_P5_RAW_DEFICIT_THRESHOLD
         or ctx["withdrawable"] is None
-        or ctx["withdrawable"] >= GRID_P7_WITHDRAWABLE_THRESHOLD
+        or ctx["withdrawable"] >= GRID_P5_WITHDRAWABLE_THRESHOLD
     ):
         return False, 0
-    claims = cache.setdefault("lifecycle_p7_claims", set())
-    # P7 has the same account-wide quota as P1: one pair per account per
+    claims = cache.setdefault("lifecycle_p5_claims", set())
+    # P5 has the same account-wide quota as P1: one pair per account per
     # worker round, merged across DEXes and coins.
     claim_key = (ctx["network"], str(ctx["account"]).lower())
     if claim_key in claims:
@@ -1650,36 +1648,6 @@ def grid_limit_chase_reduction_target_size(
         return None
     step = Decimal(1).scaleb(-sz_decimals)
     return (excess_value / current_mid / step).to_integral_value(rounding=ROUND_CEILING) * step
-
-
-def record_grid_limit_chase_candidate(
-    cache: dict[str, Any],
-    row: dict[str, Any],
-    position_size: Decimal,
-    position_value: Decimal,
-) -> None:
-    is_buy = grid_limit_chase_direction(row, position_size, position_value)
-    if is_buy is None:
-        return
-    # P4 is reduction-only. Position deficits that would require adding risk
-    # are handled exclusively by P10 through promotion of an existing order.
-    if (is_buy and position_size >= 0) or (not is_buy and position_size <= 0):
-        return
-    seen = cache.setdefault("limit_chase_candidate_ids", set())
-    row_id = id(row)
-    if row_id in seen:
-        return
-    seen.add(row_id)
-    cache.setdefault("limit_chase_candidates", []).append(
-        {
-            "row": row,
-            "startup_is_buy": is_buy,
-            "startup_position_size": decimal_to_plain(position_size),
-            "startup_position_value": decimal_to_plain(
-                signed_position_value(position_size, position_value)
-            ),
-        }
-    )
 
 
 def lifecycle_p4_projected_signed_value(ctx: dict[str, Any]) -> Decimal:
@@ -5929,8 +5897,6 @@ def maintain_grid_legacy(row: dict[str, Any], cache: dict[str, Any] | None = Non
             position_value = abs(position_value)
         liquidation_px = decimal_or_none(current_position.get("liquidationPx"))
         position_roe = decimal_or_none(current_position.get("returnOnEquity"))
-    if grid_action_phase == GRID_ACTION_PHASE_P0:
-        record_grid_limit_chase_candidate(cache, row, position_size, position_value)
     position_roe_for_controls = grid_roe_for_position_value(position_value, position_roe)
     previous_avg_state = (
         row.get("topup_buy_size"),
@@ -6463,29 +6429,22 @@ def maintain_grid_legacy(row: dict[str, Any], cache: dict[str, Any] | None = Non
     wrong_direction = grid_position_opposes_limit_target(
         row, position_size, position_value
     )
-    was_waiting_for_p10 = bool(row.get("p0_wrong_direction_waiting_for_p10"))
     if wrong_direction:
-        row["p0_wrong_direction_waiting_for_p10"] = True
-        if not was_waiting_for_p10:
-            audit_grid_action(
-                "grid_p0_wrong_direction_skipped",
-                coin=coin,
-                grid_id=row.get("id"),
-                position_size=decimal_to_plain(position_size),
-                position_value=decimal_to_plain(
-                    signed_position_value(position_size, position_value)
-                ),
-                min_position_value=decimal_to_plain(min_position_value),
-                max_position_value=decimal_to_plain(max_position_value),
-                panic_ratio=(
-                    decimal_to_plain(panic_ratio) if panic_ratio is not None else None
-                ),
-                panic_threshold=decimal_to_plain(panic_threshold),
-            )
-            changed = True
-    elif "p0_wrong_direction_waiting_for_p10" in row:
-        row.pop("p0_wrong_direction_waiting_for_p10", None)
-        changed = True
+        audit_grid_action(
+            "grid_p0_wrong_direction_skipped",
+            coin=coin,
+            grid_id=row.get("id"),
+            position_size=decimal_to_plain(position_size),
+            position_value=decimal_to_plain(
+                signed_position_value(position_size, position_value)
+            ),
+            min_position_value=decimal_to_plain(min_position_value),
+            max_position_value=decimal_to_plain(max_position_value),
+            panic_ratio=(
+                decimal_to_plain(panic_ratio) if panic_ratio is not None else None
+            ),
+            panic_threshold=decimal_to_plain(panic_threshold),
+        )
     row["panic_ratio_threshold"] = decimal_to_plain(panic_threshold)
     row["panic_ratio"] = decimal_to_plain(panic_ratio) if panic_ratio is not None else None
     row["panic_liquidation_px"] = decimal_to_plain(liquidation_px) if liquidation_px is not None else None
@@ -7863,28 +7822,6 @@ def migrate_grid_lifecycle(row: dict[str, Any], now: int) -> bool:
     return True
 
 
-def invalidate_unqueued_legacy_pauses(row: dict[str, Any], now: int) -> int:
-    """Discard legacy pauses that never made it into the P3 debt queue."""
-    levels = row.get("levels")
-    if not isinstance(levels, list):
-        return 0
-    kept = [
-        entry
-        for entry in levels
-        if not (
-            isinstance(entry, dict)
-            and str(entry.get("status") or "") == GRID_LEGACY_PAUSE_STATUS
-        )
-    ]
-    invalidated = len(levels) - len(kept)
-    if not invalidated:
-        return 0
-    row["levels"] = kept
-    row["legacy_pause_invalidated"] = int(row.get("legacy_pause_invalidated") or 0) + invalidated
-    row["legacy_pause_invalidated_at"] = now
-    return invalidated
-
-
 def lifecycle_leg(entry: dict[str, Any]) -> int:
     try:
         return 1 if int(entry.get("grid_leg") or 0) == 1 else 0
@@ -8053,7 +7990,7 @@ def lifecycle_mark_deferred_or_discarded(
     now: int,
     error_text: str,
 ) -> str:
-    """Preserve unfinished legs and P9 restores; only margin failures use margin status."""
+    """Preserve unfinished legs and legacy P9 restores; only margin failures use margin status."""
     order["oid"] = None
     order["last_error"] = error_text
     if lifecycle_leg(order) == 1 or bool(order.get("p9_restore")) or bool(order.get("p10_restore")):
@@ -8298,7 +8235,7 @@ def lifecycle_submit_order(
                 "lifecycle_p3_projected_withdrawable_by_account", {}
             )
             p3_withdrawable = decimal_or_none(projected_by_account.get(account_key))
-            p3_p9_projection = lifecycle_p3_p9_projection(
+            p3_p9_projection = lifecycle_p3_p7_projection(
                 cache.get("grid_rows") or [row],
                 str(row.get("network") or "mainnet"),
                 account_key[1],
@@ -8352,7 +8289,7 @@ def lifecycle_submit_order(
                         else None
                     ),
                 )
-                return GRID_P3_P9_DEFERRED_STATUS
+                return GRID_P3_P7_DEFERRED_STATUS
         try:
             oid, state, submit_status = submit_grid_child_order(
                 exchange,
@@ -8442,10 +8379,9 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P2,
         GRID_LIFECYCLE_PHASE_P3,
         GRID_LIFECYCLE_PHASE_P4,
-        GRID_LIFECYCLE_PHASE_P6,
-        GRID_LIFECYCLE_PHASE_P10,
+        GRID_LIFECYCLE_PHASE_P5,
     }
-    # P0/P4/P10 submit IOC actions from the fresh mid, then fixed-price GTC
+    # P0/P4 submit IOC actions from the fresh mid, then fixed-price GTC
     # children without outward ALO search. P2 needs the book only after it has
     # confirmed a fill and is actually about to place a replacement. P3 is the
     # only phase that always needs a book up front.
@@ -8455,12 +8391,8 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P2,
         GRID_LIFECYCLE_PHASE_P3,
         GRID_LIFECYCLE_PHASE_P4,
-        GRID_LIFECYCLE_PHASE_P10,
     }
-    needs_withdrawable = phase not in {
-        GRID_LIFECYCLE_PHASE_P4,
-        GRID_LIFECYCLE_PHASE_P5,
-    }
+    needs_withdrawable = phase != GRID_LIFECYCLE_PHASE_P4
     needs_open_orders = phase in {
         GRID_LIFECYCLE_PHASE_P0,
         GRID_LIFECYCLE_PHASE_P2,
@@ -8468,14 +8400,10 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P4,
         GRID_LIFECYCLE_PHASE_P5,
         GRID_LIFECYCLE_PHASE_P7,
-        GRID_LIFECYCLE_PHASE_P9,
-        GRID_LIFECYCLE_PHASE_P10,
     }
     needs_fills = phase in {
         GRID_LIFECYCLE_PHASE_P0,
         GRID_LIFECYCLE_PHASE_P2,
-        GRID_LIFECYCLE_PHASE_P5,
-        GRID_LIFECYCLE_PHASE_P10,
     }
 
     mids: dict[str, Any] = {}
@@ -8702,7 +8630,7 @@ def lifecycle_p9_order_score(
     return estimated_margin * deviation_rate, estimated_margin, deviation_rate
 
 
-def lifecycle_p3_p9_projection(
+def lifecycle_p3_p7_projection(
     rows: list[dict[str, Any]],
     network: str,
     account: str,
@@ -8711,7 +8639,7 @@ def lifecycle_p3_p9_projection(
     current_mid: Decimal,
     withdrawable: Decimal | None,
 ) -> dict[str, Decimal | bool | None] | None:
-    """Predict whether a newly restored P3 order would be P9's immediate victim."""
+    """Predict whether a newly restored P3 order would be P7's immediate victim."""
     if (
         withdrawable is None
         or withdrawable <= 0
@@ -8726,7 +8654,7 @@ def lifecycle_p3_p9_projection(
         return None
     candidate_score, candidate_margin, candidate_deviation_rate = score_parts
     projected_withdrawable = withdrawable - candidate_margin
-    if projected_withdrawable >= GRID_P9_WITHDRAWABLE_THRESHOLD:
+    if projected_withdrawable >= GRID_P7_WITHDRAWABLE_THRESHOLD:
         return {
             "self_cancel": False,
             "candidate_score": candidate_score,
@@ -8735,7 +8663,7 @@ def lifecycle_p3_p9_projection(
             "projected_withdrawable": projected_withdrawable,
             "competing_score": None,
         }
-    competing = lifecycle_p9_candidate(rows, network, account)
+    competing = lifecycle_p7_candidate(rows, network, account)
     competing_score = competing[2] if competing is not None else None
     competing_key = (
         (competing[2], competing[3], competing[4])
@@ -8748,7 +8676,7 @@ def lifecycle_p3_p9_projection(
         candidate_deviation_rate,
     )
     return {
-        # P9 keeps the existing older order on an exact score tie because its
+        # P7 keeps the existing older order on an exact score tie because its
         # final tie-breaker prefers the smaller OID.  Defer only when the new
         # P3 order would rank strictly worse, or when no other candidate exists.
         "self_cancel": (
@@ -8763,12 +8691,12 @@ def lifecycle_p3_p9_projection(
     }
 
 
-def lifecycle_p9_candidate(
+def lifecycle_p7_candidate(
     rows: list[dict[str, Any]],
     network: str,
     account: str,
 ) -> tuple[dict[str, Any], dict[str, Any], Decimal, Decimal, Decimal] | None:
-    """Choose the account-wide active non-reduce-only order with the highest P9 score."""
+    """Choose the account-wide active non-reduce-only order with the highest P7 score."""
     account_key = account.lower()
     candidates: list[
         tuple[Decimal, Decimal, Decimal, int, dict[str, Any], dict[str, Any]]
@@ -8807,7 +8735,7 @@ def lifecycle_p9_candidate(
     return candidate_row, entry, score, estimated_margin, deviation_rate
 
 
-def lifecycle_cancel_p9_candidate(
+def lifecycle_cancel_p7_candidate(
     exchange: Any,
     coin: str,
     row: dict[str, Any],
@@ -8818,7 +8746,7 @@ def lifecycle_cancel_p9_candidate(
     now: int,
     cache: dict[str, Any],
 ) -> bool:
-    """Cancel one confirmed P9 candidate and assign it a new P3 sequence."""
+    """Cancel one confirmed P7 candidate and assign it a new P3 sequence."""
     try:
         oid = int(entry["oid"])
     except (KeyError, TypeError, ValueError):
@@ -8832,7 +8760,7 @@ def lifecycle_cancel_p9_candidate(
         entry["p9_cancel_attempted_at"] = now
         return False
     audit_grid_action(
-        "grid_p9_withdrawable_cancel",
+        "grid_p7_withdrawable_cancel",
         coin=coin,
         oid=oid,
         grid_id=row.get("id"),
@@ -8858,7 +8786,7 @@ def lifecycle_cancel_p9_candidate(
     # the exchange has confirmed this cancellation, not at round start.
     confirmed_at = max(now, int(time.time()))
     entry["p9_cancel_confirmed_at"] = confirmed_at
-    entry["p9_restore_not_before"] = confirmed_at + GRID_P9_RESTORE_COOLDOWN_SECONDS
+    entry["p9_restore_not_before"] = confirmed_at + GRID_P7_RESTORE_COOLDOWN_SECONDS
     entry["p9_score"] = decimal_to_plain(score)
     entry["p9_estimated_margin"] = decimal_to_plain(estimated_margin)
     entry["p9_deviation_rate"] = decimal_to_plain(deviation_rate)
@@ -10542,6 +10470,14 @@ def lifecycle_process_p8(
     return promoted, changed
 
 
+def lifecycle_order_status_by_oid(ctx: dict[str, Any], oid: int) -> Any:
+    """Share the P2 order-status read with the anomaly recovery scan."""
+    cache = ctx.setdefault("order_status_by_oid", {})
+    if oid not in cache:
+        cache[oid] = ctx["info"].query_order_by_oid(ctx["account"], oid)
+    return cache[oid]
+
+
 def lifecycle_process_fills(
     row: dict[str, Any],
     ctx: dict[str, Any],
@@ -10572,11 +10508,11 @@ def lifecycle_process_fills(
         fill = ctx["fills_by_oid"].get(oid)
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
-            order_status = ctx["info"].query_order_by_oid(ctx["account"], oid)
+            order_status = lifecycle_order_status_by_oid(ctx, oid)
         # ``origSz > sz`` can also be caused by an in-place resize.  In P2,
         # only a fill record keyed by this OID authorizes the partial-fill
         # bookkeeping and P8 remainder path; otherwise leave the order for
-        # P5 to classify as an intact, zero-fill cancellation.
+        # the guarded P2 anomaly scan to classify as an intact cancellation.
         partial_fill_size = (
             grid_order_status_partial_fill_size(order_status)
             if fill is not None
@@ -10723,7 +10659,7 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
         fill = ctx["fills_by_oid"].get(oid)
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
-            order_status = ctx["info"].query_order_by_oid(ctx["account"], oid)
+            order_status = lifecycle_order_status_by_oid(ctx, oid)
         status_name = grid_order_status_name(order_status)
         if status_name == "filled" or (fill is not None and not status_name):
             entry["status"] = "filled"
@@ -11464,7 +11400,7 @@ def maintain_grid_p8(row: dict[str, Any], cache: dict[str, Any]) -> tuple[dict[s
     row.pop("error", None)
     row["updated_at"] = now
     row["note"] = (
-        "grid lifecycle v2; phase=p8; "
+        "grid lifecycle v2; phase=p6; "
         f"chain_debt={sum(1 for entry in levels if isinstance(entry, dict) and str(entry.get('status') or '') == GRID_CHAIN_DEBT_STATUS)}; "
         f"p8={row.get('p8_partial_debt_count', 0)}; "
         f"p8_value={row.get('p8_partial_debt_value', '0')}; "
@@ -11476,7 +11412,7 @@ def maintain_grid_p8(row: dict[str, Any], cache: dict[str, Any]) -> tuple[dict[s
 def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
     cache = cache if cache is not None else {}
     phase = str(cache.get("grid_action_phase") or GRID_LIFECYCLE_PHASE_P0)
-    if phase == GRID_LIFECYCLE_PHASE_P8:
+    if phase == GRID_LIFECYCLE_PHASE_P6:
         return maintain_grid_p8(row, cache)
     ctx = lifecycle_context(row, cache)
     # P6 compares legacy prices across markets, so every row needs the live
@@ -11484,9 +11420,6 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
     if ctx["current_mid"] is not None:
         row["lifecycle_mid"] = decimal_to_plain(ctx["current_mid"])
     changed = migrate_grid_lifecycle(row, ctx["now"])
-    invalidated = invalidate_unqueued_legacy_pauses(row, ctx["now"])
-    if invalidated:
-        changed = True
     changed = initialize_lifecycle_iterations(row) or changed
     migrated = lifecycle_migrate_min_rejected_debts_to_p8(row, ctx["now"])
     changed = bool(migrated) or changed
@@ -11501,9 +11434,6 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         changed = lifecycle_reconcile_birth_intents(row, ctx, cache) or changed
         ratio = grid_panic_ratio(row, ctx["position_size"], ctx["current_mid"], ctx["liquidation_px"])
         threshold = grid_panic_ratio_threshold(row)
-        if "p0_wrong_direction_waiting_for_p10" in row:
-            row.pop("p0_wrong_direction_waiting_for_p10", None)
-            changed = True
         row["panic_ratio"] = decimal_to_plain(ratio) if ratio is not None else None
         row["panic_ratio_threshold"] = decimal_to_plain(threshold)
         if (
@@ -11519,7 +11449,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
                 p0_attempt_key = (*account_key, ctx["coin"])
                 # Creating the persisted intent commits this worker round to P0
-                # for the account/coin. Block later P4/P10 starts even when the
+                # for the account/coin. Block later P4 starts even when the
                 # exchange result is rejected, times out, or needs reconciliation.
                 cache.setdefault("lifecycle_p0_attempted_coins", set()).add(p0_attempt_key)
                 counters["p0_attempted"] = int(counters.get("p0_attempted") or 0) + 1
@@ -11568,6 +11498,14 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         count, phase_changed = lifecycle_process_fills(row, ctx, cache)
         counters["p2_replacements"] = int(counters.get("p2_replacements") or 0) + count
         changed = changed or phase_changed
+        # P5 anomaly recovery shares P2's fill/order snapshot. Keep its
+        # high-deficit guard so it only handles missing-OID anomalies.
+        if raw_action_limit_deficit(cache) < -100:
+            anomaly_count, anomaly_changed = lifecycle_process_anomalies(row, ctx, cache)
+            counters["p2_anomalies_recovered"] = int(
+                counters.get("p2_anomalies_recovered") or 0
+            ) + anomaly_count
+            changed = changed or anomaly_changed
 
     elif phase == GRID_LIFECYCLE_PHASE_P3:
         account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
@@ -11630,15 +11568,15 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     )
                     counter = f"p3_{result}"
                     counters[counter] = int(counters.get(counter) or 0) + 1
-                elif result == GRID_P3_P9_DEFERRED_STATUS:
+                elif result == GRID_P3_P7_DEFERRED_STATUS:
                     cache["lifecycle_p3_restore_attempts"] = max(
                         0,
                         int(cache.get("lifecycle_p3_restore_attempts") or 0) - 1,
                     )
                     # A local prediction is not a new debt event. Preserve
                     # priority and never start/extend P9's actual-cancel cooldown.
-                    counters["p3_p9_deferred"] = int(
-                        counters.get("p3_p9_deferred") or 0
+                    counters["p3_p7_deferred"] = int(
+                        counters.get("p3_p7_deferred") or 0
                     ) + 1
                 elif result == "submitted":
                     counters["p3_restored"] = int(counters.get("p3_restored") or 0) + 1
@@ -11687,54 +11625,19 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
             changed = changed or phase_changed
 
     elif phase == GRID_LIFECYCLE_PHASE_P5:
-        if raw_action_limit_deficit(cache) < -100:
-            count, phase_changed = lifecycle_process_anomalies(row, ctx, cache)
-            counters["p5_enqueued"] = int(counters.get("p5_enqueued") or 0) + count
-            changed = changed or phase_changed
-
-    elif phase == GRID_LIFECYCLE_PHASE_P6:
-        account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
-        claims = cache.setdefault("lifecycle_p6_claims", {})
-        if account_key not in claims:
-            claims[account_key] = lifecycle_legacy_pause_candidate(
-                cache.get("grid_rows") or [row], ctx["network"], ctx["account"]
-            )
-        candidate = claims.get(account_key)
-        attempted = cache.setdefault("lifecycle_p6_accounts", set())
-        if (
-            candidate is not None
-            and candidate[0] is row
-            and account_key not in attempted
-            and ctx["withdrawable"] is not None
-            and ctx["withdrawable"] > GRID_P6_WITHDRAWABLE_THRESHOLD
-        ):
-            attempted.add(account_key)
-            _candidate_row, entry = candidate
-            entry["status"] = GRID_MARGIN_STATUS
-            entry["grid_leg"] = 1
-            entry["p6_legacy_pause"] = True
-            lifecycle_assign_p3_queue_seq(entry, cache)
-            entry.pop("legacy_pause_status", None)
-            if entry in levels:
-                levels.remove(entry)
-                levels.append(entry)
-            counters["p6_enqueued"] = int(counters.get("p6_enqueued") or 0) + 1
-            changed = True
+        p5_changed, p5_orders = lifecycle_process_p5_restructure(row, ctx, cache)
+        counters["p5_restructured"] = int(counters.get("p5_restructured") or 0) + p5_orders
+        changed = changed or p5_changed
 
     elif phase == GRID_LIFECYCLE_PHASE_P7:
-        p7_changed, p7_orders = lifecycle_process_p7(row, ctx, cache)
-        counters["p7_restructured"] = int(counters.get("p7_restructured") or 0) + p7_orders
-        changed = changed or p7_changed
-
-    elif phase == GRID_LIFECYCLE_PHASE_P9:
         account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
-        claims = cache.setdefault("lifecycle_p9_claims", {})
+        claims = cache.setdefault("lifecycle_p7_claims", {})
         if account_key not in claims:
-            claims[account_key] = lifecycle_p9_candidate(
+            claims[account_key] = lifecycle_p7_candidate(
                 cache.get("grid_rows") or [row], ctx["network"], account_key[1]
             )
         candidate = claims.get(account_key)
-        attempted = cache.setdefault("lifecycle_p9_accounts", set())
+        attempted = cache.setdefault("lifecycle_p7_accounts", set())
         row["p9_withdrawable"] = (
             decimal_to_plain(ctx["withdrawable"]) if ctx["withdrawable"] is not None else None
         )
@@ -11747,32 +11650,15 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
             _candidate_row, entry, score, estimated_margin, deviation_rate = candidate
             if (
                 ctx["withdrawable"] is not None
-                and ctx["withdrawable"] < GRID_P9_WITHDRAWABLE_THRESHOLD
+                and ctx["withdrawable"] < GRID_P7_WITHDRAWABLE_THRESHOLD
                 and int(entry["oid"]) in ctx["open_oids"]
-                and lifecycle_cancel_p9_candidate(
+                and lifecycle_cancel_p7_candidate(
                     ctx["exchange"], ctx["coin"], row, entry, score,
                     estimated_margin, deviation_rate, ctx["now"], cache,
                 )
             ):
-                counters["p9_enqueued"] = int(counters.get("p9_enqueued") or 0) + 1
+                counters["p7_enqueued"] = int(counters.get("p7_enqueued") or 0) + 1
                 changed = True
-
-    elif phase == GRID_LIFECYCLE_PHASE_P10:
-        existing_intent = lifecycle_p10_intent(row)
-        if existing_intent is None:
-            if not str(row.get("p10_status") or "").startswith("disabled_zero_target"):
-                row["p10_status"] = "disabled_zero_target"
-                audit_grid_action(
-                    "grid_p10_new_promotion_disabled_zero_target",
-                    network=ctx["network"], account=ctx["account"], coin=ctx["coin"],
-                    grid_id=row.get("id"),
-                )
-                changed = True
-        else:
-            p10_changed = lifecycle_reconcile_p10_zero_target_intent(
-                row, ctx, cache, existing_intent
-            )
-            changed = changed or p10_changed
 
     row["legacy_pause_remaining"] = sum(
         1 for entry in levels if isinstance(entry, dict) and str(entry.get("status") or "") == GRID_LEGACY_PAUSE_STATUS
@@ -11786,8 +11672,6 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
     if phase in {
         GRID_LIFECYCLE_PHASE_P0,
         GRID_LIFECYCLE_PHASE_P2,
-        GRID_LIFECYCLE_PHASE_P5,
-        GRID_LIFECYCLE_PHASE_P10,
     }:
         row["last_fill_check_ms"] = ctx["now_ms"]
     row["note"] = (
@@ -12051,32 +11935,25 @@ def run_once(*, discover_positions: bool = False) -> None:
             grid_cache.pop("lifecycle_p3_pending_pool", None)
         else:
             indexes = (
-                lifecycle_p7_priority_indexes(rows, active_grid_indexes)
-                if phase == GRID_LIFECYCLE_PHASE_P7
+                lifecycle_p5_restructure_priority_indexes(rows, active_grid_indexes)
+                if phase == GRID_LIFECYCLE_PHASE_P5
                 else active_grid_indexes
             )
             for index in indexes:
                 process_grid_index(index, f"grid {phase}")
-        if phase != GRID_LIFECYCLE_PHASE_P8:
+        if phase != GRID_LIFECYCLE_PHASE_P6:
             reconcile_cached_grid_open_orders(rows, active_grid_indexes, grid_cache)
-        if phase != GRID_LIFECYCLE_PHASE_P10:
-            for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
-                clear_info_cache(info)
-            # Recompute position, withdrawable and market context before every
-            # following phase. Clearing after local-only P8 forces P9 to read
-            # withdrawable again, and clearing after P9 gives P10 a fresh
-            # position, order, and margin snapshot before any promotion.
-            cache_names = ["books", "user_states", "spot_user_states", "fills"]
-            # P6 only ranks legacy pauses and does not submit an order. Reuse
-            # the P4 mid snapshot across local/anomaly-only P5, then clear it
-            # after P6 so every later action phase still gets a fresh price.
-            if phase not in {GRID_LIFECYCLE_PHASE_P4, GRID_LIFECYCLE_PHASE_P5}:
-                cache_names.append("mids")
-            for cache_name in cache_names:
-                grid_cache.pop(cache_name, None)
-            # Our own open-order delta is reconciled after every exchange phase;
-            # retaining it avoids losing a just-submitted child before the
-            # exchange view catches up.
+        for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
+            clear_info_cache(info)
+        # Recompute state before each following phase. P2 now owns P5's
+        # anomaly scan, so keep the P4 midpoint snapshot only for P4 itself.
+        cache_names = ["books", "user_states", "spot_user_states", "fills"]
+        if phase != GRID_LIFECYCLE_PHASE_P4:
+            cache_names.append("mids")
+        for cache_name in cache_names:
+            grid_cache.pop(cache_name, None)
+        # Keep our own open-order delta so a just-submitted child is not lost
+        # before the exchange view catches up.
     grid_cache.pop("grid_action_phase", None)
 
     rows, pruned = prune_done_rows(rows)

@@ -43,7 +43,7 @@ from hl_order import (
     user_action_rate_limit_metrics,
 )
 from trail_worker import (
-    GRID_P3_P9_DEFERRED_STATUS,
+    GRID_P3_P7_DEFERRED_STATUS,
     GridActionBudgetUnavailable,
     WorkerApiProxy,
     active_grid_oids,
@@ -114,16 +114,16 @@ from trail_worker import (
     lifecycle_migrate_oversized_p8_debts,
     lifecycle_prepare_economic_chain_ids,
     lifecycle_p3_pending_pool,
-    lifecycle_p3_p9_projection,
+    lifecycle_p3_p7_projection,
     lifecycle_p3_failure_is_unknown,
     lifecycle_p3_restore_budget,
     lifecycle_accumulate_p8_partial_debt,
     lifecycle_process_p8,
-    lifecycle_process_p7,
+    lifecycle_process_p5_restructure,
     lifecycle_p7_debt_value,
     lifecycle_p7_farthest_pair,
-    lifecycle_p7_priority_indexes,
-    lifecycle_p9_candidate,
+    lifecycle_p5_restructure_priority_indexes,
+    lifecycle_p7_candidate,
     lifecycle_p9_order_score,
     lifecycle_reconcile_birth_intents,
     lifecycle_row_account_key,
@@ -187,9 +187,9 @@ from trail_worker import (
     GRID_ACTION_PHASE_P1_WITHDRAWABLE,
     GRID_ACTION_PHASE_P2,
     GRID_CHAIN_DEBT_STATUS,
+    GRID_LIFECYCLE_PHASE_P5,
+    GRID_LIFECYCLE_PHASE_P6,
     GRID_LIFECYCLE_PHASE_P7,
-    GRID_LIFECYCLE_PHASE_P8,
-    GRID_LIFECYCLE_PHASE_P9,
     GRID_P8_REACCUMULATE_STATUS,
     GRID_MARGIN_STATUS,
     grid_entries_fit_within_max,
@@ -458,7 +458,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertIsNotNone(candidate)
         self.assertIs(candidate[0], eth)
 
-    def test_finite_chain_p6_requires_withdrawable_above_three(self) -> None:
+    def test_cancelled_p6_preserves_legacy_pause_records(self) -> None:
         def run(withdrawable: Decimal) -> tuple[dict, int]:
             row = {
                 "type": "grid", "status": "active", "grid_lifecycle_version": 2,
@@ -483,18 +483,13 @@ class GridAvgTests(unittest.TestCase):
                 patch("trail_worker.lifecycle_context", return_value=ctx),
                 patch("trail_worker.lifecycle_submit_order") as submit_mock,
             ):
-                maintain_grid(row, {"grid_action_phase": "p6", "grid_rows": [row]})
+                maintain_grid(row, {"grid_action_phase": "p6_legacy_pause", "grid_rows": [row]})
             return row, submit_mock.call_count
 
-        at_boundary, boundary_submits = run(Decimal("3"))
-        above_boundary, above_submits = run(Decimal("3.01"))
-
-        self.assertEqual(boundary_submits, 0)
-        self.assertEqual(at_boundary["legacy_pause_remaining"], 0)
-        self.assertEqual(at_boundary["legacy_pause_invalidated"], 2)
-        self.assertEqual(above_submits, 0)
-        self.assertEqual(above_boundary["legacy_pause_remaining"], 0)
-        self.assertEqual(above_boundary["levels"], [])
+        row, submits = run(Decimal("3.01"))
+        self.assertEqual(submits, 0)
+        self.assertEqual(row["legacy_pause_remaining"], 2)
+        self.assertEqual(len(row["levels"]), 2)
 
     def test_finite_chain_account_quota_is_shared_across_dexes(self) -> None:
         default = {"account": "0xAbC", "dex": ""}
@@ -1785,7 +1780,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(market["economic_chain_id"], chain_id)
         self.assertNotEqual(chain_id, updated["birth_market_intents"][0]["cloid"])
 
-    def test_p0_protects_opposite_inventory_without_p10_promotion(self) -> None:
+    def test_p0_protects_opposite_inventory_without_p10_dispatch(self) -> None:
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
@@ -1819,7 +1814,8 @@ class GridAvgTests(unittest.TestCase):
             cache["grid_action_phase"] = "p10"
             _updated, p10_changed = maintain_grid(row, cache)
 
-        self.assertTrue(p10_changed)
+        self.assertFalse(p10_changed)
+        self.assertNotIn("p10_status", updated)
         self.assertNotIn("p0_wrong_direction_waiting_for_p10", updated)
         self.assertNotIn(
             ("mainnet", "0xabc", "BTC"),
@@ -1827,10 +1823,42 @@ class GridAvgTests(unittest.TestCase):
         )
         panic_builder.assert_called_once()
         p10_process.assert_not_called()
+        audit_mock.assert_not_called()
+
+    def test_p2_runs_p5_anomaly_scan_under_original_deficit_gate(self) -> None:
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "network": "mainnet", "account": "0xabc", "coin": "BTC", "levels": [],
+        }
+        ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": object(),
+            "info": object(), "now": 123, "now_ms": 123000,
+            "position_size": Decimal("0"), "position_value": Decimal("0"),
+            "current_mid": Decimal("100"), "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
+            "withdrawable": Decimal("10"), "liquidation_px": None,
+            "open_orders": [], "open_oids": set(), "fills_by_oid": {},
+        }
+        cache = {"grid_action_phase": "p2", "action_limit_raw_deficit": -101}
+        with (
+            patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_process_fills", return_value=(0, False)),
+            patch("trail_worker.lifecycle_process_anomalies", return_value=(1, True)) as anomaly_scan,
+        ):
+            _updated, changed = maintain_grid(row, cache)
+        self.assertTrue(changed)
+        anomaly_scan.assert_called_once_with(row, ctx, cache)
         self.assertEqual(
-            [call.args[0] for call in audit_mock.call_args_list],
-            ["grid_p10_new_promotion_disabled_zero_target"],
+            cache["grid_lifecycle_counters"][id(row)]["p2_anomalies_recovered"], 1
         )
+
+    def test_p6_dispatches_partial_debt_accumulator(self) -> None:
+        row = {"type": "grid", "status": "active", "levels": []}
+        with patch("trail_worker.maintain_grid_p8", return_value=(row, True)) as accumulate:
+            updated, changed = maintain_grid(row, {"grid_action_phase": "p6"})
+        self.assertTrue(changed)
+        self.assertIs(updated, row)
+        accumulate.assert_called_once_with(row, {"grid_action_phase": "p6"})
 
     def test_p0_wrong_direction_only_applies_to_opposite_sign(self) -> None:
         long_row = {
@@ -1929,10 +1957,10 @@ class GridAvgTests(unittest.TestCase):
         p10_process.assert_not_called()
         self.assertEqual(
             [call.args[0] for call in audit_mock.call_args_list],
-            ["grid_p4_after_p0_skipped", "grid_p10_new_promotion_disabled_zero_target"],
+            ["grid_p4_after_p0_skipped"],
         )
 
-    def test_p0_attempt_does_not_block_existing_p10_intent_reconciliation(self) -> None:
+    def test_cancelled_p10_does_not_reconcile_legacy_intent(self) -> None:
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
@@ -1959,8 +1987,9 @@ class GridAvgTests(unittest.TestCase):
         ):
             _updated, changed = maintain_grid(row, cache)
 
-        self.assertTrue(changed)
-        p10_process.assert_called_once()
+        self.assertFalse(changed)
+        p10_process.assert_not_called()
+        self.assertIn("p10_promotion_intent", row)
 
     def test_spot_usdc_withdrawable_matches_worker_total_minus_hold(self) -> None:
         self.assertEqual(
@@ -2701,12 +2730,6 @@ class GridAvgTests(unittest.TestCase):
                 ("BTC", "p6"),
                 ("ETH", "p7"),
                 ("BTC", "p7"),
-                ("ETH", GRID_LIFECYCLE_PHASE_P8),
-                ("BTC", GRID_LIFECYCLE_PHASE_P8),
-                ("ETH", GRID_LIFECYCLE_PHASE_P9),
-                ("BTC", GRID_LIFECYCLE_PHASE_P9),
-                ("ETH", "p10"),
-                ("BTC", "p10"),
             ],
         )
         save_server_batch.assert_called_once()
@@ -2811,7 +2834,7 @@ class GridAvgTests(unittest.TestCase):
             "lifecycle_leverage": "10", "levels": [existing, candidate],
         }
 
-        projection = lifecycle_p3_p9_projection(
+        projection = lifecycle_p3_p7_projection(
             [row], "mainnet", "0xabc", row, candidate,
             Decimal("100"), Decimal("1.1"),
         )
@@ -2836,7 +2859,7 @@ class GridAvgTests(unittest.TestCase):
             "lifecycle_leverage": "10", "levels": [existing, candidate],
         }
 
-        projection = lifecycle_p3_p9_projection(
+        projection = lifecycle_p3_p7_projection(
             [row], "mainnet", "0xabc", row, candidate,
             Decimal("100"), Decimal("1.1"),
         )
@@ -2860,7 +2883,7 @@ class GridAvgTests(unittest.TestCase):
             "lifecycle_leverage": "10", "levels": [existing, candidate],
         }
 
-        projection = lifecycle_p3_p9_projection(
+        projection = lifecycle_p3_p7_projection(
             [row], "mainnet", "0xabc", row, candidate,
             Decimal("100"), Decimal("1.1"),
         )
@@ -2880,7 +2903,7 @@ class GridAvgTests(unittest.TestCase):
             "lifecycle_leverage": "10", "levels": [candidate],
         }
 
-        projection = lifecycle_p3_p9_projection(
+        projection = lifecycle_p3_p7_projection(
             [row], "mainnet", "0xabc", row, candidate,
             Decimal("100"), Decimal("1.1"),
         )
@@ -2920,7 +2943,7 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.lifecycle_context", return_value=ctx),
             patch(
                 "trail_worker.lifecycle_submit_order",
-                return_value=GRID_P3_P9_DEFERRED_STATUS,
+                return_value=GRID_P3_P7_DEFERRED_STATUS,
             ),
         ):
             maintain_grid(row, cache)
@@ -3125,8 +3148,8 @@ class GridAvgTests(unittest.TestCase):
             "open_oids": {1, 3}, "exchange": FakeExchange(),
             "asset": {"szDecimals": 2},
         }
-        cache = {"action_limit_raw_deficit": -101, "grid_action_phase": "p7"}
-        changed, created = lifecycle_process_p7(row, ctx, cache)
+        cache = {"action_limit_raw_deficit": -101, "grid_action_phase": "p5"}
+        changed, created = lifecycle_process_p5_restructure(row, ctx, cache)
 
         self.assertTrue(changed)
         self.assertEqual(created, 2)
@@ -3184,7 +3207,7 @@ class GridAvgTests(unittest.TestCase):
             "open_oids": {1, 2}, "exchange": FakeExchange(),
             "asset": {"szDecimals": 2},
         }
-        changed, created = lifecycle_process_p7(row, ctx, {"action_limit_raw_deficit": -101})
+        changed, created = lifecycle_process_p5_restructure(row, ctx, {"action_limit_raw_deficit": -101})
 
         self.assertTrue(changed)
         self.assertEqual(created, 1)
@@ -3290,7 +3313,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(lifecycle_p7_debt_value(btc), Decimal("3"))
         self.assertEqual(lifecycle_p7_debt_value(eth), Decimal("12"))
-        self.assertEqual(lifecycle_p7_priority_indexes([btc, eth], [0, 1]), [1, 0])
+        self.assertEqual(lifecycle_p5_restructure_priority_indexes([btc, eth], [0, 1]), [1, 0])
 
     def test_p7_claim_is_account_wide_across_dex_and_coins(self) -> None:
         def make_row() -> dict:
@@ -3329,8 +3352,8 @@ class GridAvgTests(unittest.TestCase):
         first_ctx = {**base_ctx, "coin": "BTC"}
         second_ctx = {**base_ctx, "coin": "ETH"}
 
-        first_changed, _ = lifecycle_process_p7(make_row(), first_ctx, cache)
-        second_changed, _ = lifecycle_process_p7(make_row(), second_ctx, cache)
+        first_changed, _ = lifecycle_process_p5_restructure(make_row(), first_ctx, cache)
+        second_changed, _ = lifecycle_process_p5_restructure(make_row(), second_ctx, cache)
 
         self.assertTrue(first_changed)
         self.assertFalse(second_changed)
@@ -3364,7 +3387,7 @@ class GridAvgTests(unittest.TestCase):
             lifecycle_p9_order_score(btc, btc_order),
             (Decimal("2.4"), Decimal("6"), Decimal("0.4")),
         )
-        candidate = lifecycle_p9_candidate([eth, btc], "mainnet", "0xabc")
+        candidate = lifecycle_p7_candidate([eth, btc], "mainnet", "0xabc")
 
         self.assertIs(candidate[0], btc)
         self.assertIs(candidate[1], btc_order)
@@ -3382,7 +3405,7 @@ class GridAvgTests(unittest.TestCase):
             "lifecycle_leverage": "10", "levels": [protected],
         }
 
-        self.assertIsNone(lifecycle_p9_candidate([row], "mainnet", "0xabc"))
+        self.assertIsNone(lifecycle_p7_candidate([row], "mainnet", "0xabc"))
 
     def test_p9_below_one_cancels_highest_score_and_appends_original_leg_to_p3_tail(self) -> None:
         prior_debt = {
@@ -3417,7 +3440,7 @@ class GridAvgTests(unittest.TestCase):
             "current_mid": Decimal("100"), "open_oids": {9}, "exchange": exchange,
         }
         cache = {
-            "grid_action_phase": GRID_LIFECYCLE_PHASE_P9,
+            "grid_action_phase": GRID_LIFECYCLE_PHASE_P7,
             "grid_rows": [row], "action_limit_headroom": 10,
         }
 
@@ -3468,7 +3491,7 @@ class GridAvgTests(unittest.TestCase):
         with patch("trail_worker.lifecycle_context", return_value=ctx):
             _maintained, _changed = maintain_grid(
                 row,
-                {"grid_action_phase": GRID_LIFECYCLE_PHASE_P9, "grid_rows": [row]},
+                {"grid_action_phase": GRID_LIFECYCLE_PHASE_P7, "grid_rows": [row]},
             )
 
         self.assertEqual(entry["status"], "active")
@@ -3503,7 +3526,7 @@ class GridAvgTests(unittest.TestCase):
 
         exchange = FakeExchange()
         cache = {
-            "grid_action_phase": GRID_LIFECYCLE_PHASE_P9,
+            "grid_action_phase": GRID_LIFECYCLE_PHASE_P7,
             "grid_rows": [xyz, hype], "action_limit_headroom": 10,
         }
         xyz_ctx = {
@@ -3724,7 +3747,7 @@ class GridAvgTests(unittest.TestCase):
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
-            cache["grid_action_phase"] = "p9"
+            cache["grid_action_phase"] = "p7"
             lifecycle_context(row, cache)
             self.assertEqual(info.calls["meta"], 1)
             self.assertEqual(info.calls["mids"], 1)

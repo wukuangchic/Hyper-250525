@@ -201,8 +201,9 @@ def make_ctx(exchange, *, short: bool = False, withdrawable: str = "10") -> dict
 
 
 class P10PromotionTests(unittest.TestCase):
-    def test_p10_is_last_lifecycle_phase(self) -> None:
-        self.assertEqual(GRID_LIFECYCLE_PHASES[-1], "p10")
+    def test_p10_is_not_a_dispatched_lifecycle_phase(self) -> None:
+        self.assertEqual(GRID_LIFECYCLE_PHASES[-1], "p7")
+        self.assertNotIn(GRID_LIFECYCLE_PHASE_P10, GRID_LIFECYCLE_PHASES)
 
     def test_long_promotion_cancels_then_buys_and_places_mirrored_sell(self) -> None:
         row, source = make_row()

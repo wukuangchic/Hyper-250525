@@ -17,7 +17,7 @@ class P9RestoreCooldownTests(unittest.TestCase):
         exchange.bulk_cancel.side_effect = error
         cache = {"grid_rows": [row], "action_limit_headroom": 10}
         with patch("trail_worker.audit_grid_action"), patch("trail_worker.time.time", return_value=confirmed_at):
-            accepted = worker.lifecycle_cancel_p9_candidate(
+            accepted = worker.lifecycle_cancel_p7_candidate(
                 exchange, "BTC", row, entry, Decimal("1"), Decimal("0.3"),
                 Decimal("0.1"), 100, cache,
             )
@@ -36,7 +36,7 @@ class P9RestoreCooldownTests(unittest.TestCase):
         self.assertEqual(worker.lifecycle_p3_pending_pool([restored], [0], now=3701), [(0, restored["levels"][0])])
         self.assertEqual(restored, saved)
         # A repeated classification of the already-cleared OID cannot reset time.
-        self.assertFalse(worker.lifecycle_cancel_p9_candidate(
+        self.assertFalse(worker.lifecycle_cancel_p7_candidate(
             exchange, "BTC", row, entry, Decimal("1"), Decimal("0.3"),
             Decimal("0.1"), 200, cache,
         ))
