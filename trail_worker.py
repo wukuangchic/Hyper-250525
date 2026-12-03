@@ -8622,9 +8622,45 @@ def lifecycle_cancel_terminal_entry(
         entry["last_error"] = "; ".join(errors) or str(result)
         entry["terminal_cancel_attempted_at"] = now
         return False
-    levels = row.get("levels")
-    if isinstance(levels, list) and entry in levels:
-        levels.remove(entry)
+
+    # P1 cancels a non-reduce-only leg to release margin, but that does not
+    # complete its economic chain. Preserve the order as P3 debt so it can be
+    # restored when the P3 budget allows, instead of silently dropping it.
+    chain_id = economic_chain_id(row, entry)
+    confirmed_at = max(int(now), int(time.time()))
+    cancel_history = entry.get("p1_cancel_history")
+    if not isinstance(cancel_history, list):
+        cancel_history = []
+        entry["p1_cancel_history"] = cancel_history
+    if not any(
+        isinstance(item, dict) and str(item.get("oid")) == str(oid)
+        for item in cancel_history
+    ):
+        cancel_history.append({"oid": oid, "cancelled_at": confirmed_at})
+    entry["p1_cancelled_oid"] = oid
+    entry["p1_cancelled_at"] = confirmed_at
+    entry["oid"] = None
+    entry["status"] = GRID_CHAIN_DEBT_STATUS
+    entry["chain_debt_at"] = int(now)
+    entry["last_error"] = "P1 cancelled to release margin; queued for P3 restore"
+    entry.pop("submitted_at", None)
+    entry.pop("cancelled_at", None)
+    entry.pop("pending_cancel_at", None)
+    entry.pop("pending_cancel_reason", None)
+    entry.pop("terminal_cancel_attempted_at", None)
+    entry.pop("p3_queue_seq", None)
+    lifecycle_assign_p3_queue_seq(entry, cache)
+    audit_grid_action(
+        "grid_p1_terminal_cancel_requeued",
+        coin=coin,
+        grid_id=row.get("id"),
+        economic_chain_id=chain_id,
+        cancelled_oid=oid,
+        side=entry.get("side"),
+        price=entry.get("price", entry.get("limit_px")),
+        size=entry.get("size"),
+        p3_queue_seq=entry.get("p3_queue_seq"),
+    )
     return True
 
 
@@ -11517,7 +11553,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 if lifecycle_cancel_terminal_entry(
                     ctx["exchange"], candidate_coin, candidate_row, entry, ctx["now"], cache
                 ):
-                    counters["p1_terminated"] = int(counters.get("p1_terminated") or 0) + 1
+                    counters["p1_requeued"] = int(counters.get("p1_requeued") or 0) + 1
                     changed = True
 
     elif phase == GRID_LIFECYCLE_PHASE_P2:
