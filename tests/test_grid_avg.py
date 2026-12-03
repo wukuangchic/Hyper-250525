@@ -2986,6 +2986,43 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertTrue(submit_mock.call_args.kwargs["force_non_reduce_only"])
 
+    def test_p3_clears_zero_target_direction_guard_for_nonreducing_position(self) -> None:
+        debt = {
+            "side": "buy", "is_buy": True, "status": GRID_CHAIN_DEBT_STATUS,
+            "grid_leg": 1, "oid": None, "price": "90", "size": "1",
+            "reduce_only": True, "zero_target_reduce_only": True,
+            "plan": {"reduce_only": True},
+        }
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "gap_rate": "0.01", "levels": [debt],
+        }
+        ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 2}, "exchange": object(), "info": object(),
+            "now": 123, "now_ms": 123000, "position_size": Decimal("1"),
+            "position_value": Decimal("100"), "current_mid": Decimal("100"),
+            "best_bid": Decimal("99"), "best_ask": Decimal("101"),
+            "withdrawable": Decimal("2"), "liquidation_px": None,
+            "open_orders": [], "open_oids": set(), "fills_by_oid": {},
+        }
+
+        with (
+            patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_submit_order", return_value="submitted") as submit_mock,
+        ):
+            maintain_grid(row, {
+                "grid_rows": [row], "grid_action_phase": "p3",
+                "action_limit_raw_deficit": -1, "lifecycle_p3_target": debt,
+            })
+
+        self.assertEqual(submit_mock.call_count, 1)
+        self.assertNotIn("zero_target_reduce_only", debt)
+        self.assertFalse(debt["reduce_only"])
+        self.assertFalse(debt["plan"]["reduce_only"])
+        self.assertEqual(debt["p3_zero_target_direction_override_at"], 123)
+
     def test_p3_failed_entry_moves_to_the_tail_of_its_grid_queue(self) -> None:
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,

@@ -11638,14 +11638,23 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     or ctx["asset"].get("isDelisted") is True
                 ):
                     continue
-                if (
-                    bool(entry.get("zero_target_reduce_only"))
-                    and not grid_order_reduces_position(entry, ctx["position_size"])
-                ):
-                    counters["p3_zero_target_waiting_for_position"] = int(
-                        counters.get("p3_zero_target_waiting_for_position") or 0
-                    ) + 1
-                    continue
+                p3_zero_target_direction_override = bool(entry.get("zero_target_reduce_only"))
+                if p3_zero_target_direction_override:
+                    entry.pop("zero_target_reduce_only", None)
+                    entry["p3_zero_target_direction_override_at"] = ctx["now"]
+                    set_grid_order_reduce_only(
+                        entry,
+                        grid_order_reduces_position(entry, ctx["position_size"]),
+                    )
+                    audit_grid_action(
+                        "grid_p3_zero_target_direction_override",
+                        coin=ctx["coin"],
+                        grid_id=row.get("id"),
+                        economic_chain_id=economic_chain_id(row, entry),
+                        p3_queue_seq=entry.get("p3_queue_seq"),
+                        position_size=decimal_to_plain(ctx["position_size"]),
+                        side=entry.get("side"),
+                    )
                 cache["lifecycle_p3_restore_attempts"] = int(
                     cache.get("lifecycle_p3_restore_attempts") or 0
                 ) + 1
@@ -11653,10 +11662,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     ctx["exchange"], ctx["coin"], entry, ctx["now"], row, ctx["asset"], ctx["position_size"],
                     ctx["current_mid"], ctx["best_bid"], ctx["best_ask"], isolated_ready,
                     ctx["open_orders"], cache, search_outward=True,
-                    force_non_reduce_only=(
-                        not bool(entry.get("zero_target_reduce_only"))
-                        and bool(entry.get("p10_never_cancel"))
-                    ),
+                    force_non_reduce_only=bool(entry.get("p10_never_cancel")),
                     allow_non_reduce_only_fallback=not bool(entry.get("zero_target_reduce_only")),
                 )
                 changed = True
