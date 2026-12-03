@@ -95,6 +95,7 @@ GRID_EMERGENCY_ACTION_LIMIT_WAIT_SECONDS = 10
 GRID_PANIC_REDUCE_MIN_NOTIONAL = MIN_NOTIONAL * Decimal("1.10")
 GRID_LIMIT_CHASE_MIN_NOTIONAL_MULTIPLIER = Decimal("1.10")
 GRID_P4_ZERO_TARGET_MIN_NOTIONAL = Decimal("10")
+GRID_P4_ACTIVE_ORDER_WINDOW_RATE = Decimal("0.01")
 GRID_ZERO_TARGET_POLICY_VERSION = 1
 GRID_PENDING_CANCEL_STATUS = "pending_cancel"
 GRID_PENDING_CANCEL_MIN_RATE_PERCENT = Decimal("1")
@@ -1650,10 +1651,22 @@ def grid_limit_chase_reduction_target_size(
     return (excess_value / current_mid / step).to_integral_value(rounding=ROUND_CEILING) * step
 
 
+def lifecycle_p4_order_within_mid_window(order: dict[str, Any], current_mid: Decimal) -> bool:
+    if current_mid <= 0:
+        return False
+    price = decimal_or_none(order.get("limitPx", order.get("price")))
+    if price is None or price <= 0:
+        return False
+    lower = current_mid * (Decimal("1") - GRID_P4_ACTIVE_ORDER_WINDOW_RATE)
+    upper = current_mid * (Decimal("1") + GRID_P4_ACTIVE_ORDER_WINDOW_RATE)
+    return lower <= price <= upper
+
+
 def lifecycle_p4_projected_signed_value(ctx: dict[str, Any]) -> Decimal:
-    """Position value after currently resting same-coin orders have filled."""
+    """Project position using same-coin active orders within 1% of mid."""
     position_size = decimal_or_none(ctx.get("position_size")) or Decimal("0")
     position_value = decimal_or_none(ctx.get("position_value")) or Decimal("0")
+    current_mid = decimal_or_none(ctx.get("current_mid")) or Decimal("0")
     projected = signed_position_value(position_size, position_value)
     for order in ctx.get("open_orders") or []:
         if not isinstance(order, dict):
@@ -1661,6 +1674,8 @@ def lifecycle_p4_projected_signed_value(ctx: dict[str, Any]) -> Decimal:
         if not fill_matches_coin(str(order.get("coin") or ""), str(ctx.get("coin") or "")):
             continue
         if bool(order.get("isTrigger")) or bool(order.get("isPositionTpsl")):
+            continue
+        if not lifecycle_p4_order_within_mid_window(order, current_mid):
             continue
         side_value = str(order.get("side") or "").strip().lower()
         if side_value in {"b", "buy"}:
@@ -1743,7 +1758,8 @@ def lifecycle_p4_recent_reduction_debt(
 
 
 def lifecycle_zero_target_available_size(ctx: dict[str, Any], position_size: Decimal) -> Decimal:
-    """Reserve inventory for resting orders already on the reducing side."""
+    """Reserve inventory for near-mid resting orders already reducing position."""
+    current_mid = decimal_or_none(ctx.get("current_mid")) or Decimal("0")
     reserved_size = Decimal("0")
     for open_order in ctx.get("open_orders") or []:
         if not isinstance(open_order, dict):
@@ -1751,6 +1767,8 @@ def lifecycle_zero_target_available_size(ctx: dict[str, Any], position_size: Dec
         if not fill_matches_coin(str(open_order.get("coin") or ""), str(ctx["coin"])):
             continue
         if bool(open_order.get("isTrigger")) or bool(open_order.get("isPositionTpsl")):
+            continue
+        if not lifecycle_p4_order_within_mid_window(open_order, current_mid):
             continue
         side_value = str(open_order.get("side") or "").strip().lower()
         is_reduce_side_order = side_value in ({"a", "sell"} if position_size > 0 else {"b", "buy"})
@@ -1877,7 +1895,7 @@ def lifecycle_p4_zero_target_reduce(
     is_buy = reduce_side == "buy"
     gap_rate = decimal_or_none(row.get("gap_rate")) or Decimal("0")
     sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
-    price_offset = current_mid * (2 * gap_rate)
+    price_offset = current_mid * GRID_P4_ACTIVE_ORDER_WINDOW_RATE
     raw_price = current_mid - price_offset if is_buy else current_mid + price_offset
     price = rounded_perp_price(raw_price, sz_decimals)
     if gap_rate <= 0 or price <= 0:

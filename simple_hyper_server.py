@@ -1523,6 +1523,82 @@ GRID_HTML = r"""<!doctype html>
 """
 
 
+INDEX_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f2ea">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Simple-Hyper">
+  <title>Simple-Hyper 只读面板</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <style>
+    :root { color-scheme: light; --bg:#f6f2ea; --panel:#fffdf8; --ink:#151515; --muted:#675f55; --line:#d8cfc2; --accent:#245f73; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--ink); font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif; }
+    main { width:min(100%,1100px); margin:0 auto; padding:20px 14px 32px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }
+    h1 { margin:0; font-size:22px; }
+    .toolbar { display:flex; align-items:center; gap:12px; }
+    #status { color:var(--muted); font-size:13px; }
+    button { min-height:42px; padding:9px 16px; border:0; border-radius:7px; background:var(--accent); color:white; font:inherit; font-weight:700; }
+    button:disabled { opacity:.55; }
+    .panel { margin:12px 0; padding:14px; border:1px solid var(--line); border-radius:9px; background:var(--panel); }
+    h2 { margin:0 0 10px; font-size:16px; }
+    pre { margin:0; overflow:auto; color:var(--ink); font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre; }
+    .empty { color:var(--muted); }
+    @media (min-width:820px) { .panels { display:grid; grid-template-columns:1fr 1fr; gap:12px; align-items:start; } .panel { margin:0; min-width:0; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Simple-Hyper</h1>
+      <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
+    </header>
+    <div class="panels">
+      <section class="panel"><h2>成交历史</h2><pre id="history" class="empty">正在读取…</pre></section>
+      <section class="panel"><h2>P3 队列</h2><pre id="p3" class="empty">正在读取…</pre></section>
+    </div>
+  </main>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    async function refresh() {
+      const button = $("refresh");
+      button.disabled = true;
+      $("status").textContent = "读取中…";
+      try {
+        const response = await fetch("/api/view", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+          cache: "no-store",
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
+        $("history").textContent = data.history || "暂无成交历史。";
+        $("p3").textContent = data.p3_queue || "P3 队列为空。";
+        $("history").classList.toggle("empty", !data.history);
+        $("p3").classList.toggle("empty", !data.p3_queue);
+        $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
+      } catch (error) {
+        $("status").textContent = "读取失败";
+        $("history").textContent = error.message;
+        $("p3").textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    }
+    $("refresh").addEventListener("click", refresh);
+    refresh();
+  </script>
+</body>
+</html>
+"""
+
+
 README_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
@@ -1938,6 +2014,25 @@ def clean_web_output(output: str) -> str:
     return "\n".join(lines).rstrip()
 
 
+def extract_output_section(output: str, title: str) -> str:
+    lines = output.splitlines()
+    start = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if line.startswith("+- ") and line[3:].startswith(f"{title} ")
+        ),
+        None,
+    )
+    if start is None:
+        return ""
+    end = next(
+        (index for index in range(start + 1, len(lines)) if lines[index].startswith("+- ")),
+        len(lines),
+    )
+    return "\n".join(lines[start:end]).strip()
+
+
 class CommandCapacityError(RuntimeError):
     pass
 
@@ -2019,14 +2114,8 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
-        if path == "/":
+        if path in {"/", "/grid"}:
             self.send_payload(HTTPStatus.OK, INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
-            return
-        if path == "/grid":
-            self.send_payload(HTTPStatus.OK, GRID_HTML.encode("utf-8"), "text/html; charset=utf-8")
-            return
-        if path == "/readme":
-            self.send_payload(HTTPStatus.OK, README_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/manifest.webmanifest":
             self.send_payload(
@@ -2046,14 +2135,8 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:
         path = urlparse(self.path).path
-        if path == "/":
+        if path in {"/", "/grid"}:
             self.send_headers(HTTPStatus.OK, len(INDEX_HTML.encode("utf-8")), "text/html; charset=utf-8")
-            return
-        if path == "/grid":
-            self.send_headers(HTTPStatus.OK, len(GRID_HTML.encode("utf-8")), "text/html; charset=utf-8")
-            return
-        if path == "/readme":
-            self.send_headers(HTTPStatus.OK, len(README_HTML.encode("utf-8")), "text/html; charset=utf-8")
             return
         if path == "/manifest.webmanifest":
             body = json.dumps(MANIFEST, ensure_ascii=False).encode("utf-8")
@@ -2077,28 +2160,27 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
-            if path not in {"/api/run", "/api/grid", "/api/grids", "/api/history", "/api/verify"}:
+            if path != "/api/view":
                 self.send_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
-            payload = parse_json_body(self)
-            if path == "/api/history":
-                command = payload.get("command")
-                history = append_command_history(command) if command is not None else load_command_history()
-                self.send_json({"ok": True, "history": history, "count": len(history)})
-                return
-            if path == "/api/verify":
-                account_address, _secret_key = load_server_credentials()
-                self.send_json({"ok": True, "account": mask_account(account_address)})
-                return
+            parse_json_body(self)
             account_address, secret_key = load_server_credentials()
-            if path == "/api/grids":
-                self.send_json(list_grid_batches(payload, account_address))
+            result = run_hl_order(["query"], account_address, secret_key)
+            if not result.get("command_ok"):
+                self.send_json(
+                    {"ok": False, "error": f"read-only query failed (exit code {result.get('returncode')})"},
+                    HTTPStatus.BAD_GATEWAY,
+                )
                 return
-            if path == "/api/grid":
-                self.send_json(run_grid_query(payload, account_address, secret_key))
-                return
-            args = parse_command(payload.get("command"))
-            self.send_json(run_hl_order(args, account_address, secret_key))
+            output = result.get("output", "")
+            self.send_json(
+                {
+                    "ok": True,
+                    "history": extract_output_section(output, "History"),
+                    "p3_queue": extract_output_section(output, "P3 Queue"),
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                }
+            )
         except subprocess.TimeoutExpired:
             self.send_json(
                 {"ok": False, "error": f"command timed out after {COMMAND_TIMEOUT:g}s"},
