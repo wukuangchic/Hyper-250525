@@ -754,6 +754,40 @@ def lifecycle_assign_p3_queue_seq(entry: dict[str, Any], cache: dict[str, Any]) 
     cache["lifecycle_p3_next_seq"] = int(next_seq) + 1
 
 
+def lifecycle_assign_p3_queue_tail_seqs(
+    entries: list[dict[str, Any]],
+    cache: dict[str, Any],
+    fallback_row: dict[str, Any] | None = None,
+) -> None:
+    """Place a group of new P3 debts below the current global queue tail."""
+    rows = list(cache.get("grid_rows") or [])
+    if fallback_row is not None and not any(row is fallback_row for row in rows):
+        rows.append(fallback_row)
+    minimum: int | None = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for candidate in row.get("levels") or []:
+            if (
+                not isinstance(candidate, dict)
+                or str(candidate.get("status") or "")
+                not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+            ):
+                continue
+            try:
+                seq = int(candidate["p3_queue_seq"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            minimum = seq if minimum is None else min(minimum, seq)
+
+    next_seq = minimum - 1 if minimum is not None else -1
+    for entry in entries:
+        if str(entry.get("status") or "") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}:
+            continue
+        entry["p3_queue_seq"] = next_seq
+        next_seq -= 1
+
+
 def lifecycle_p3_failure_is_unknown(entry: dict[str, Any]) -> bool:
     """Only deprioritize errors without a known retry/recovery path."""
     error_text = str(entry.get("last_error") or "").strip()
@@ -970,7 +1004,10 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
                 entry for entry in levels
                 if not isinstance(entry, dict) or entry.get("oid") != restored_oid
             ]
-            levels.append(lifecycle_p7_source_snapshot(source))
+            restored = lifecycle_p7_source_snapshot(source)
+            restored.pop("p3_queue_seq", None)
+            lifecycle_assign_p3_queue_tail_seqs([restored], cache, row)
+            levels.append(restored)
         row.pop("p7_restructure_intent", None)
         return True, 1
     if not (buy_cancelled and sell_cancelled):
@@ -985,9 +1022,14 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
     ]
 
     def restore_both_sources() -> None:
+        restored_sources = []
         for source in (buy_source, sell_source):
             if isinstance(source, dict):
-                levels.append(lifecycle_p7_source_snapshot(source))
+                restored = lifecycle_p7_source_snapshot(source)
+                restored.pop("p3_queue_seq", None)
+                restored_sources.append(restored)
+        lifecycle_assign_p3_queue_tail_seqs(restored_sources, cache, row)
+        levels.extend(restored_sources)
 
     buy_price = decimal_or_none(buy_source.get("price")) if isinstance(buy_source, dict) else None
     sell_price = decimal_or_none(sell_source.get("price")) if isinstance(sell_source, dict) else None
@@ -1040,7 +1082,10 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
         order["economic_chain_id"] = economic_chain_id(row, source)
         order["status"] = GRID_CHAIN_DEBT_STATUS
         order["chain_debt_at"] = ctx["now"]
-        lifecycle_assign_p3_queue_seq(order, cache)
+    lifecycle_assign_p3_queue_tail_seqs(
+        [order for order, _source in new_orders], cache, row
+    )
+    for order, _source in new_orders:
         levels.append(order)
     for source, residual_size, source_price in (
         (buy_source, buy_residual_size, buy_price),
@@ -8858,7 +8903,7 @@ def lifecycle_cancel_p7_candidate(
     entry["chain_debt_at"] = now
     entry.pop("submitted_at", None)
     entry.pop("p3_queue_seq", None)
-    lifecycle_assign_p3_queue_seq(entry, cache)
+    lifecycle_assign_p3_queue_tail_seqs([entry], cache, row)
     levels = row.get("levels")
     if isinstance(levels, list) and entry in levels:
         levels.remove(entry)
@@ -10516,7 +10561,7 @@ def lifecycle_process_p8(
                     "chain_debt_at": now,
                 }
             )
-            lifecycle_assign_p3_queue_seq(order, cache)
+            lifecycle_assign_p3_queue_tail_seqs([order], cache, row)
             levels.append(order)
             promoted += 1
         if remainder_size > 0:
