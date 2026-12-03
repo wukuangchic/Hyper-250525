@@ -2215,7 +2215,7 @@ def query_console_view(args: argparse.Namespace) -> None:
         args.network, args.timeout, "", need_exchange=False
     )
     positions: list[dict[str, str]] = []
-    orders_by_coin: dict[str, list[dict[str, Any]]] = {}
+    orders_by_coin: dict[str, dict[str, Any]] = {}
     withdrawable = spot_usdc_withdrawable(info.spot_user_state(account))
     raw_deficit = user_action_rate_limit_metrics(info, account).get("deficit", "-")
     for dex in all_dex_names(info):
@@ -2231,9 +2231,23 @@ def query_console_view(args: argparse.Namespace) -> None:
             size = decimal_or_none(order.get("sz", order.get("origSz", order.get("size"))))
             if price is None or price <= 0 or size is None or size <= 0:
                 continue
-            orders_by_coin.setdefault(coin, []).append(
+            mid_value = mids.get(coin)
+            if mid_value is None:
+                mid_value = next(
+                    (value for market, value in mids.items() if position_matches_coin(str(market), coin)),
+                    None,
+                )
+            direction = "long" if side_value in {"b", "buy"} else "short"
+            group = orders_by_coin.setdefault(
+                coin,
+                {"mid_price": format_optional_decimal(mid_value), "orders": []},
+            )
+            if group.get("mid_price") in {None, "n/a"} and mid_value is not None:
+                group["mid_price"] = format_optional_decimal(mid_value)
+            group["orders"].append(
                 {
                     "side": "buy" if side_value in {"b", "buy"} else "sell",
+                    "direction": direction,
                     "size_raw": decimal_to_plain(size),
                     "size": format_optional_quantity(size),
                     "price_raw": decimal_to_plain(price),
@@ -2279,13 +2293,16 @@ def query_console_view(args: argparse.Namespace) -> None:
             )
     positions.sort(key=lambda row: row["coin"].casefold())
     orders_by_coin_view = []
-    for coin, orders in sorted(orders_by_coin.items(), key=lambda item: item[0].casefold()):
+    for coin, group in sorted(orders_by_coin.items(), key=lambda item: item[0].casefold()):
+        orders = group["orders"]
         orders.sort(key=lambda row: (Decimal(row["price_raw"]), int(row["oid"] or 0)), reverse=True)
         for order in orders:
             order.pop("price_raw", None)
             order.pop("size_raw", None)
             order.pop("oid", None)
-        orders_by_coin_view.append({"coin": coin, "orders": orders})
+        orders_by_coin_view.append(
+            {"coin": coin, "mid_price": group.get("mid_price", "n/a"), "orders": orders}
+        )
     queue_rows = format_p3_queue_rows(
         load_server_batch(), args.network, account, chain_profits=load_economic_chain_profit_map()
     )

@@ -1678,7 +1678,7 @@ INDEX_HTML = r"""<!doctype html>
         const section = document.createElement("section");
         section.className = "coin-group";
         const title = document.createElement("h3");
-        title.textContent = `${group.coin} (${group.orders.length})`;
+        title.textContent = `${group.coin} (${group.orders.length}) · 中间价 ${group.mid_price ?? "n/a"}`;
         section.appendChild(title);
         const wrap = document.createElement("div");
         wrap.className = "table-wrap";
