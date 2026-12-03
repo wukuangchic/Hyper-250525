@@ -478,7 +478,7 @@ markets.cmd QQQ
 
 ## 手机网页控制台
 
-`simple_hyper_server.py` 是给 iPhone/Safari 使用的只读面板，只展示近期成交历史和账户级 P3 队列。主页和旧 `/grid` 地址都打开同一个只读页面。
+`simple_hyper_server.py` 是给 iPhone/Safari 使用的只读面板，页面上下排列最近 24 小时成交历史和账户级 P3 队列。成交按币种分组；若单个时间片达到交易所 2,000 条返回上限，查询会递归缩小时间范围后补齐。主页和旧 `/grid` 地址都打开同一个只读页面。
 
 本地或服务器启动：
 
@@ -490,7 +490,7 @@ set +a
 python3 simple_hyper_server.py --host 0.0.0.0 --port 8787
 ```
 
-网页控制台等待命令完成的默认超时是 `300` 秒，可通过 `SIMPLE_HYPER_COMMAND_TIMEOUT` 调整。循环单档数较多时，建议保持 `300` 秒或更高。HTTP 连接读取默认超时为 `15` 秒；同时最多接受 `32` 个连接、运行 `2` 个下单子进程，可分别通过 `SIMPLE_HYPER_CONNECTION_READ_TIMEOUT`、`SIMPLE_HYPER_MAX_CONNECTIONS` 和 `SIMPLE_HYPER_MAX_CONCURRENT_COMMANDS` 调整。命令容量已满时 API 快速返回 HTTP `503`。
+网页查询等待的默认超时是 `300` 秒，可通过 `SIMPLE_HYPER_COMMAND_TIMEOUT` 调整。HTTP 连接读取默认超时为 `15` 秒；同时最多接受 `32` 个连接、运行 `2` 个只读查询子进程，可分别通过 `SIMPLE_HYPER_CONNECTION_READ_TIMEOUT`、`SIMPLE_HYPER_MAX_CONNECTIONS` 和 `SIMPLE_HYPER_MAX_CONCURRENT_COMMANDS` 调整。查询容量已满时 API 快速返回 HTTP `503`。
 
 访问：
 
@@ -507,7 +507,7 @@ https://服务器地址:8787
 安全设计：
 
 - 服务器本地 `.env` 或环境变量保存 `account_address` 和 `secret_key`；网页不显示、不接收、不保存密钥。
-- 浏览器只能请求固定的只读 `query`，后端只返回成交历史和 P3 队列两个区块；下单、撤单、改单、Grid 管理和命令历史 API 不开放。
+- 浏览器只能请求固定的只读视图，后端只返回最近 24 小时成交和 P3 队列；下单、撤单、改单、Grid 管理和命令历史 API 不开放。
 - 服务日志不记录请求 body，`hl_order.py` 日志也不会写入密钥。
 
 systemd 常驻可参考：

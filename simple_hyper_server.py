@@ -1547,9 +1547,16 @@ INDEX_HTML = r"""<!doctype html>
     button:disabled { opacity:.55; }
     .panel { margin:12px 0; padding:14px; border:1px solid var(--line); border-radius:9px; background:var(--panel); }
     h2 { margin:0 0 10px; font-size:16px; }
-    pre { margin:0; overflow:auto; color:var(--ink); font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre; }
     .empty { color:var(--muted); }
-    @media (min-width:820px) { .panels { display:grid; grid-template-columns:1fr 1fr; gap:12px; align-items:start; } .panel { margin:0; min-width:0; } }
+    .panels { display:flex; flex-direction:column; gap:12px; }
+    .panel { margin:0; min-width:0; }
+    .coin-group { margin:12px 0 18px; }
+    .coin-group h3 { margin:0 0 6px; font-size:14px; }
+    .table-wrap { overflow:auto; }
+    table { width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }
+    th, td { padding:7px 8px; border-bottom:1px solid var(--line); text-align:left; }
+    th { color:var(--muted); font-weight:650; }
+    .notice { margin:8px 0; color:#8a4b16; font-size:13px; }
   </style>
 </head>
 <body>
@@ -1559,8 +1566,8 @@ INDEX_HTML = r"""<!doctype html>
       <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
     </header>
     <div class="panels">
-      <section class="panel"><h2>成交历史</h2><pre id="history" class="empty">正在读取…</pre></section>
-      <section class="panel"><h2>P3 队列</h2><pre id="p3" class="empty">正在读取…</pre></section>
+      <section class="panel"><h2>最近 24 小时成交历史</h2><div id="history" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P3 队列</h2><div id="p3" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -1578,18 +1585,100 @@ INDEX_HTML = r"""<!doctype html>
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
-        $("history").textContent = data.history || "暂无成交历史。";
-        $("p3").textContent = data.p3_queue || "P3 队列为空。";
-        $("history").classList.toggle("empty", !data.history);
-        $("p3").classList.toggle("empty", !data.p3_queue);
+        renderHistory(data.history_by_coin || [], data.history_count || 0, data.history_complete !== false);
+        renderP3(data.p3_queue || []);
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
         $("history").textContent = error.message;
         $("p3").textContent = error.message;
+        $("history").classList.add("empty");
+        $("p3").classList.add("empty");
       } finally {
         button.disabled = false;
       }
+    }
+    function makeTableHead(columns) {
+      const head = document.createElement("thead");
+      const row = document.createElement("tr");
+      for (const [, label] of columns) {
+        const cell = document.createElement("th");
+        cell.textContent = label;
+        row.appendChild(cell);
+      }
+      head.appendChild(row);
+      return head;
+    }
+    function renderHistory(groups, count, complete) {
+      const mount = $("history");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !count);
+      if (!count) {
+        mount.textContent = "最近 24 小时没有成交。";
+        return;
+      }
+      const summary = document.createElement("p");
+      summary.textContent = `共 ${count} 笔，按币种分组`;
+      mount.appendChild(summary);
+      if (!complete) {
+        const warning = document.createElement("p");
+        warning.className = "notice";
+        warning.textContent = "单个最小时间片仍达到交易所返回上限，部分成交可能未显示。";
+        mount.appendChild(warning);
+      }
+      const columns = [["time", "时间"], ["dir", "方向"], ["px", "价格"], ["size", "数量"], ["value", "价值"]];
+      for (const group of groups) {
+        const section = document.createElement("section");
+        section.className = "coin-group";
+        const title = document.createElement("h3");
+        title.textContent = `${group.coin} (${group.fills.length})`;
+        section.appendChild(title);
+        const wrap = document.createElement("div");
+        wrap.className = "table-wrap";
+        const table = document.createElement("table");
+        table.appendChild(makeTableHead(columns));
+        const body = document.createElement("tbody");
+        for (const fill of group.fills) {
+          const row = document.createElement("tr");
+          for (const [key] of columns) {
+            const cell = document.createElement("td");
+            cell.textContent = String(fill[key] ?? "-");
+            row.appendChild(cell);
+          }
+          body.appendChild(row);
+        }
+        table.appendChild(body);
+        wrap.appendChild(table);
+        section.appendChild(wrap);
+        mount.appendChild(section);
+      }
+    }
+    function renderP3(rows) {
+      const mount = $("p3");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "P3 队列为空。";
+        return;
+      }
+      const columns = [["seq", "seq"], ["coin", "币种"], ["side", "方向"], ["leg", "leg"], ["iteration", "iter"], ["source", "来源"], ["status", "状态"], ["price", "价格"], ["size", "数量"], ["value", "价值"], ["economic_chain_id", "经济链"], ["chainPnl", "链盈亏"], ["updated", "更新时间"]];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const table = document.createElement("table");
+      table.appendChild(makeTableHead(columns));
+      const body = document.createElement("tbody");
+      for (const item of rows) {
+        const row = document.createElement("tr");
+        for (const [key] of columns) {
+          const cell = document.createElement("td");
+          cell.textContent = String(item[key] ?? "-");
+          row.appendChild(cell);
+        }
+        body.appendChild(row);
+      }
+      table.appendChild(body);
+      wrap.appendChild(table);
+      mount.appendChild(wrap);
     }
     $("refresh").addEventListener("click", refresh);
     refresh();
@@ -2014,25 +2103,6 @@ def clean_web_output(output: str) -> str:
     return "\n".join(lines).rstrip()
 
 
-def extract_output_section(output: str, title: str) -> str:
-    lines = output.splitlines()
-    start = next(
-        (
-            index
-            for index, line in enumerate(lines)
-            if line.startswith("+- ") and line[3:].startswith(f"{title} ")
-        ),
-        None,
-    )
-    if start is None:
-        return ""
-    end = next(
-        (index for index in range(start + 1, len(lines)) if lines[index].startswith("+- ")),
-        len(lines),
-    )
-    return "\n".join(lines[start:end]).strip()
-
-
 class CommandCapacityError(RuntimeError):
     pass
 
@@ -2165,19 +2235,25 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                 return
             parse_json_body(self)
             account_address, secret_key = load_server_credentials()
-            result = run_hl_order(["query"], account_address, secret_key)
+            result = run_hl_order(["--console-view-json"], account_address, secret_key)
             if not result.get("command_ok"):
                 self.send_json(
                     {"ok": False, "error": f"read-only query failed (exit code {result.get('returncode')})"},
                     HTTPStatus.BAD_GATEWAY,
                 )
                 return
-            output = result.get("output", "")
+            try:
+                view_data = json.loads(result.get("output", ""))
+            except json.JSONDecodeError:
+                self.send_json({"ok": False, "error": "read-only query returned invalid data"}, HTTPStatus.BAD_GATEWAY)
+                return
             self.send_json(
                 {
                     "ok": True,
-                    "history": extract_output_section(output, "History"),
-                    "p3_queue": extract_output_section(output, "P3 Queue"),
+                    "history_by_coin": view_data.get("history_by_coin", []),
+                    "history_count": view_data.get("history_count", 0),
+                    "history_complete": view_data.get("history_complete", False),
+                    "p3_queue": view_data.get("p3_queue", []),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }
             )

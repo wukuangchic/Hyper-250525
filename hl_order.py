@@ -47,6 +47,9 @@ from simple_hyper.runtime import ensure_local_venv
 
 ensure_local_venv(__file__)
 
+
+USER_FILLS_BY_TIME_MAX_RESULTS = 2000
+
 from simple_hyper.formatting import (
     decimal_or_none,
     decimal_to_display,
@@ -319,6 +322,36 @@ def fetch_user_fills_window(info: Info, account: str, start_ms: int, end_ms: int
         },
     )
     return fills
+
+
+def fetch_complete_user_fills_window(
+    info: Info, account: str, start_ms: int, end_ms: int
+) -> tuple[list[dict[str, Any]], bool]:
+    """Fetch a time range recursively so the exchange's 2,000-fill cap does not truncate it."""
+    if end_ms < start_ms:
+        return [], True
+    fills = fetch_user_fills_window(info, account, start_ms, end_ms)
+    if len(fills) < USER_FILLS_BY_TIME_MAX_RESULTS:
+        return fills, True
+    if end_ms - start_ms <= 1:
+        return fills, False
+
+    midpoint = (start_ms + end_ms) // 2
+    left, left_complete = fetch_complete_user_fills_window(info, account, start_ms, midpoint)
+    right, right_complete = fetch_complete_user_fills_window(info, account, midpoint, end_ms)
+    merged: dict[tuple[str, int, int, str, str, str, str], dict[str, Any]] = {}
+    for fill in left + right:
+        key = (
+            str(fill.get("hash", "")),
+            int(fill.get("oid", -1)),
+            int(fill.get("time", 0)),
+            str(fill.get("coin", "")),
+            str(fill.get("side", "")),
+            str(fill.get("px", "")),
+            str(fill.get("sz", "")),
+        )
+        merged.setdefault(key, fill)
+    return list(merged.values()), left_complete and right_complete
 
 
 def fetch_user_fills_for_history_pnl(info: Info, account: str, coin: str | None = None) -> list[dict[str, Any]]:
@@ -2124,6 +2157,55 @@ def print_p3_queue(
             ("updated", "updated"),
         ],
         show_count=True,
+    )
+
+
+def query_console_view(args: argparse.Namespace) -> None:
+    info, _exchange, account, _signer, _role = build_clients(
+        args.network, args.timeout, "", need_exchange=False
+    )
+    end_ms = int(time.time() * 1000)
+    start_ms = end_ms - 24 * 60 * 60 * 1000
+    fills, history_complete = fetch_complete_user_fills_window(info, account, start_ms, end_ms)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for fill in fills:
+        coin = str(fill.get("coin") or "")
+        timestamp_ms = int(fill.get("time") or 0)
+        px = decimal_or_none(fill.get("px"))
+        size = decimal_or_none(fill.get("sz"))
+        value = px * size if px is not None and size is not None else None
+        grouped.setdefault(coin, []).append(
+            {
+                "timestamp_ms": timestamp_ms,
+                "time": format_short_timestamp_ms(timestamp_ms),
+                "dir": str(fill.get("dir") or "n/a"),
+                "px": format_optional_decimal(fill.get("px")),
+                "size": format_optional_quantity(fill.get("sz")),
+                "value": decimal_to_display(value) if value is not None else "n/a",
+            }
+        )
+    history_by_coin = [
+        {
+            "coin": coin,
+            "fills": sorted(entries, key=lambda item: item["timestamp_ms"], reverse=True),
+        }
+        for coin, entries in sorted(grouped.items())
+    ]
+    queue_rows = format_p3_queue_rows(
+        load_server_batch(), args.network, account, chain_profits=load_economic_chain_profit_map()
+    )
+    print(
+        json.dumps(
+            {
+                "history_by_coin": history_by_coin,
+                "history_count": sum(len(group["fills"]) for group in history_by_coin),
+                "history_complete": history_complete,
+                "history_start_ms": start_ms,
+                "p3_queue": queue_rows,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     )
 
 
@@ -5399,6 +5481,9 @@ def place_ladder_orders(
 
 
 def place_order(args: argparse.Namespace) -> None:
+    if args.console_view_json:
+        query_console_view(args)
+        return
     if args.query:
         if args.grid and args.coin:
             query_grid(args)
@@ -6059,6 +6144,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Preview only; do not send cancel/order requests.")
     parser.add_argument("--explain", action="store_true", help="Explain parsed order plans without submitting.")
     parser.add_argument("--query", "--status", action="store_true", help="Query all current positions and open orders.")
+    parser.add_argument("--console-view-json", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--verbose", action="store_true", help="Print diagnostic details.")
     parser.add_argument("--submit", action="store_true", help=argparse.SUPPRESS)
     raw_argv = sys.argv[1:]
@@ -6335,7 +6421,7 @@ def parse_args() -> argparse.Namespace:
             resolve_symmetric_offset(Decimal("100"), args.symmetric_offset)
         except ValueError as exc:
             parser.error(str(exc))
-    if not args.query and not args.coin:
+    if not args.query and not args.console_view_json and not args.coin:
         parser.error("coin is required unless query/status or --query is used")
     if args.trail:
         try:
@@ -6461,7 +6547,10 @@ def main() -> None:
             else:
                 place_order(args)
         output = buffer.getvalue()
-        log_event("stdout", output)
+        if args.console_view_json:
+            log_event("console_view_complete", {"output_bytes": len(output)})
+        else:
+            log_event("stdout", output)
         print(output, end="")
     except Exception as exc:
         log_event("exception", {"type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc()})
