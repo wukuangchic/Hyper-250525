@@ -89,7 +89,7 @@ GRID_ALO_PRICE_ATTEMPT_LIMIT = 20
 GRID_ALO_SPACING_MULTIPLIER = Decimal("0.95")
 GRID_NEAR_REGRID_STALE_GAP_MULTIPLE = Decimal("30")
 GRID_NEAR_REGRID_TARGET_GAP_MULTIPLE = Decimal("15")
-GRID_PANIC_RATIO_THRESHOLD = Decimal("100")
+GRID_PANIC_RATIO_THRESHOLD = Decimal("1")
 GRID_PANIC_REVERSAL_GAP_MULTIPLIER = Decimal("2")
 GRID_EMERGENCY_ACTION_LIMIT_WAIT_SECONDS = 10
 GRID_PANIC_REDUCE_MIN_NOTIONAL = MIN_NOTIONAL * Decimal("1.10")
@@ -124,6 +124,7 @@ GRID_P10_MARGIN_ADEQUACY_THRESHOLD = Decimal("1.1")
 GRID_P10_REQUIRED_ACTION_HEADROOM = 3
 GRID_P3_MAX_RESTORES_PER_RUN = 10
 GRID_PANIC_RATIO_LEGACY_DEFAULT_THRESHOLDS = {
+    Decimal("100"),
     Decimal("10"),
     Decimal("20"),
     Decimal("30"),
@@ -6491,7 +6492,7 @@ def maintain_grid_legacy(row: dict[str, Any], cache: dict[str, Any] | None = Non
         allow_p0
         and not wrong_direction
         and panic_ratio is not None
-        and panic_ratio < panic_threshold
+        and panic_ratio <= panic_threshold
     ):
         panic_order = build_grid_panic_reduce_order(exchange, row, coin, asset, current_mid, position_size)
         if panic_order is not None:
@@ -11456,7 +11457,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         row["panic_ratio_threshold"] = decimal_to_plain(threshold)
         if (
             ratio is not None
-            and ratio < threshold
+            and ratio <= threshold
             and not lifecycle_has_birth_intent(row, "panic")
         ):
             market = build_grid_panic_reduce_order(
