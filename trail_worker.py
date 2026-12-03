@@ -116,7 +116,6 @@ GRID_P5_WITHDRAWABLE_THRESHOLD = Decimal("5")
 GRID_P5_MIN_ACTIVE_PER_SIDE = 5
 GRID_P5_MIN_ORDER_AGE_SECONDS = 10 * 60
 GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("1")
-GRID_P7_RESTORE_COOLDOWN_SECONDS = 60 * 60
 GRID_P3_P7_DEFERRED_STATUS = "p3_p7_deferred"
 GRID_MIN_NOTIONAL_DEFERRED_RESULT = "minimum_notional_deferred"
 GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT = "zero_target_capacity_deferred"
@@ -604,11 +603,8 @@ def raw_action_limit_deficit(cache: dict[str, Any] | None) -> int:
 
 
 def lifecycle_p3_cooling_down(entry: dict[str, Any], now: int) -> bool:
-    """Only confirmed P7 cancellations set the legacy p9 restore deadline."""
-    try:
-        return now < int(entry.get("p9_restore_not_before") or 0)
-    except (TypeError, ValueError):
-        return False
+    """P3 debts, including P7 cancellations, are eligible without a cooldown."""
+    return False
 
 
 def lifecycle_p3_market_delisted(row: dict[str, Any], cache: dict[str, Any] | None) -> bool:
@@ -8889,11 +8885,8 @@ def lifecycle_cancel_p7_candidate(
         return False
     entry["p9_source_oid"] = oid
     entry["p9_cancelled_at"] = now
-    # ctx.now is the worker-round snapshot; start a full hour only after
-    # the exchange has confirmed this cancellation, not at round start.
     confirmed_at = max(now, int(time.time()))
     entry["p9_cancel_confirmed_at"] = confirmed_at
-    entry["p9_restore_not_before"] = confirmed_at + GRID_P7_RESTORE_COOLDOWN_SECONDS
     entry["p9_score"] = decimal_to_plain(score)
     entry["p9_estimated_margin"] = decimal_to_plain(estimated_margin)
     entry["p9_deviation_rate"] = decimal_to_plain(deviation_rate)
