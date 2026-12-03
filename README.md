@@ -478,7 +478,7 @@ markets.cmd QQQ
 
 ## 手机网页控制台
 
-`simple_hyper_server.py` 是给 iPhone/Safari 使用的只读面板，页面上下排列 P0 持仓与 panic_ratio、P1 USDC Withdrawable 和 raw deficit、P2 按币种分组且价格降序的活跃委托、P3 队列。做多/买单统一绿色，做空/卖单统一红色。P3 来源按当前阶段号展示；无现行阶段对应的历史 P6/P10 来源会明确标记为历史来源。主页和旧 `/grid` 地址都打开同一个只读页面。
+`simple_hyper_server.py` 是给 iPhone/Safari 使用的只读面板，页面上下排列 P0 持仓与 panic_ratio、P1 USDC Withdrawable 和 raw deficit、P2 按币种分组且价格降序的活跃委托、P3 队列，以及 P4 按币种汇总仓位价值和当前 mid ±10×固定 Gap 内的活跃增仓/减仓挂单价值与合计差值。P4 的合计差值为仓位价值 + 增仓挂单价值 - 减仓挂单价值。做多/买单统一绿色，做空/卖单统一红色。P3 来源按当前阶段号展示；无现行阶段对应的历史 P6/P10 来源会明确标记为历史来源。主页和旧 `/grid` 地址都打开同一个只读页面。
 
 本地或服务器启动：
 
@@ -507,7 +507,7 @@ https://服务器地址:8787
 安全设计：
 
 - 服务器本地 `.env` 或环境变量保存 `account_address` 和 `secret_key`；网页不显示、不接收、不保存密钥。
-- 浏览器只能请求固定的只读视图，后端只返回当前持仓、Withdrawable、活跃委托和 P3 队列；下单、撤单、改单、Grid 管理和命令历史 API 不开放。
+- 浏览器只能请求固定的只读视图，后端只返回当前持仓、Withdrawable、活跃委托、P3 队列和 P4 汇总；下单、撤单、改单、Grid 管理和命令历史 API 不开放。
 - 服务日志不记录请求 body，`hl_order.py` 日志也不会写入密钥。
 
 systemd 常驻可参考：

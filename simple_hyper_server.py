@@ -1580,6 +1580,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P3 View</h2><div id="p3" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -1601,10 +1602,11 @@ INDEX_HTML = r"""<!doctype html>
         renderP1(data.withdrawable, data.raw_deficit);
         renderOrders(data.active_orders_by_coin || []);
         renderP3(data.p3_queue || []);
+        renderP4(data.p4_view || []);
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "withdrawable", "raw-deficit", "active-orders", "p3"]) {
+        for (const id of ["positions", "withdrawable", "raw-deficit", "active-orders", "p3", "p4"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1729,6 +1731,26 @@ INDEX_HTML = r"""<!doctype html>
       }
       table.appendChild(body);
       wrap.appendChild(table);
+      mount.appendChild(wrap);
+    }
+    function renderP4(rows) {
+      const mount = $("p4");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "当前没有持仓。";
+        return;
+      }
+      const columns = [
+        ["coin", "币种"],
+        ["position_value", "仓位价值"],
+        ["active_add_value", "活跃增仓挂单价值"],
+        ["active_reduce_value", "活跃减仓挂单价值"],
+        ["net_value", "合计差值"],
+      ];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      wrap.appendChild(makeTable(columns, rows, "direction"));
       mount.appendChild(wrap);
     }
     $("refresh").addEventListener("click", refresh);
@@ -2306,6 +2328,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "raw_deficit": view_data.get("raw_deficit", "-"),
                     "active_orders_by_coin": view_data.get("active_orders_by_coin", []),
                     "p3_queue": view_data.get("p3_queue", []),
+                    "p4_view": view_data.get("p4_view", []),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }
             )

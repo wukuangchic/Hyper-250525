@@ -2215,7 +2215,21 @@ def query_console_view(args: argparse.Namespace) -> None:
         args.network, args.timeout, "", need_exchange=False
     )
     positions: list[dict[str, str]] = []
+    p4_view: list[dict[str, str]] = []
     orders_by_coin: dict[str, dict[str, Any]] = {}
+    batch_rows = load_server_batch()
+    saved_gap_by_coin: dict[str, Decimal] = {}
+    for row in batch_rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("network") or "mainnet") != args.network:
+            continue
+        if str(row.get("account") or "").lower() != account.lower():
+            continue
+        coin_key = str(row.get("coin") or "").casefold()
+        gap_rate = decimal_or_none(row.get("gap_rate"))
+        if coin_key and gap_rate is not None and gap_rate > 0:
+            saved_gap_by_coin[coin_key] = gap_rate
     withdrawable = spot_usdc_withdrawable(info.spot_user_state(account))
     raw_deficit = user_action_rate_limit_metrics(info, account).get("deficit", "-")
     for dex in all_dex_names(info):
@@ -2291,6 +2305,76 @@ def query_console_view(args: argparse.Namespace) -> None:
                     "panic_ratio": format_optional_decimal(panic_ratio),
                 }
             )
+            position_value = decimal_or_none(position.get("positionValue"))
+            if position_value is None and current_mid is not None:
+                position_value = abs(size * current_mid)
+            elif position_value is not None:
+                position_value = abs(position_value)
+
+            gap_rate = saved_gap_by_coin.get(coin.casefold())
+            if gap_rate is None and current_mid is not None and current_mid > 0:
+                try:
+                    resolved_coin, asset = resolve_perp_asset(info, coin)
+                    gap_rate = resolve_grid_spacing(
+                        argparse.Namespace(gap=None), info, account, asset, dex, current_mid
+                    )
+                    saved_gap_by_coin[resolved_coin.casefold()] = gap_rate
+                except Exception as exc:
+                    log_event(
+                        "console_p4_gap_error",
+                        {"coin": coin, "type": type(exc).__name__, "message": str(exc)},
+                    )
+
+            add_order_value = Decimal("0")
+            reduce_order_value = Decimal("0")
+            if current_mid is not None and current_mid > 0 and gap_rate is not None:
+                window_rate = gap_rate * Decimal("10")
+                lower = current_mid * (Decimal("1") - window_rate)
+                upper = current_mid * (Decimal("1") + window_rate)
+                for order in open_orders:
+                    if not isinstance(order, dict):
+                        continue
+                    if not position_matches_coin(str(order.get("coin") or ""), coin):
+                        continue
+                    if bool(order.get("isTrigger")) or bool(order.get("isPositionTpsl")):
+                        continue
+                    side_value = str(order.get("side") or "").strip().lower()
+                    if side_value in {"b", "buy"}:
+                        is_buy = True
+                    elif side_value in {"a", "sell"}:
+                        is_buy = False
+                    else:
+                        continue
+                    price = decimal_or_none(order.get("limitPx", order.get("price")))
+                    order_size = decimal_or_none(order.get("sz", order.get("origSz", order.get("size"))))
+                    if price is None or order_size is None or price <= 0 or order_size <= 0:
+                        continue
+                    if price < lower or price > upper:
+                        continue
+                    is_reducing = (size > 0 and not is_buy) or (size < 0 and is_buy)
+                    if bool(order.get("reduceOnly")) and not is_reducing:
+                        continue
+                    notional = price * order_size
+                    if is_reducing:
+                        reduce_order_value += notional
+                    else:
+                        add_order_value += notional
+
+            net_value = (
+                abs(position_value) + add_order_value - reduce_order_value
+                if position_value is not None and gap_rate is not None
+                else None
+            )
+            p4_view.append(
+                {
+                    "coin": coin,
+                    "direction": "long" if size > 0 else "short",
+                    "position_value": format_optional_decimal(position_value),
+                    "active_add_value": format_optional_decimal(add_order_value) if gap_rate is not None else "n/a",
+                    "active_reduce_value": format_optional_decimal(reduce_order_value) if gap_rate is not None else "n/a",
+                    "net_value": format_optional_decimal(net_value),
+                }
+            )
     positions.sort(key=lambda row: row["coin"].casefold())
     orders_by_coin_view = []
     for coin, group in sorted(orders_by_coin.items(), key=lambda item: item[0].casefold()):
@@ -2304,12 +2388,13 @@ def query_console_view(args: argparse.Namespace) -> None:
             {"coin": coin, "mid_price": group.get("mid_price", "n/a"), "orders": orders}
         )
     queue_rows = format_p3_queue_rows(
-        load_server_batch(), args.network, account, chain_profits=load_economic_chain_profit_map()
+        batch_rows, args.network, account, chain_profits=load_economic_chain_profit_map()
     )
     print(
         json.dumps(
             {
                 "positions": positions,
+                "p4_view": p4_view,
                 "withdrawable": format_optional_decimal(withdrawable),
                 "raw_deficit": raw_deficit,
                 "active_orders_by_coin": orders_by_coin_view,
