@@ -1556,7 +1556,17 @@ INDEX_HTML = r"""<!doctype html>
     table { width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }
     th, td { padding:7px 8px; border-bottom:1px solid var(--line); text-align:left; }
     th { color:var(--muted); font-weight:650; }
-    .notice { margin:8px 0; color:#8a4b16; font-size:13px; }
+    .long { color:#147a3d; }
+    .short { color:#c23838; }
+    .metric { font-size:26px; font-weight:750; font-variant-numeric:tabular-nums; }
+    .p1-metrics { display:flex; flex-wrap:wrap; gap:28px; }
+    .metric-block { display:flex; flex-direction:column; gap:4px; }
+    .metric-label { color:var(--muted); font-size:12px; }
+    .side-badge { display:inline-block; min-width:72px; margin-right:8px; padding:3px 7px; border-radius:5px; font-size:11px; font-weight:700; text-align:center; }
+    .side-badge.long { background:#e4f4e9; }
+    .side-badge.short { background:#fae8e6; }
+    tr.long td:first-child { box-shadow:inset 3px 0 #269254; }
+    tr.short td:first-child { box-shadow:inset 3px 0 #d34b4b; }
   </style>
 </head>
 <body>
@@ -1566,8 +1576,10 @@ INDEX_HTML = r"""<!doctype html>
       <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
     </header>
     <div class="panels">
-      <section class="panel"><h2>最近 24 小时成交历史</h2><div id="history" class="empty">正在读取…</div></section>
-      <section class="panel"><h2>P3 队列</h2><div id="p3" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
+      <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P3 View</h2><div id="p3" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -1585,15 +1597,17 @@ INDEX_HTML = r"""<!doctype html>
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
-        renderHistory(data.history_by_coin || [], data.history_count || 0, data.history_complete !== false);
+        renderPositions(data.positions || []);
+        renderP1(data.withdrawable, data.raw_deficit);
+        renderOrders(data.active_orders_by_coin || []);
         renderP3(data.p3_queue || []);
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        $("history").textContent = error.message;
-        $("p3").textContent = error.message;
-        $("history").classList.add("empty");
-        $("p3").classList.add("empty");
+        for (const id of ["positions", "withdrawable", "raw-deficit", "active-orders", "p3"]) {
+          $(id).textContent = error.message;
+          $(id).classList.add("empty");
+        }
       } finally {
         button.disabled = false;
       }
@@ -1609,46 +1623,77 @@ INDEX_HTML = r"""<!doctype html>
       head.appendChild(row);
       return head;
     }
-    function renderHistory(groups, count, complete) {
-      const mount = $("history");
+    function makeTable(columns, rows, toneKey = null, mapValue = null) {
+      const table = document.createElement("table");
+      table.appendChild(makeTableHead(columns));
+      const body = document.createElement("tbody");
+      for (const item of rows) {
+        const row = document.createElement("tr");
+        const tone = toneKey ? item[toneKey] : null;
+        if (tone === "long" || tone === "short") row.className = tone;
+        for (const [key] of columns) {
+          const cell = document.createElement("td");
+          if (mapValue) mapValue(cell, key, item);
+          else cell.textContent = String(item[key] ?? "-");
+          row.appendChild(cell);
+        }
+        body.appendChild(row);
+      }
+      table.appendChild(body);
+      return table;
+    }
+    function renderPositions(rows) {
+      const mount = $("positions");
       mount.replaceChildren();
-      mount.classList.toggle("empty", !count);
-      if (!count) {
-        mount.textContent = "最近 24 小时没有成交。";
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "当前没有持仓。";
         return;
       }
-      const summary = document.createElement("p");
-      summary.textContent = `共 ${count} 笔，按币种分组`;
-      mount.appendChild(summary);
-      if (!complete) {
-        const warning = document.createElement("p");
-        warning.className = "notice";
-        warning.textContent = "单个最小时间片仍达到交易所返回上限，部分成交可能未显示。";
-        mount.appendChild(warning);
+      const columns = [["coin", "币种"], ["direction_label", "做多/做空"], ["leverage", "杠杆倍率"], ["entry_price", "开仓价格"], ["mid_price", "中间价格"], ["liquidation_price", "强平价格"], ["pnl", "盈亏金额"], ["panic_ratio", "panic_ratio"]];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mount.appendChild(wrap);
+    }
+    function renderP1(withdrawable, rawDeficit) {
+      const withdrawableMount = $("withdrawable");
+      const deficitMount = $("raw-deficit");
+      withdrawableMount.classList.toggle("empty", withdrawable == null || withdrawable === "n/a");
+      withdrawableMount.textContent = withdrawable == null || withdrawable === "n/a" ? "暂不可用" : `${withdrawable} USDC`;
+      deficitMount.classList.toggle("empty", rawDeficit == null || rawDeficit === "-");
+      deficitMount.textContent = rawDeficit == null || rawDeficit === "-" ? "暂不可用" : String(rawDeficit);
+    }
+    function renderOrders(groups) {
+      const mount = $("active-orders");
+      mount.replaceChildren();
+      const groupsWithOrders = groups.filter(group => group.orders && group.orders.length);
+      mount.classList.toggle("empty", !groupsWithOrders.length);
+      if (!groupsWithOrders.length) {
+        mount.textContent = "当前没有活跃委托。";
+        return;
       }
-      const columns = [["time", "时间"], ["dir", "方向"], ["px", "价格"], ["size", "数量"], ["value", "价值"]];
-      for (const group of groups) {
+      const columns = [["size", "数量"], ["value", "订单价值"], ["price", "价格"], ["reduce_only", "reduce-only"]];
+      for (const group of groupsWithOrders) {
         const section = document.createElement("section");
         section.className = "coin-group";
         const title = document.createElement("h3");
-        title.textContent = `${group.coin} (${group.fills.length})`;
+        title.textContent = `${group.coin} (${group.orders.length})`;
         section.appendChild(title);
         const wrap = document.createElement("div");
         wrap.className = "table-wrap";
-        const table = document.createElement("table");
-        table.appendChild(makeTableHead(columns));
-        const body = document.createElement("tbody");
-        for (const fill of group.fills) {
-          const row = document.createElement("tr");
-          for (const [key] of columns) {
-            const cell = document.createElement("td");
-            cell.textContent = String(fill[key] ?? "-");
-            row.appendChild(cell);
+        wrap.appendChild(makeTable(columns, group.orders, "direction", (cell, key, item) => {
+          if (key === "size") {
+            const badge = document.createElement("span");
+            badge.className = `side-badge ${item.direction}`;
+            badge.textContent = item.direction === "long" ? "做多 · 买" : "做空 · 卖";
+            cell.append(badge, document.createTextNode(String(item.size ?? "-")));
+          } else if (key === "reduce_only") {
+            cell.textContent = item.reduce_only ? "是" : "否";
+          } else {
+            cell.textContent = String(item[key] ?? "-");
           }
-          body.appendChild(row);
-        }
-        table.appendChild(body);
-        wrap.appendChild(table);
+        }));
         section.appendChild(wrap);
         mount.appendChild(section);
       }
@@ -1669,9 +1714,15 @@ INDEX_HTML = r"""<!doctype html>
       const body = document.createElement("tbody");
       for (const item of rows) {
         const row = document.createElement("tr");
+        const tone = item.side === "buy" ? "long" : item.side === "sell" ? "short" : null;
+        if (tone) row.className = tone;
         for (const [key] of columns) {
           const cell = document.createElement("td");
-          cell.textContent = String(item[key] ?? "-");
+          if (key === "side") {
+            cell.textContent = item.side === "buy" ? "做多 · 买" : item.side === "sell" ? "做空 · 卖" : String(item.side ?? "-");
+          } else {
+            cell.textContent = String(item[key] ?? "-");
+          }
           row.appendChild(cell);
         }
         body.appendChild(row);
@@ -2250,9 +2301,10 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "ok": True,
-                    "history_by_coin": view_data.get("history_by_coin", []),
-                    "history_count": view_data.get("history_count", 0),
-                    "history_complete": view_data.get("history_complete", False),
+                    "positions": view_data.get("positions", []),
+                    "withdrawable": view_data.get("withdrawable"),
+                    "raw_deficit": view_data.get("raw_deficit", "-"),
+                    "active_orders_by_coin": view_data.get("active_orders_by_coin", []),
                     "p3_queue": view_data.get("p3_queue", []),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }

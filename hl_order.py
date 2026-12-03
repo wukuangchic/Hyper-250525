@@ -1787,22 +1787,24 @@ def grid_mid_marker_row(current_mid: Decimal) -> dict[str, str]:
 
 def grid_entry_source_display(entry: dict[str, Any]) -> str:
     if entry.get("p9_restore"):
-        return "P9"
+        return "P7"
     if entry.get("p10_replacement") or entry.get("p10_restore"):
-        return "P10"
+        return "历史P10（已停用）"
     birth_source = str(entry.get("birth_source") or "")
     if birth_source == "panic":
         return "P0"
     if birth_source == "limit_chase":
         return "P4"
     if birth_source == "p8_partial_debt":
-        return "P8"
-    if entry.get("p7_restructure"):
-        return "P7"
-    if entry.get("p7_restore"):
-        return "P7R"
-    if entry.get("p6_legacy_pause"):
         return "P6"
+    if entry.get("p7_restore"):
+        return "P5R"
+    if entry.get("p7_restructure"):
+        return "P5"
+    if entry.get("p6_legacy_pause"):
+        return "历史暂停恢复"
+    if entry.get("p5_restructure") or entry.get("p5_restore"):
+        return "P2"
     if entry.get("replacement_order"):
         return "P2"
     return "-"
@@ -2160,47 +2162,140 @@ def print_p3_queue(
     )
 
 
+def console_panic_ratio(
+    position_size: Decimal,
+    current_mid: Decimal | None,
+    liquidation_px: Decimal | None,
+    coin: str,
+    open_orders: list[dict[str, Any]],
+) -> Decimal | None:
+    if (
+        position_size == 0
+        or current_mid is None
+        or current_mid <= 0
+        or liquidation_px is None
+        or liquidation_px <= 0
+    ):
+        return None
+    if position_size > 0:
+        liquidation_distance = current_mid - liquidation_px
+        reduce_prices = [
+            price
+            for order in open_orders
+            if position_matches_coin(str(order.get("coin") or ""), coin)
+            and not order.get("isTrigger")
+            and not order.get("isPositionTpsl")
+            and str(order.get("side") or "").strip().lower() in {"a", "sell"}
+            and (price := decimal_or_none(order.get("limitPx", order.get("price")))) is not None
+            and price > current_mid
+        ]
+        nearest_reduce_px = min(reduce_prices) if reduce_prices else None
+        reduce_distance = nearest_reduce_px - current_mid if nearest_reduce_px is not None else None
+    else:
+        liquidation_distance = liquidation_px - current_mid
+        reduce_prices = [
+            price
+            for order in open_orders
+            if position_matches_coin(str(order.get("coin") or ""), coin)
+            and not order.get("isTrigger")
+            and not order.get("isPositionTpsl")
+            and str(order.get("side") or "").strip().lower() in {"b", "buy"}
+            and (price := decimal_or_none(order.get("limitPx", order.get("price")))) is not None
+            and price < current_mid
+        ]
+        nearest_reduce_px = max(reduce_prices) if reduce_prices else None
+        reduce_distance = current_mid - nearest_reduce_px if nearest_reduce_px is not None else None
+    if liquidation_distance <= 0 or reduce_distance is None or reduce_distance <= 0:
+        return None
+    return liquidation_distance / reduce_distance
+
+
 def query_console_view(args: argparse.Namespace) -> None:
     info, _exchange, account, _signer, _role = build_clients(
         args.network, args.timeout, "", need_exchange=False
     )
-    end_ms = int(time.time() * 1000)
-    start_ms = end_ms - 24 * 60 * 60 * 1000
-    fills, history_complete = fetch_complete_user_fills_window(info, account, start_ms, end_ms)
-    grouped: dict[str, list[dict[str, Any]]] = {}
-    for fill in fills:
-        coin = str(fill.get("coin") or "")
-        timestamp_ms = int(fill.get("time") or 0)
-        px = decimal_or_none(fill.get("px"))
-        size = decimal_or_none(fill.get("sz"))
-        value = px * size if px is not None and size is not None else None
-        grouped.setdefault(coin, []).append(
-            {
-                "timestamp_ms": timestamp_ms,
-                "time": format_short_timestamp_ms(timestamp_ms),
-                "dir": str(fill.get("dir") or "n/a"),
-                "px": format_optional_decimal(fill.get("px")),
-                "size": format_optional_quantity(fill.get("sz")),
-                "value": decimal_to_display(value) if value is not None else "n/a",
-            }
-        )
-    history_by_coin = [
-        {
-            "coin": coin,
-            "fills": sorted(entries, key=lambda item: item["timestamp_ms"], reverse=True),
-        }
-        for coin, entries in sorted(grouped.items())
-    ]
+    positions: list[dict[str, str]] = []
+    orders_by_coin: dict[str, list[dict[str, Any]]] = {}
+    withdrawable = spot_usdc_withdrawable(info.spot_user_state(account))
+    raw_deficit = user_action_rate_limit_metrics(info, account).get("deficit", "-")
+    for dex in all_dex_names(info):
+        state = info.user_state(account, dex=dex)
+        mids = info.all_mids(dex)
+        open_orders = collect_frontend_open_orders(info, account, dex)
+        for order in open_orders:
+            coin = str(order.get("coin") or "")
+            side_value = str(order.get("side") or "").strip().lower()
+            if not coin or side_value not in {"b", "buy", "a", "sell"}:
+                continue
+            price = decimal_or_none(order.get("limitPx", order.get("price")))
+            size = decimal_or_none(order.get("sz", order.get("origSz", order.get("size"))))
+            if price is None or price <= 0 or size is None or size <= 0:
+                continue
+            orders_by_coin.setdefault(coin, []).append(
+                {
+                    "side": "buy" if side_value in {"b", "buy"} else "sell",
+                    "size_raw": decimal_to_plain(size),
+                    "size": format_optional_quantity(size),
+                    "price_raw": decimal_to_plain(price),
+                    "price": format_optional_decimal(price),
+                    "value": format_open_order_value(order),
+                    "reduce_only": bool(order.get("reduceOnly")),
+                    "oid": str(order.get("oid") or ""),
+                }
+            )
+        for item in state.get("assetPositions", []):
+            position = item.get("position") if isinstance(item, dict) else None
+            if not isinstance(position, dict):
+                continue
+            size = decimal_or_none(position.get("szi")) or Decimal("0")
+            if size == 0:
+                continue
+            coin = str(position.get("coin") or "")
+            if not coin:
+                continue
+            mid_value = mids.get(coin)
+            if mid_value is None:
+                mid_value = next(
+                    (value for market, value in mids.items() if position_matches_coin(str(market), coin)),
+                    None,
+                )
+            current_mid = decimal_or_none(mid_value)
+            liquidation_px = decimal_or_none(position.get("liquidationPx"))
+            panic_ratio = console_panic_ratio(
+                size, current_mid, liquidation_px, coin, open_orders
+            )
+            positions.append(
+                {
+                    "coin": coin,
+                    "direction": "long" if size > 0 else "short",
+                    "direction_label": "做多" if size > 0 else "做空",
+                    "leverage": format_position_leverage(position),
+                    "entry_price": format_optional_decimal(position.get("entryPx")),
+                    "mid_price": format_optional_decimal(current_mid),
+                    "liquidation_price": format_optional_decimal(liquidation_px),
+                    "pnl": format_optional_decimal(position.get("unrealizedPnl")),
+                    "panic_ratio": format_optional_decimal(panic_ratio),
+                }
+            )
+    positions.sort(key=lambda row: row["coin"].casefold())
+    orders_by_coin_view = []
+    for coin, orders in sorted(orders_by_coin.items(), key=lambda item: item[0].casefold()):
+        orders.sort(key=lambda row: (Decimal(row["price_raw"]), int(row["oid"] or 0)), reverse=True)
+        for order in orders:
+            order.pop("price_raw", None)
+            order.pop("size_raw", None)
+            order.pop("oid", None)
+        orders_by_coin_view.append({"coin": coin, "orders": orders})
     queue_rows = format_p3_queue_rows(
         load_server_batch(), args.network, account, chain_profits=load_economic_chain_profit_map()
     )
     print(
         json.dumps(
             {
-                "history_by_coin": history_by_coin,
-                "history_count": sum(len(group["fills"]) for group in history_by_coin),
-                "history_complete": history_complete,
-                "history_start_ms": start_ms,
+                "positions": positions,
+                "withdrawable": format_optional_decimal(withdrawable),
+                "raw_deficit": raw_deficit,
+                "active_orders_by_coin": orders_by_coin_view,
                 "p3_queue": queue_rows,
             },
             ensure_ascii=False,
