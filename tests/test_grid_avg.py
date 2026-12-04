@@ -9697,7 +9697,7 @@ class GridAvgTests(unittest.TestCase):
         )
         self.assertIsNotNone(replacement)
         self.assertEqual(replacement["size"], "0.1")
-        self.assertEqual(replacement["plan"]["grid_gap"], Decimal("0.01"))
+        self.assertEqual(replacement["plan"]["grid_gap"], Decimal("0.02"))
 
         reverting_replacement = replacement_order_from_fill(
             row,
@@ -9740,6 +9740,41 @@ class GridAvgTests(unittest.TestCase):
             "abs",
         )
         self.assertEqual(add_risk_near_orders, [])
+
+    def test_p2_replacement_expands_gap_only_when_adding_to_position_over_ten_usdc(self) -> None:
+        row = {
+            "gap_rate": "0.01",
+            "min_order_value": "1",
+            "base_buy_size": "1",
+            "base_sell_size": "1",
+            "levels": [],
+        }
+        asset = {"szDecimals": 2, "maxLeverage": 20}
+
+        add_to_short = replacement_order_from_fill(
+            row, "BTC", asset, Decimal("90"), True,
+            Decimal("-1"), Decimal("100"), Decimal("250"), "abs",
+        )
+        self.assertIsNotNone(add_to_short)
+        self.assertEqual(add_to_short["side"], "sell")
+        self.assertEqual(add_to_short["plan"]["grid_gap"], Decimal("0.02"))
+        self.assertEqual(add_to_short["p2_replacement_gap_multiplier"], "2")
+        self.assertEqual(add_to_short["price"], "91.8")
+
+        reduce_short = replacement_order_from_fill(
+            row, "BTC", asset, Decimal("90"), False,
+            Decimal("-1"), Decimal("100"), Decimal("250"), "abs",
+        )
+        self.assertIsNotNone(reduce_short)
+        self.assertEqual(reduce_short["side"], "buy")
+        self.assertEqual(reduce_short["plan"]["grid_gap"], Decimal("0.01"))
+
+        add_small_short = replacement_order_from_fill(
+            row, "BTC", asset, Decimal("90"), True,
+            Decimal("-1"), Decimal("10"), Decimal("250"), "abs",
+        )
+        self.assertIsNotNone(add_small_short)
+        self.assertEqual(add_small_short["plan"]["grid_gap"], Decimal("0.01"))
 
     def test_long_multiplier_is_asymptotic_to_position_bounds(self) -> None:
         cases = (

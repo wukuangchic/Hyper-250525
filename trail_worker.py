@@ -2795,6 +2795,16 @@ def submit_grid_child_order(
         source_oid=order.get("source_oid"),
         p9_source_oid=order.get("p9_source_oid"),
         p3_queue_seq=order.get("p3_queue_seq"),
+        **{
+            key: order[key]
+            for key in (
+                "p2_replacement_base_gap_rate",
+                "p2_replacement_effective_gap_rate",
+                "p2_replacement_gap_multiplier",
+                "p2_replacement_position_value_at_creation",
+            )
+            if key in order
+        },
         result=result,
     )
     log_event("grid_child_order", {"side": "buy" if plan["is_buy"] else "sell", "result": result})
@@ -3326,16 +3336,27 @@ def replacement_order_from_fill(
     max_position_value: Decimal,
     policy: str,
 ) -> dict[str, Any] | None:
-    gap = Decimal(str(row["gap_rate"]))
+    base_gap = Decimal(str(row["gap_rate"]))
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
     if submitted_limit_px <= 0:
         return None
     next_is_buy = not filled_is_buy
+    position_value_abs = abs(position_value)
+    gap_multiplier = Decimal("1")
+    if position_value_abs > Decimal("10") and grid_order_would_add_risk(position_size, next_is_buy):
+        gap_multiplier = Decimal(str(math.log10(float(position_value_abs))))
+    gap = base_gap * gap_multiplier
+    if gap <= 0 or (next_is_buy and gap >= Decimal("1")):
+        return None
     multiplier = Decimal("1") - gap if next_is_buy else Decimal("1") + gap
     next_px = rounded_perp_price(submitted_limit_px * multiplier, sz_decimals)
     reduce_only = grid_order_should_reduce_only(position_size, next_is_buy, policy)
     order = grid_order_entry(row, coin, asset, next_is_buy, next_px, reduce_only, gap=gap)
     order["replacement_order"] = True
+    order["p2_replacement_base_gap_rate"] = decimal_to_plain(base_gap)
+    order["p2_replacement_effective_gap_rate"] = decimal_to_plain(gap)
+    order["p2_replacement_gap_multiplier"] = decimal_to_plain(gap_multiplier)
+    order["p2_replacement_position_value_at_creation"] = decimal_to_plain(position_value_abs)
     return order
 
 
