@@ -1547,6 +1547,7 @@ INDEX_HTML = r"""<!doctype html>
     button:disabled { opacity:.55; }
     .panel { margin:12px 0; padding:14px; border:1px solid var(--line); border-radius:9px; background:var(--panel); }
     h2 { margin:0 0 10px; font-size:16px; }
+    .subpanel-title { margin:14px 0 8px; font-size:14px; }
     .queue-count { display:inline-block; margin-left:8px; padding:2px 8px; border-radius:999px; background:#e8e2d8; color:var(--muted); font-size:12px; font-weight:700; vertical-align:1px; }
     .empty { color:var(--muted); }
     .panels { display:flex; flex-direction:column; gap:12px; }
@@ -1577,7 +1578,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
     </header>
     <div class="panels">
-      <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
@@ -1600,6 +1601,7 @@ INDEX_HTML = r"""<!doctype html>
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
         renderPositions(data.positions || []);
+        renderP0Triggers(data.p0_triggers || []);
         renderP1(data.withdrawable, data.raw_deficit);
         renderOrders(data.active_orders_by_coin || []);
         renderP3(data.p3_queue || []);
@@ -1607,7 +1609,7 @@ INDEX_HTML = r"""<!doctype html>
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "withdrawable", "raw-deficit", "active-orders", "p3", "p4"]) {
+        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1655,6 +1657,20 @@ INDEX_HTML = r"""<!doctype html>
         return;
       }
       const columns = [["coin", "币种"], ["direction_label", "做多/做空"], ["leverage", "杠杆倍率"], ["entry_price", "开仓价格"], ["mid_price", "中间价格"], ["liquidation_price", "强平价格"], ["pnl", "盈亏金额"], ["panic_ratio", "panic_ratio"]];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mount.appendChild(wrap);
+    }
+    function renderP0Triggers(rows) {
+      const mount = $("p0-history");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "暂无 P0 触发记录。";
+        return;
+      }
+      const columns = [["time", "时间"], ["coin", "币种"], ["side", "方向"], ["action", "动作"], ["price", "价格"], ["size", "数量"], ["panic_ratio", "panic_ratio"], ["result", "结果"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, "direction"));
@@ -2327,6 +2343,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                 {
                     "ok": True,
                     "positions": view_data.get("positions", []),
+                    "p0_triggers": view_data.get("p0_triggers", []),
                     "withdrawable": view_data.get("withdrawable"),
                     "raw_deficit": view_data.get("raw_deficit", "-"),
                     "active_orders_by_coin": view_data.get("active_orders_by_coin", []),

@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fcntl
+import gzip
 import io
 import json
 import math
@@ -112,6 +113,7 @@ RUNTIME_DIR = Path(
 )
 SERVER_BATCH_PATH = RUNTIME_DIR / "server_batch.json"
 SERVER_BATCH_LOCK_PATH = RUNTIME_DIR / "server_batch.lock"
+TRAIL_ACTION_AUDIT_PATH = RUNTIME_DIR / "logs" / "trail-action-audit.jsonl"
 ECONOMIC_LEDGER_DB_PATH = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
 SYMMETRIC_SIDE_ALIASES = {"both"}
 GRID_SIDE_ALIASES = {"grid"}
@@ -2242,6 +2244,90 @@ def console_panic_ratio(
     return liquidation_distance / reduce_distance
 
 
+def p0_trigger_result_display(result: Any) -> str:
+    if not isinstance(result, dict):
+        return "结果未知"
+    if result.get("status") != "ok":
+        detail = result.get("error") or result.get("status") or "请求失败"
+        return str(detail)
+    statuses = (
+        result.get("response", {}).get("data", {}).get("statuses", [])
+        if isinstance(result.get("response"), dict)
+        else []
+    )
+    if not isinstance(statuses, list) or not statuses:
+        return "请求成功"
+    labels = []
+    for status in statuses:
+        if not isinstance(status, dict):
+            labels.append(str(status))
+        elif isinstance(status.get("filled"), dict):
+            labels.append("已成交")
+        elif isinstance(status.get("resting"), dict):
+            labels.append("已挂单")
+        elif status.get("error"):
+            labels.append(f"失败：{status['error']}")
+        else:
+            labels.append("已提交")
+    return " / ".join(labels)
+
+
+def load_recent_p0_triggers(limit: int = 10) -> list[dict[str, str]]:
+    """Read the latest P0 reduction attempts from the worker action audit."""
+    audit_files = sorted(TRAIL_ACTION_AUDIT_PATH.parent.glob("trail-action-audit.jsonl*"))
+    events: list[dict[str, Any]] = []
+    for path in audit_files:
+        try:
+            opener = gzip.open if path.name.endswith(".gz") else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if event.get("action") not in {"panic_reduce_submit", "panic_pair_submit"}:
+                        continue
+                    try:
+                        event["_ts"] = int(event.get("ts"))
+                    except (TypeError, ValueError):
+                        continue
+                    events.append(event)
+        except (OSError, EOFError):
+            continue
+
+    rows: list[dict[str, str]] = []
+    for event in sorted(events, key=lambda item: item["_ts"], reverse=True)[:max(0, int(limit))]:
+        action = str(event.get("action") or "")
+        side = str(event.get("side") or event.get("panic_side") or "").lower()
+        if side in {"b", "buy"}:
+            direction = "short"
+            side_label = "做空减仓 · 买"
+        elif side in {"a", "sell"}:
+            direction = "long"
+            side_label = "做多减仓 · 卖"
+        else:
+            direction = ""
+            side_label = "-"
+        try:
+            timestamp = datetime.fromtimestamp(event["_ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            timestamp = "-"
+        rows.append(
+            {
+                "time": timestamp,
+                "coin": str(event.get("coin") or "-"),
+                "direction": direction,
+                "side": side_label,
+                "action": "P0 减仓及反向单" if action == "panic_pair_submit" else "P0 减仓",
+                "price": format_optional_decimal(event.get("price", event.get("panic_price"))),
+                "size": format_optional_quantity(event.get("size")),
+                "panic_ratio": format_optional_decimal(event.get("panic_ratio")),
+                "result": p0_trigger_result_display(event.get("result")),
+            }
+        )
+    return rows
+
+
 def query_console_view(args: argparse.Namespace) -> None:
     info, _exchange, account, _signer, _role = build_clients(
         args.network, args.timeout, "", need_exchange=False
@@ -2426,6 +2512,7 @@ def query_console_view(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "positions": positions,
+                "p0_triggers": load_recent_p0_triggers(10),
                 "p4_view": p4_view,
                 "withdrawable": format_optional_decimal(withdrawable),
                 "raw_deficit": raw_deficit,
