@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from decimal import Decimal, ROUND_DOWN, ROUND_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_UP
 from typing import Any
 
 from simple_hyper.formatting import decimal_to_display, decimal_to_plain, format_percent
@@ -135,6 +135,23 @@ def rounded_perp_price(price: Decimal, sz_decimals: int) -> Decimal:
         rounded = Decimal(str(round(float(f"{float(price):.5g}"), decimal_places)))
     if rounded <= 0:
         raise ValueError("price must be positive")
+    return rounded
+
+
+def rounded_perp_price_outward(price: Decimal, sz_decimals: int, is_buy: bool) -> Decimal:
+    """Round a perp limit price away from the spread midpoint to a valid tick."""
+    if price <= 0:
+        raise ValueError("price must be positive")
+    if price > Decimal("100000"):
+        tick = Decimal("1")
+    else:
+        significant_tick = Decimal("1").scaleb(price.adjusted() - 4)
+        decimal_tick = Decimal("1").scaleb(-(6 - sz_decimals))
+        tick = max(significant_tick, decimal_tick)
+    rounding = ROUND_FLOOR if is_buy else ROUND_CEILING
+    rounded = (price / tick).to_integral_value(rounding=rounding) * tick
+    if rounded <= 0:
+        raise ValueError("rounded price must be positive")
     return rounded
 
 

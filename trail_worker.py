@@ -67,7 +67,7 @@ from hl_order import (  # noqa: E402
     trail_stop_price,
     update_isolated_opening_leverage,
 )
-from simple_hyper.order_specs import MIN_NOTIONAL
+from simple_hyper.order_specs import MIN_NOTIONAL, rounded_perp_price_outward
 from reconcile_historical_fills import is_reconciled_history
 from hyperliquid.utils.types import Cloid
 
@@ -1031,8 +1031,8 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
             spread = sell_price - buy_price
             half = spread / Decimal("2")
             sz_decimals = int(ctx["asset"]["szDecimals"])
-            new_buy_price = rounded_perp_price(current_mid - half, sz_decimals)
-            new_sell_price = rounded_perp_price(current_mid + half, sz_decimals)
+            new_buy_price = rounded_perp_price_outward(current_mid - half, sz_decimals, is_buy=True)
+            new_sell_price = rounded_perp_price_outward(current_mid + half, sz_decimals, is_buy=False)
             if new_buy_price <= 0 or new_buy_price >= new_sell_price:
                 audit_grid_action(
                     "grid_p5_queue_pair_reprice_skipped",
@@ -1155,8 +1155,8 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
     spread = sell_price - buy_price
     half = spread / Decimal("2")
     sz_decimals = int(ctx["asset"]["szDecimals"])
-    new_buy_price = rounded_perp_price(ctx["current_mid"] - half, sz_decimals)
-    new_sell_price = rounded_perp_price(ctx["current_mid"] + half, sz_decimals)
+    new_buy_price = rounded_perp_price_outward(ctx["current_mid"] - half, sz_decimals, is_buy=True)
+    new_sell_price = rounded_perp_price_outward(ctx["current_mid"] + half, sz_decimals, is_buy=False)
     if new_buy_price <= 0 or new_buy_price >= new_sell_price:
         row["p7_restructure_error"] = "restructured prices are not tradable"
         restore_both_sources()
