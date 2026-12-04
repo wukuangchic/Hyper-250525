@@ -784,6 +784,24 @@ def lifecycle_assign_p3_queue_tail_seqs(
         next_seq -= 1
 
 
+def lifecycle_assign_p3_queue_seq_by_position(
+    entry: dict[str, Any],
+    cache: dict[str, Any],
+    position_size: Decimal,
+    fallback_row: dict[str, Any] | None = None,
+) -> None:
+    """Put add-to-position P1/P2 debt at the queue tail; prioritize reductions."""
+    side = str(entry.get("side") or "")
+    if side not in {"buy", "sell"}:
+        lifecycle_assign_p3_queue_seq(entry, cache)
+        return
+    is_buy = bool(entry.get("is_buy")) if entry.get("is_buy") is not None else side == "buy"
+    if position_size != 0 and grid_order_would_add_risk(position_size, is_buy):
+        lifecycle_assign_p3_queue_tail_seqs([entry], cache, fallback_row)
+    else:
+        lifecycle_assign_p3_queue_seq(entry, cache)
+
+
 def lifecycle_p3_failure_is_unknown(entry: dict[str, Any]) -> bool:
     """Only deprioritize errors without a known retry/recovery path."""
     error_text = str(entry.get("last_error") or "").strip()
@@ -8645,6 +8663,7 @@ def lifecycle_cancel_terminal_entry(
     entry: dict[str, Any],
     now: int,
     cache: dict[str, Any],
+    position_size: Decimal = Decimal("0"),
 ) -> bool:
     try:
         oid = int(entry["oid"])
@@ -8690,7 +8709,7 @@ def lifecycle_cancel_terminal_entry(
     entry.pop("pending_cancel_reason", None)
     entry.pop("terminal_cancel_attempted_at", None)
     entry.pop("p3_queue_seq", None)
-    lifecycle_assign_p3_queue_seq(entry, cache)
+    lifecycle_assign_p3_queue_seq_by_position(entry, cache, position_size, row)
     audit_grid_action(
         "grid_p1_terminal_cancel_requeued",
         coin=coin,
@@ -10827,7 +10846,9 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
                 entry["p5_restore_queued_at"] = ctx["now"]
                 entry["p10_restore"] = True
                 entry.pop("p3_queue_seq", None)
-                lifecycle_assign_p3_queue_seq(entry, cache)
+                lifecycle_assign_p3_queue_seq_by_position(
+                    entry, cache, ctx["position_size"], row
+                )
                 levels.remove(entry)
                 levels.append(entry)
                 enqueued += 1
@@ -10849,7 +10870,9 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
             # Keep the existing economic chain: P5->P3 is recovery of the
             # same lifecycle leg, not a new economic birth.
             entry.pop("p3_queue_seq", None)
-            lifecycle_assign_p3_queue_seq(entry, cache)
+            lifecycle_assign_p3_queue_seq_by_position(
+                entry, cache, ctx["position_size"], row
+            )
             levels.remove(entry)
             levels.append(entry)
             enqueued += 1
@@ -11589,7 +11612,8 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 candidate_row, entry = candidate
                 candidate_coin = str(candidate_row.get("coin") or ctx["coin"])
                 if lifecycle_cancel_terminal_entry(
-                    ctx["exchange"], candidate_coin, candidate_row, entry, ctx["now"], cache
+                    ctx["exchange"], candidate_coin, candidate_row, entry,
+                    ctx["now"], cache, ctx["position_size"],
                 ):
                     counters["p1_requeued"] = int(counters.get("p1_requeued") or 0) + 1
                     changed = True

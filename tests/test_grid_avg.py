@@ -128,6 +128,7 @@ from trail_worker import (
     lifecycle_reconcile_birth_intents,
     lifecycle_row_account_key,
     lifecycle_process_anomalies,
+    lifecycle_assign_p3_queue_seq_by_position,
     lifecycle_process_fills,
     lifecycle_replacement_from_fill,
     lifecycle_submit_limit_chase,
@@ -729,6 +730,42 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(exchange.calls, 3)
         self.assertEqual(row["levels"][0]["iteration"], 7)
+
+    def test_p1_p2_add_position_debt_gets_smallest_p3_seq(self) -> None:
+        entry = {
+            "side": "buy", "is_buy": True, "status": GRID_CHAIN_DEBT_STATUS,
+            "grid_leg": 1,
+        }
+        row = {
+            "levels": [
+                {"status": GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 4},
+                {"status": GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 9},
+                entry,
+            ]
+        }
+        cache = {"grid_rows": [row]}
+
+        lifecycle_assign_p3_queue_seq_by_position(entry, cache, Decimal("1"), row)
+
+        self.assertEqual(entry["p3_queue_seq"], 3)
+
+    def test_p1_p2_flat_position_debt_gets_largest_p3_seq(self) -> None:
+        entry = {
+            "side": "buy", "is_buy": True, "status": GRID_CHAIN_DEBT_STATUS,
+            "grid_leg": 1,
+        }
+        row = {
+            "levels": [
+                {"status": GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 4},
+                {"status": GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 9},
+                entry,
+            ]
+        }
+        cache = {"grid_rows": [row]}
+
+        lifecycle_assign_p3_queue_seq_by_position(entry, cache, Decimal("0"), row)
+
+        self.assertEqual(entry["p3_queue_seq"], 10)
 
     def test_p5_cancelled_leg_one_moves_to_p3_queue_tail(self) -> None:
         class FakeInfo:
