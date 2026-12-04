@@ -96,7 +96,6 @@ GRID_PANIC_REDUCE_MIN_NOTIONAL = MIN_NOTIONAL * Decimal("1.10")
 GRID_LIMIT_CHASE_MIN_NOTIONAL_MULTIPLIER = Decimal("1.10")
 GRID_P4_ZERO_TARGET_MIN_NOTIONAL = Decimal("10")
 GRID_P4_ACTIVE_ORDER_GAP_MULTIPLE = Decimal("10")
-GRID_ZERO_TARGET_POLICY_VERSION = 1
 GRID_PENDING_CANCEL_STATUS = "pending_cancel"
 GRID_PENDING_CANCEL_MIN_RATE_PERCENT = Decimal("1")
 GRID_PENDING_CANCEL_SPECIAL_RATE = Decimal("0.20")
@@ -10932,8 +10931,6 @@ def lifecycle_create_birth_intent(
         "market_size": decimal_to_plain(Decimal(str(plan.get("size", market.get("size", "0"))))),
         "market_limit_px": decimal_to_plain(Decimal(str(plan.get("limit_px", market.get("price", "0"))))),
     }
-    if source == "panic":
-        intent["zero_target_policy_version"] = GRID_ZERO_TARGET_POLICY_VERSION
     market["economic_chain_id"] = chain_id
     lifecycle_birth_intents(row).append(intent)
     persist_lifecycle_intent(cache)
@@ -11192,23 +11189,6 @@ def lifecycle_materialize_birth_intent(
         return True
 
     source = str(intent.get("source") or "")
-    if (
-        source == "panic"
-        and int(intent.get("zero_target_policy_version") or 0) >= GRID_ZERO_TARGET_POLICY_VERSION
-    ):
-        intent["status"] = "completed_reduction_only"
-        intent["completed_at"] = int(ctx["now"])
-        intent["reverse_birth_suppressed"] = "zero_target_policy"
-        audit_grid_action(
-            "grid_p0_reverse_birth_suppressed_zero_target",
-            coin=ctx["coin"], grid_id=row.get("id"),
-            economic_chain_id=lifecycle_birth_intent_economic_chain_id(intent),
-            market_oid=intent.get("market_oid"),
-            market_fill_price=decimal_to_plain(fill_price),
-            market_fill_size=decimal_to_plain(fill_size),
-        )
-        lifecycle_remove_birth_intent(row, intent, cache)
-        return True
     market_is_buy = bool(intent.get("market_is_buy"))
     if source == "panic":
         near_birth = panic_reversal_order_from_reduce(
