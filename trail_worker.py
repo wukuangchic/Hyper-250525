@@ -8140,12 +8140,21 @@ def lifecycle_replacement_from_fill(
     coin: str,
     asset: dict[str, Any],
     source: dict[str, Any],
+    position_size: Decimal,
+    position_value: Decimal,
 ) -> dict[str, Any] | None:
     fill_price, fill_size = lifecycle_fill_price_size(source)
-    gap = Decimal(str(row["gap_rate"]))
-    if fill_price is None or fill_price <= 0 or fill_size is None or fill_size <= 0 or gap <= 0:
+    base_gap = Decimal(str(row["gap_rate"]))
+    if fill_price is None or fill_price <= 0 or fill_size is None or fill_size <= 0 or base_gap <= 0:
         return None
     is_buy = not bool(source.get("is_buy"))
+    position_value_abs = abs(position_value)
+    gap_multiplier = Decimal("1")
+    if position_value_abs > Decimal("10") and grid_order_would_add_risk(position_size, is_buy):
+        gap_multiplier = Decimal(str(math.log10(float(position_value_abs))))
+    gap = base_gap * gap_multiplier
+    if gap <= 0 or (is_buy and gap >= Decimal("1")):
+        return None
     multiplier = Decimal("1") - gap if is_buy else Decimal("1") + gap
     price = rounded_perp_price(
         fill_price * multiplier,
@@ -8174,6 +8183,10 @@ def lifecycle_replacement_from_fill(
     order["replacement_anchor_price"] = decimal_to_plain(fill_price)
     order["replacement_anchor_source"] = "market_fill" if isinstance(source.get("fill"), dict) else "saved_fill"
     order["preserve_fill_size"] = True
+    order["p2_replacement_base_gap_rate"] = decimal_to_plain(base_gap)
+    order["p2_replacement_effective_gap_rate"] = decimal_to_plain(gap)
+    order["p2_replacement_gap_multiplier"] = decimal_to_plain(gap_multiplier)
+    order["p2_replacement_position_value_at_creation"] = decimal_to_plain(position_value_abs)
     original_notional = fill_size * price
     if original_notional < MIN_NOTIONAL:
         expanded_size = grid_size_for_min_notional(
@@ -11032,7 +11045,16 @@ def lifecycle_process_fills(
                 source["partial_chain_terminal_reason"] = "partial_fill_remainder_moved_to_p8"
                 changed = True
                 continue
-        child = lifecycle_replacement_from_fill(row, ctx["coin"], ctx["asset"], source)
+        position_size = decimal_or_none(ctx.get("position_size")) or Decimal("0")
+        position_value = decimal_or_none(ctx.get("position_value")) or Decimal("0")
+        child = lifecycle_replacement_from_fill(
+            row,
+            ctx["coin"],
+            ctx["asset"],
+            source,
+            position_size,
+            position_value,
+        )
         if child is None:
             source["last_error"] = "filled lifecycle order could not build its replacement"
             continue

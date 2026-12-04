@@ -343,7 +343,9 @@ class GridAvgTests(unittest.TestCase):
             "fill": {"px": "100", "sz": "0.4"},
         }
 
-        first = lifecycle_replacement_from_fill(row, "BTC", asset, source)
+        first = lifecycle_replacement_from_fill(
+            row, "BTC", asset, source, Decimal("0"), Decimal("0")
+        )
         self.assertIsNotNone(first)
         self.assertEqual(first["side"], "sell")
         self.assertEqual(first["price"], "101")
@@ -352,7 +354,9 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(first["iteration"], 4)
 
         first["fill"] = {"px": "101", "sz": "0.4"}
-        second = lifecycle_replacement_from_fill(row, "BTC", asset, first)
+        second = lifecycle_replacement_from_fill(
+            row, "BTC", asset, first, Decimal("0"), Decimal("0")
+        )
         self.assertIsNotNone(second)
         self.assertEqual(second["side"], "buy")
         self.assertEqual(second["grid_leg"], 0)
@@ -9775,6 +9779,99 @@ class GridAvgTests(unittest.TestCase):
         )
         self.assertIsNotNone(add_small_short)
         self.assertEqual(add_small_short["plan"]["grid_gap"], Decimal("0.01"))
+
+    def test_lifecycle_p2_uses_one_shot_dynamic_gap_and_is_idempotent(self) -> None:
+        source = {
+            "oid": 123,
+            "side": "buy",
+            "is_buy": True,
+            "status": "filled",
+            "replacement_pending": True,
+            "grid_leg": 0,
+            "iteration": 0,
+            "fill": {"px": "90", "sz": "1"},
+            "price": "90",
+            "size": "1",
+        }
+        row = {
+            "gap_rate": "0.01",
+            "min_order_value": "10",
+            "base_buy_size": "1",
+            "base_sell_size": "1",
+            "levels": [source],
+        }
+        ctx = {
+            "coin": "BTC",
+            "asset": {"szDecimals": 2, "maxLeverage": 20},
+            "exchange": object(),
+            "now": 123,
+            "position_size": Decimal("-1"),
+            "position_value": Decimal("100"),
+            "current_mid": Decimal("90"),
+            "best_bid": Decimal("89.99"),
+            "best_ask": Decimal("90.01"),
+            "open_orders": [],
+            "open_oids": set(),
+            "fills_by_oid": {},
+        }
+        submit_calls = []
+
+        def submit_once(_exchange, _coin, order, *_args, **_kwargs):
+            order.update(status="active", oid=456)
+            submit_calls.append(order)
+            return "submitted"
+
+        with patch("trail_worker.audit_grid_action"), \
+             patch("trail_worker.lifecycle_ensure_context_book"), \
+             patch("trail_worker.lifecycle_submit_order", side_effect=submit_once):
+            count, changed = lifecycle_process_fills(row, ctx, {})
+
+            self.assertEqual(count, 1)
+            self.assertTrue(changed)
+            self.assertEqual(len(row["levels"]), 1)
+            child = row["levels"][0]
+            self.assertEqual(child["side"], "sell")
+            self.assertEqual(child["price"], "91.8")
+            self.assertEqual(child["plan"]["grid_gap"], Decimal("0.02"))
+            self.assertEqual(child["p2_replacement_base_gap_rate"], "0.01")
+            self.assertEqual(child["p2_replacement_effective_gap_rate"], "0.02")
+            self.assertEqual(child["p2_replacement_gap_multiplier"], "2")
+            self.assertEqual(child["p2_replacement_position_value_at_creation"], "100")
+            self.assertEqual(row["gap_rate"], "0.01")
+
+            ctx["open_oids"] = {456}
+            count, changed = lifecycle_process_fills(row, ctx, {})
+
+        self.assertEqual(count, 0)
+        self.assertFalse(changed)
+        self.assertEqual(len(submit_calls), 1)
+
+    def test_lifecycle_p2_keeps_base_gap_for_reduction_and_ten_usdc_boundary(self) -> None:
+        row = {"gap_rate": "0.01", "min_order_value": "10"}
+        asset = {"szDecimals": 2, "maxLeverage": 20}
+        reduce_short = {
+            "side": "sell",
+            "is_buy": False,
+            "fill": {"px": "90", "sz": "1"},
+        }
+        reducing_child = lifecycle_replacement_from_fill(
+            row, "BTC", asset, reduce_short, Decimal("-1"), Decimal("100")
+        )
+        self.assertIsNotNone(reducing_child)
+        self.assertEqual(reducing_child["plan"]["grid_gap"], Decimal("0.01"))
+        self.assertEqual(reducing_child["p2_replacement_gap_multiplier"], "1")
+
+        add_short = {
+            "side": "buy",
+            "is_buy": True,
+            "fill": {"px": "90", "sz": "1"},
+        }
+        boundary_child = lifecycle_replacement_from_fill(
+            row, "BTC", asset, add_short, Decimal("-1"), Decimal("10")
+        )
+        self.assertIsNotNone(boundary_child)
+        self.assertEqual(boundary_child["plan"]["grid_gap"], Decimal("0.01"))
+        self.assertEqual(boundary_child["p2_replacement_gap_multiplier"], "1")
 
     def test_long_multiplier_is_asymptotic_to_position_bounds(self) -> None:
         cases = (
