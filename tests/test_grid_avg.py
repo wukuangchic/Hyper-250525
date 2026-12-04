@@ -4787,6 +4787,28 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(order["size"], "0.2")
         self.assertEqual(order["plan"]["position_fraction_cap"], Decimal("0.20"))
 
+    def test_panic_reduce_raises_small_position_cap_above_minimum_notional(self) -> None:
+        class FakeExchange:
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return reference_price
+
+        position_size = Decimal("-0.07")
+        order = build_grid_panic_reduce_order(
+            FakeExchange(),
+            {"base_buy_size": "0.07", "base_sell_size": "0.07", "sz_decimals": 2},
+            "xyz:JPY",
+            {"szDecimals": 2},
+            Decimal("160"),
+            position_size,
+        )
+
+        self.assertIsNotNone(order)
+        self.assertEqual(order["side"], "buy")
+        self.assertEqual(order["size"], "0.07")
+        self.assertEqual(order["plan"]["position_fraction_cap"], Decimal("0.07"))
+        self.assertGreater(Decimal(order["plan"]["notional"]), Decimal("10"))
+        self.assertLessEqual(Decimal(order["size"]), abs(position_size))
+
     def test_panic_reduce_skips_when_forty_percent_position_is_below_one_min(self) -> None:
         class FakeExchange:
             def _slippage_price(self, coin, is_buy, slippage, reference_price):

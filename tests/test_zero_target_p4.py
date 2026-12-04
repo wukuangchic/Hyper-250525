@@ -77,12 +77,31 @@ class ZeroTargetP4Tests(unittest.TestCase):
             {"grid_action_phase": "p3"},
         ))
 
+    def test_out_of_window_reduction_debt_is_not_promoted_and_new_order_is_born(self):
+        distant_debt = {
+            "status": GRID_CHAIN_DEBT_STATUS, "side": "sell", "is_buy": False,
+            "price": "80", "size": "0.12", "p3_queue_seq": 2,
+            "economic_chain_id": "distant-chain",
+        }
+        self.row["levels"] = [distant_debt]
+
+        with patch("trail_worker.audit_grid_action"):
+            self.assertEqual(lifecycle_p4_zero_target_reduce(self.row, self.ctx, self.cache),
+                             ("enqueued", True))
+
+        self.assertEqual(distant_debt["p3_queue_seq"], 2)
+        self.assertNotIn("zero_target_reduce_only", distant_debt)
+        self.assertEqual(len(self.row["levels"]), 2)
+        newborn = self.row["levels"][1]
+        self.assertEqual((newborn["side"], newborn["price"], newborn["size"]),
+                         ("sell", "110", "0.12"))
+
     def test_new_passive_order_respects_available_inventory_and_threshold(self):
         with patch("trail_worker.audit_grid_action"):
             self.assertEqual(lifecycle_p4_zero_target_reduce(self.row, self.ctx, self.cache),
                              ("enqueued", True))
         order, = self.row["levels"]
-        self.assertEqual((order["side"], order["price"], order["size"]), ("sell", "102", "0.12"))
+        self.assertEqual((order["side"], order["price"], order["size"]), ("sell", "110", "0.12"))
         self.assertTrue(order["zero_target_reduce_only"])
         self.ctx["open_orders"] = [
             {"coin": "xyz:SPCX", "side": "A", "limitPx": "100", "sz": "0.13", "reduceOnly": True},
@@ -146,7 +165,7 @@ class AutomaticGridTests(unittest.TestCase):
                 }
                 self.assertEqual(lifecycle_p4_zero_target_reduce(row, ctx, {}), ("enqueued", True))
                 order, = row["levels"]
-                self.assertEqual(order["price"], "102" if inventory > 0 else "98")
+                self.assertEqual(order["price"], "110" if inventory > 0 else "90")
                 self.assertTrue(order["reduce_only"])
 
     def test_new_grid_is_persisted_before_first_p4_scan(self):

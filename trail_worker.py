@@ -1787,7 +1787,8 @@ def lifecycle_p4_p3_max_seq(cache: dict[str, Any], fallback_row: dict[str, Any])
 
 
 def lifecycle_p4_recent_reduction_debt(
-    row: dict[str, Any], position_size: Decimal, now: int, available_size: Decimal
+    row: dict[str, Any], position_size: Decimal, now: int, available_size: Decimal,
+    current_mid: Decimal, gap_rate: Decimal,
 ) -> dict[str, Any] | None:
     reduce_side = reduce_side_for_position(position_size)
     if reduce_side is None:
@@ -1805,6 +1806,10 @@ def lifecycle_p4_recent_reduction_debt(
         price = decimal_or_none(entry.get("price", entry.get("limit_px")))
         size = decimal_or_none(entry.get("size"))
         if price is None or size is None or price <= 0 or size <= 0 or size > available_size:
+            continue
+        if not lifecycle_p4_order_within_mid_window(
+            {"price": price}, current_mid, gap_rate
+        ):
             continue
         try:
             queue_seq = int(entry.get("p3_queue_seq"))
@@ -1924,7 +1929,9 @@ def lifecycle_p4_zero_target_reduce(
         return "waiting", changed
 
     available_size = lifecycle_zero_target_available_size(ctx, position_size, gap_rate)
-    debt = lifecycle_p4_recent_reduction_debt(row, position_size, int(ctx["now"]), available_size)
+    debt = lifecycle_p4_recent_reduction_debt(
+        row, position_size, int(ctx["now"]), available_size, current_mid, gap_rate
+    )
     if debt is not None:
         economic_chain_id(row, debt)
         old_seq = debt.get("p3_queue_seq")
@@ -5039,6 +5046,17 @@ def build_grid_panic_reduce_order(
     position_fraction_cap = (
         (max_size * Decimal("0.4") / step).to_integral_value(rounding=ROUND_FLOOR) * step
     )
+    if position_fraction_cap * limit_px < GRID_PANIC_REDUCE_MIN_NOTIONAL:
+        # Keep the normal 40% cap when it can meet the buffered exchange
+        # minimum. For small positions, raise it to the smallest valid size
+        # above the minimum notional, while never exceeding the live position.
+        minimum_order_size = grid_size_for_min_notional(
+            position_fraction_cap,
+            limit_px,
+            sz_decimals,
+            GRID_PANIC_REDUCE_MIN_NOTIONAL,
+        )
+        position_fraction_cap = min(max_size, minimum_order_size)
     if position_fraction_cap < base_size:
         return None
     position_fraction_target = max_size * Decimal("0.2")
