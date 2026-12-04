@@ -202,7 +202,7 @@ def make_ctx(exchange, *, short: bool = False, withdrawable: str = "10") -> dict
 
 class P10PromotionTests(unittest.TestCase):
     def test_p10_is_not_a_dispatched_lifecycle_phase(self) -> None:
-        self.assertEqual(GRID_LIFECYCLE_PHASES[-1], "p7")
+        self.assertEqual(GRID_LIFECYCLE_PHASES[-1], "p8")
         self.assertNotIn(GRID_LIFECYCLE_PHASE_P10, GRID_LIFECYCLE_PHASES)
 
     def test_long_promotion_cancels_then_buys_and_places_mirrored_sell(self) -> None:
@@ -509,7 +509,7 @@ class P10PromotionTests(unittest.TestCase):
 
         process_mock.assert_not_called()
         for row in (btc_row, duplicate_btc_row, eth_row):
-            self.assertEqual(row["p10_status"], "disabled_zero_target")
+            self.assertNotIn("p10_status", row)
 
     def test_margin_budget_failure_never_cancels_source(self) -> None:
         row, source = make_row()
