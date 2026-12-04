@@ -507,7 +507,7 @@ https://服务器地址:8787
 安全设计：
 
 - 服务器本地 `.env` 或环境变量保存 `account_address` 和 `secret_key`；网页不显示、不接收、不保存密钥。
-- 浏览器只能请求固定的只读视图，后端只返回当前持仓、Withdrawable、活跃委托、P3 队列和 P4 汇总；下单、撤单、改单、Grid 管理和命令历史 API 不开放。
+- 浏览器只访问只读视图，后端提供 P0–P4、最近 24 小时历史和 P3 队列数据；网页不提供下单、撤单、改单或 Grid 管理操作。
 - 服务日志不记录请求 body，`hl_order.py` 日志也不会写入密钥。
 
 systemd 常驻可参考：
@@ -595,7 +595,7 @@ trail_worker.py          # server_batch.json 的 trail 任务维护器
 simple_hyper/            # 可复用 Python 业务代码
 simple_hyper_server.py   # 手机网页控制台
 server_batch.json        # 本地/服务器运行时 batch 状态，不提交 Git
-command_history.json     # 网页命令历史，不提交 Git
+command_history.json     # 旧命令控制台兼容数据，不提交 Git
 scripts/                 # 运维脚本
 systemd/                 # systemd 单元
 requirements.txt         # Python 依赖
