@@ -33,6 +33,7 @@ class ZeroTargetP4Tests(unittest.TestCase):
 
     def test_existing_gap_is_resolved_once_even_if_old_formula_is_labeled(self):
         self.row["gap"] = "1% (minTick + maker + taker)"
+        self.row["grid_gap_formula_version"] = 1
         resting = {"price": "100", "status": "active", "is_buy": False, "plan": {"grid_gap": "0.01"}}
         self.row["levels"] = [resting]
         self.ctx.update(info=object(), account="account", dex="xyz")
@@ -47,6 +48,7 @@ class ZeroTargetP4Tests(unittest.TestCase):
                 self.assertFalse(lifecycle_use_fixed_fee_gap(self.row, self.ctx))
         calculate.assert_called_once()
         self.assertEqual(self.row["gap_rate"], "0.0002")
+        self.assertEqual(self.row["grid_gap_formula_version"], 2)
         self.assertEqual(self.row["grid_gap_anchor_mid"], "100")
         self.assertEqual(resting["price"], "100")
         self.assertEqual(resting["plan"]["grid_gap"], "0.01")
@@ -156,7 +158,7 @@ class AutomaticGridTests(unittest.TestCase):
             self.assertTrue(all(c.kwargs["need_exchange"] is False for c in clients.call_args_list))
             for row, inventory in zip(rows, (Decimal("1"), Decimal("-1"))):
                 self.assertEqual(row["target_position_value"], "0")
-                self.assertEqual(row["grid_gap_formula_version"], 1)
+                self.assertEqual(row["grid_gap_formula_version"], 2)
                 self.assertEqual(row["levels"], [])
                 ctx = {
                     "coin": row["coin"], "asset": {"szDecimals": 2},

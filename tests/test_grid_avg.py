@@ -4501,6 +4501,36 @@ class GridAvgTests(unittest.TestCase):
                 ["0.0550% (minTick 0.0050% + taker 0.0400% + maker 0.0100%)"],
             )
 
+    def test_hip3_grid_gap_uses_asset_deployer_fee_scale(self) -> None:
+        args = Namespace(gap=None, resolved_grid_gap_spec=None)
+        account_fees = {
+            "userCrossRate": "0.00045",
+            "userAddRate": "0.00015",
+            "activeReferralDiscount": "0.04",
+        }
+        asset = {
+            "szDecimals": 3,
+            "deployerFeeScale": "1.0",
+            "growthMode": "enabled",
+        }
+
+        with (
+            patch("hl_order.account_fee_info", return_value=account_fees),
+            patch("hl_order.perp_dex_config", return_value={"name": "xyz"}),
+        ):
+            spacing = resolve_grid_spacing(
+                args, object(), "account", asset, "xyz", Decimal("7402.65")
+            )
+
+        self.assertEqual(
+            spacing,
+            Decimal("0.0001153350867594712704234294476"),
+        )
+        self.assertEqual(
+            args.resolved_grid_gap_spec,
+            ["0.0115% (minTick 0.0000% + taker 0.0086% + maker 0.0029%)"],
+        )
+
     def test_grid_gap_positive_still_uses_explicit_spacing(self) -> None:
         args = Namespace(gap=["0.3%"], resolved_grid_gap_spec=None)
 

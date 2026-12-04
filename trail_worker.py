@@ -1949,7 +1949,7 @@ def lifecycle_zero_target_available_size(
     return max(Decimal("0"), abs(position_size) - reserved_size)
 
 
-GRID_GAP_FORMULA_VERSION = 1
+GRID_GAP_FORMULA_VERSION = 2
 
 
 def fixed_grid_gap_fields(

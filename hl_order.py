@@ -1192,7 +1192,9 @@ def effective_perp_fee_rates(
     referral_discount = decimal_or_none(fees.get("activeReferralDiscount")) or Decimal("0")
 
     dex_config = perp_dex_config(info, dex)
-    deployer_fee_scale = decimal_or_none(dex_config.get("deployerFeeScale")) if dex_config else None
+    deployer_fee_scale = decimal_or_none(asset.get("deployerFeeScale"))
+    if deployer_fee_scale is None and dex_config:
+        deployer_fee_scale = decimal_or_none(dex_config.get("deployerFeeScale"))
     if deployer_fee_scale is None:
         hip3_scale = Decimal("1")
     elif deployer_fee_scale < 1:
