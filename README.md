@@ -1,6 +1,6 @@
 # Hyperliquid 本地下单工具
 
-一个基于官方 `hyperliquid-python-sdk` 的本地下单工具，支持本地终端、Windows CMD 和手机网页控制台。
+一个基于官方 `hyperliquid-python-sdk` 的 Hyperliquid 工具，支持本地终端下单，以及只读网页监控面板。网页面板用于查看状态，不提供命令输入、下单或撤单功能。
 
 日常推荐：
 
@@ -220,15 +220,15 @@ Worker 每轮读取已配置交易账户在原生和 HIP-3 DEX 的永续持仓�
 
 ### 查询和取消
 
-网页 Grid 面板和 `BTC grid --query` 用于查看状态。手动创建、修改、反转和接管已有挂单的 Grid 命令已停用。普通买卖命令仍可用于手动建仓。
+网页 Grid 面板用于只读查看当前状态。Grid 自动接管非零仓位并由 Worker 管理；不要使用旧网页命令控制台中的 Grid 创建、修改、反转或取消命令。普通买卖仍可通过本地 `order` / `hl_order.py` 终端命令手动执行。
+
+需要查看单个币种的 Grid 详情时，可在本地终端运行：
 
 ```bash
 BTC grid --query
-BTC --cancel grid
 ```
 
-- `BTC grid --query` 会展示该币 grid 的 limit/min/gap/仓位、买卖两边 active 数量，并把订单分成两个互不重复的区域：`Grid Orders` 不显示 `margin/chain_debt`，列出 side/leg/iter/source/price/size/value/economic_chain_id/链盈亏/oid/updated；`P3 Queue` 只显示本次查询币种的债务，列出 seq/side/leg/iter/source/status/price/size/value/economic_chain_id/链盈亏/updated。链盈亏从只读经济账本加载，未闭合或尚无成交的链显示 `0`，账本不可读时显示 `-`。账户总览仍显示跨币种的完整 P3 队列。
-- `BTC --cancel grid` 会取消当前 Grid 和所有活跃子单。如果交易所仍有该标的持仓，Worker 在后续轮次可再次创建 Grid。
+该查询展示 Grid 配置、仓位、活跃订单和该币种 P3 队列；网页面板集中展示所有币种的 P0–P4 只读视图。网页端不接受类似 `BTC --cancel grid` 的控制命令，也不执行下单、撤单或 Grid 管理操作。
 
 ### Worker 行为
 
@@ -478,7 +478,7 @@ markets.cmd QQQ
 
 ## 手机网页控制台
 
-`simple_hyper_server.py` 是给 iPhone/Safari 使用的只读面板，页面上下排列 P0 持仓与 panic_ratio、P1 USDC Withdrawable 和 raw deficit、P2 按币种分组且价格降序的活跃委托、P3 队列，以及 P4 按币种汇总仓位价值和当前 mid ±10×固定 Gap 内的活跃增仓/减仓挂单价值与合计差值。P4 的合计差值为仓位价值 + 增仓挂单价值 - 减仓挂单价值。做多/买单统一绿色，做空/卖单统一红色。P3 来源按当前阶段号展示；无现行阶段对应的历史 P6/P10 来源会明确标记为历史来源。主页和旧 `/grid` 地址都打开同一个只读页面。
+`simple_hyper_server.py` 提供上下布局的只读网页面板：P0 当前持仓与 panic_ratio；P1 Withdrawable 与 raw deficit；P2 按币种分组、价格降序的活跃委托；P3 队列；P4 仓位和中间价 ±10×Gap 范围内的活跃增仓/减仓委托及合计差值。历史视图显示最近 24 小时记录并按币种分组。做多/买单统一绿色，做空/卖单统一红色。P3 来源按当前阶段号展示，旧阶段来源标记为历史。主页和旧 `/grid` 地址都打开同一只读面板；网页端没有命令输入、下单、撤单或 Grid 管理入口。
 
 本地或服务器启动：
 
