@@ -1786,28 +1786,60 @@ def grid_mid_marker_row(current_mid: Decimal) -> dict[str, str]:
 
 
 def grid_entry_source_display(entry: dict[str, Any]) -> str:
+    queue_reason = str(entry.get("p3_queue_reason") or "").strip()
+    if queue_reason:
+        return queue_reason
+
+    # Best-effort explanation for older queue entries, using their persisted
+    # cancellation markers.  Keep it labeled as inferred because legacy rows
+    # did not save the latest queue reason explicitly.
+    legacy_events = [
+        ("p1_cancelled_at", "P1 撤单释放保证金后排队恢复"),
+        ("p8_cancelled_at", "P8 单边非减仓挂单价值超限后排队恢复"),
+        ("p9_cancel_confirmed_at", "P7 释放远端挂单保证金后排队恢复"),
+    ]
+    if entry.get("p10_restore"):
+        legacy_events.append(("p5_restore_queued_at", "历史 P10 反向单撤单后排队恢复"))
+    elif entry.get("p5_restore_queued_at"):
+        legacy_events.append(("p5_restore_queued_at", "P5 撤单后排队恢复"))
+    stamped_events = []
+    for timestamp_key, label in legacy_events:
+        try:
+            stamped_events.append((int(entry.get(timestamp_key)), label))
+        except (TypeError, ValueError):
+            continue
+    if stamped_events:
+        return f"历史推断：{max(stamped_events, key=lambda item: item[0])[1]}"
+
+    # Older persisted queue entries predate p3_queue_reason.  Their birth
+    # source is not necessarily the reason they most recently re-entered P3.
+    # Keep that distinction visible instead of presenting origin as current.
+    historical_source = "-"
     if entry.get("p9_restore"):
-        return "P7"
-    if entry.get("p10_replacement") or entry.get("p10_restore"):
-        return "历史P10（已停用）"
-    birth_source = str(entry.get("birth_source") or "")
-    if birth_source == "panic":
-        return "P0"
-    if birth_source == "limit_chase":
-        return "P4"
-    if birth_source == "p8_partial_debt":
-        return "P6"
-    if entry.get("p7_restore"):
-        return "P5R"
-    if entry.get("p7_restructure"):
-        return "P5"
-    if entry.get("p6_legacy_pause"):
-        return "历史暂停恢复"
-    if entry.get("p5_restructure") or entry.get("p5_restore"):
-        return "P2"
-    if entry.get("replacement_order"):
-        return "P2"
-    return "-"
+        historical_source = "P7"
+    elif entry.get("p10_replacement") or entry.get("p10_restore"):
+        historical_source = "历史P10（已停用）"
+    else:
+        birth_source = str(entry.get("birth_source") or "")
+        if birth_source == "panic":
+            historical_source = "P0"
+        elif birth_source == "limit_chase":
+            historical_source = "P4"
+        elif birth_source == "p8_partial_debt":
+            historical_source = "P8余量恢复"
+        elif entry.get("p7_restore"):
+            historical_source = "P5恢复"
+        elif entry.get("p7_restructure"):
+            historical_source = "P5重整"
+        elif entry.get("p6_legacy_pause"):
+            historical_source = "历史暂停恢复"
+        elif entry.get("p5_restructure") or entry.get("p5_restore"):
+            historical_source = "P2恢复"
+        elif entry.get("replacement_order"):
+            historical_source = "P2 replacement"
+    if historical_source != "-":
+        return f"历史来源 {historical_source}；最近入队原因未记录"
+    return "历史记录；最近入队原因未记录"
 
 
 def load_economic_chain_profit_map(
