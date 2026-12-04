@@ -887,6 +887,42 @@ def lifecycle_p7_farthest_pair(
     return min(buys, key=lambda item: item[0])[1], max(sells, key=lambda item: item[0])[1]
 
 
+def lifecycle_p5_queued_pair(
+    row: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], int] | None:
+    """Find the widest positive-span queued buy/sell pair on open leg 1."""
+    by_leg: dict[int, dict[str, list[tuple[Decimal, dict[str, Any]]]]] = {}
+    for entry in row.get("levels") or []:
+        if (
+            not isinstance(entry, dict)
+            or str(entry.get("status") or "")
+            not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+            or lifecycle_leg(entry) != 1
+        ):
+            continue
+        side = str(entry.get("side") or "")
+        if side not in {"buy", "sell"}:
+            continue
+        price = decimal_or_none(entry.get("price", entry.get("limit_px")))
+        if price is None or price <= 0:
+            continue
+        by_leg.setdefault(1, {"buy": [], "sell": []})[side].append((price, entry))
+
+    pairs: list[tuple[Decimal, int, dict[str, Any], dict[str, Any]]] = []
+    for leg, sides in by_leg.items():
+        if not sides["buy"] or not sides["sell"]:
+            continue
+        buy_price, buy = min(sides["buy"], key=lambda item: item[0])
+        sell_price, sell = max(sides["sell"], key=lambda item: item[0])
+        spread = sell_price - buy_price
+        if spread > 0:
+            pairs.append((spread, leg, buy, sell))
+    if not pairs:
+        return None
+    _spread, leg, buy, sell = max(pairs, key=lambda item: (item[0], -item[1]))
+    return buy, sell, leg
+
+
 def lifecycle_p7_debt_value(row: dict[str, Any]) -> Decimal | None:
     """Estimate the reworkable leg-1 debt value for P5 prioritization."""
     if lifecycle_p7_farthest_pair(row) is None:
@@ -975,9 +1011,8 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
     ):
         return False, 0
     claims = cache.setdefault("lifecycle_p5_claims", set())
-    # P5 has the same account-wide quota as P1: one pair per account per
-    # worker round, merged across DEXes and coins.
-    claim_key = (ctx["network"], str(ctx["account"]).lower())
+    # P5 handles at most one pair for each coin in a worker round.
+    claim_key = (ctx["network"], str(ctx["account"]).lower(), str(ctx["coin"]))
     if claim_key in claims:
         return False, 0
     claims.add(claim_key)
@@ -985,6 +1020,51 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
     levels = row.setdefault("levels", [])
     intent = row.get("p7_restructure_intent")
     if not isinstance(intent, dict):
+        queued_pair = lifecycle_p5_queued_pair(row)
+        if queued_pair is not None:
+            buy, sell, leg = queued_pair
+            buy_price = decimal_or_none(buy.get("price", buy.get("limit_px")))
+            sell_price = decimal_or_none(sell.get("price", sell.get("limit_px")))
+            current_mid = decimal_or_none(ctx.get("current_mid"))
+            if buy_price is None or sell_price is None or current_mid is None or current_mid <= 0:
+                return False, 0
+            spread = sell_price - buy_price
+            half = spread / Decimal("2")
+            sz_decimals = int(ctx["asset"]["szDecimals"])
+            new_buy_price = rounded_perp_price(current_mid - half, sz_decimals)
+            new_sell_price = rounded_perp_price(current_mid + half, sz_decimals)
+            if new_buy_price <= 0 or new_buy_price >= new_sell_price:
+                audit_grid_action(
+                    "grid_p5_queue_pair_reprice_skipped",
+                    coin=ctx["coin"], leg=leg,
+                    reason="recentered prices are not tradable",
+                    mid=decimal_to_plain(current_mid),
+                    source_spread=decimal_to_plain(spread),
+                )
+                return False, 0
+            set_grid_order_price(buy, new_buy_price)
+            set_grid_order_price(sell, new_sell_price)
+            audit_grid_action(
+                "grid_p5_queue_pair_repriced",
+                coin=ctx["coin"], leg=leg,
+                mid=decimal_to_plain(current_mid),
+                source_spread=decimal_to_plain(spread),
+                repriced_spread=decimal_to_plain(new_sell_price - new_buy_price),
+                buy={
+                    "before": decimal_to_plain(buy_price),
+                    "after": decimal_to_plain(new_buy_price),
+                    "seq": buy.get("p3_queue_seq"),
+                    "economic_chain_id": buy.get("economic_chain_id"),
+                },
+                sell={
+                    "before": decimal_to_plain(sell_price),
+                    "after": decimal_to_plain(new_sell_price),
+                    "seq": sell.get("p3_queue_seq"),
+                    "economic_chain_id": sell.get("economic_chain_id"),
+                },
+            )
+            return True, 2
+
         pair = lifecycle_p7_farthest_pair(row, now=ctx["now"])
         if pair is None:
             return False, 0
