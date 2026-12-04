@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 123824)
-Total output lines: 12256
-
 #!/usr/bin/env python3
 """One-shot server worker for batched trailing stop maintenance."""
 
@@ -6238,7 +6235,373 @@ def maintain_grid_legacy(row: dict[str, Any], cache: dict[str, Any] | None = Non
                 cache=cache,
                 consume_p1_budget=not bypass_current_controls,
                 bypass_margin_controls=bypass_current_controls,
-    …3824 tokens truncated…           changed = True
+            )
+        except RuntimeError as exc:
+            error_text = str(exc)
+            if not is_cumulative_action_limit_text(error_text):
+                raise
+            mark_action_limit_hit(cache, error_text, now)
+            pause_grid_order_for_action_limit(order, now, error_text)
+            return False
+        if submitted:
+            submissions_by_side[side] = submissions_by_side.get(side, 0) + 1
+            replacement_quota_sides.add(side)
+        return submitted
+
+    def submit_panic_reversal(order: dict[str, Any]) -> bool:
+        def submit_once() -> bool:
+            return submit_grid_order_entry(
+                exchange,
+                coin,
+                order,
+                now,
+                row,
+                asset,
+                position_size,
+                position_value,
+                policy,
+                False,
+                isolated_leverage_ready,
+                True,
+                margin_blocked_sides=None,
+                open_orders=current_open_orders,
+                cache=cache,
+            )
+
+        def record_wait(wait_count: int, error_text: str) -> None:
+            order["panic_reversal_action_limit_wait_seconds"] = GRID_EMERGENCY_ACTION_LIMIT_WAIT_SECONDS
+            order["panic_reversal_action_limit_wait_at"] = now
+            order["panic_reversal_action_limit_wait_count"] = wait_count
+            order["panic_reversal_action_limit_wait_error"] = error_text
+
+        try:
+            submitted = submit_with_cumulative_action_limit_wait(
+                submit_once,
+                cache=cache,
+                on_wait=record_wait,
+            )
+        except RuntimeError as exc:
+            order["panic_reversal_retry_error"] = str(exc)
+            order["panic_reversal_retry_at"] = now
+            return False
+        if submitted:
+            side = str(order.get("side") or "")
+            submissions_by_side[side] = submissions_by_side.get(side, 0) + 1
+        return submitted
+
+    recovery_scan_entries = grid_entries_near_first_per_side(
+        [entry for entry in levels if isinstance(entry, dict)]
+    )
+    for entry in (recovery_scan_entries if allow_latest_replacement else []):
+        if not isinstance(entry, dict) or not entry.get("side"):
+            continue
+        if str(entry.get("status", "active")) not in {
+            "active",
+            "recovery_deferred",
+            GRID_PENDING_CANCEL_STATUS,
+        }:
+            continue
+        try:
+            oid = int(entry["oid"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if oid in open_oids:
+            continue
+        fill = fills_by_oid.get(oid)
+        if fill is None:
+            old_oid = oid
+            order_status = info.query_order_by_oid(account, old_oid)
+            status_name = grid_order_status_name(order_status)
+            if mark_missing_order_confirmed_open(
+                entry,
+                old_oid,
+                now,
+                order_status,
+                current_open_orders,
+                coin,
+            ):
+                open_oids.add(old_oid)
+                changed = True
+                continue
+            if status_name == "filled":
+                entry["status"] = "filled"
+                entry["filled_at"] = now
+                entry["confirmed_filled_oid"] = old_oid
+                entry["replacement_pending"] = True
+                newly_filled.append(entry)
+                changed = True
+                continue
+            if status_name == "reduceOnlyCanceled":
+                pause_reduce_only_canceled_entry(entry, old_oid, now)
+                changed = True
+                continue
+            if mark_pending_cancel_confirmed_cancelled(entry, old_oid, now, order_status):
+                changed = True
+                continue
+            protected_replacement = grid_order_is_never_cancel(entry)
+            if not protected_replacement and skip_unknown_oid_grid_recovery(entry, old_oid, now, order_status):
+                changed = True
+                continue
+            side = str(entry.get("side"))
+            if not protected_replacement and not grid_missing_recovery_allowed(row, side, open_oids):
+                entry["status"] = "recovery_deferred"
+                entry["oid"] = old_oid
+                entry["recovery_deferred_status"] = GRID_ACTIVE_CAP_PAUSE_STATUS
+                entry["recovery_deferred_reason"] = "active_cap"
+                entry["recovery_deferred_at"] = now
+                entry["recovery_active_cap_allowed"] = GRID_MAX_ACTIVE_ORDERS_PER_SIDE
+                changed = True
+                continue
+            if grid_margin_pause_active(row, side, now, position_value, position_size):
+                changed = True
+                continue
+            if not protected_replacement and skip_stale_grid_recovery(
+                entry, old_oid, now, current_mid, best_bid, best_ask
+            ):
+                changed = True
+                continue
+            submitted_missing = (
+                submit_panic_reversal(entry)
+                if protected_replacement
+                else submit_tracked(entry)
+            )
+            if submitted_missing:
+                entry["recovered_missing_oid"] = old_oid
+                entry["recovered_missing_at"] = now
+                missing_without_fill.append(oid)
+                recovered_missing += 1
+                if entry.get("replacement_pending"):
+                    newly_filled.append(entry)
+            else:
+                if protected_replacement:
+                    entry["panic_reversal_missing_oid"] = old_oid
+                    preserve_replacement_order(levels, entry, now, "missing_submit_retry")
+                    changed = True
+                    continue
+                deferred_status = str(entry.get("status") or "recovery_deferred")
+                if entry.get("action_limit_deferred_at") == now:
+                    entry["action_limit_deferred_oid"] = old_oid
+                else:
+                    entry["status"] = "recovery_deferred"
+                    entry["oid"] = old_oid
+                    entry["recovery_deferred_status"] = deferred_status
+                    entry["recovery_deferred_at"] = now
+            changed = True
+            continue
+        entry["status"] = "filled"
+        entry["filled_at"] = int(fill.get("time") or now_ms) // 1000
+        entry["fill"] = fill
+        entry["replacement_pending"] = True
+        newly_filled.append(entry)
+        changed = True
+    pending_restored = restore_pending_cancel_entries(row, current_mid, cache, now)
+    if pending_restored:
+        changed = True
+    mark_phase("missing_scan")
+
+    pending_replacement_sides = {
+        "sell" if bool(entry.get("is_buy")) else "buy"
+        for entry in newly_filled
+    }
+    replacement_quota_sides.update(pending_replacement_sides)
+    saved_target_per_side = int(row.get("target_orders_per_side") or GRID_TARGET_ORDERS_PER_SIDE)
+    target_per_side = grid_target_orders_per_side(row)
+    if target_per_side != saved_target_per_side:
+        row["target_orders_per_side"] = target_per_side
+        changed = True
+
+    add_risk_braked = 0
+    paused = 0
+
+    to_pause_bypassed_margin = (
+        grid_bypassed_replacement_margin_pause_candidates(
+            row,
+            position_size,
+            account_margin_protected,
+            now,
+        )
+        if allow_p0
+        else []
+    )
+    if to_pause_bypassed_margin:
+        paused_bypassed_margin = cancel_grid_entries(
+            exchange,
+            coin,
+            to_pause_bypassed_margin,
+            now,
+            "paused_account_margin",
+            row=row,
+            current_mid=current_mid,
+            cache=cache,
+        )
+        paused += paused_bypassed_margin
+        if paused_bypassed_margin:
+            changed = True
+    paused_bypassed_margin_ids = {id(entry) for entry in to_pause_bypassed_margin}
+
+    to_pause_density: list[dict[str, Any]] = []
+    risk_density_allowed: dict[str, int] = {}
+    risk_density_multiplier: dict[str, Decimal] = {}
+    for side in ("buy", "sell"):
+        candidates, allowed, multiplier = grid_risk_density_pause_candidates(
+            row,
+            side,
+            position_size,
+            target_per_side,
+            margin_gap_multiplier,
+        )
+        risk_density_allowed[side] = allowed
+        risk_density_multiplier[side] = multiplier
+        to_pause_density.extend(candidates)
+    if to_pause_density and allow_p0:
+        paused_density = cancel_grid_entries(
+            exchange, coin, to_pause_density, now, GRID_RISK_DENSITY_PAUSE_STATUS,
+            row=row, current_mid=current_mid, cache=cache,
+        )
+        paused += paused_density
+        for entry in to_pause_density:
+            entry["risk_density_allowed"] = risk_density_allowed.get(str(entry.get("side") or ""), target_per_side)
+            entry["risk_density_multiplier"] = decimal_to_plain(
+                risk_density_multiplier.get(str(entry.get("side") or ""), Decimal("1"))
+            )
+            entry["risk_density_paused_at"] = now
+    paused_density_ids = {id(entry) for entry in to_pause_density}
+    to_pause_roe: list[dict[str, Any]] = []
+    roe_allowed: dict[str, int] = {}
+    for side in ("buy", "sell"):
+        candidates, allowed = grid_roe_pause_candidates(
+            row,
+            side,
+            position_size,
+            target_per_side,
+            position_roe_for_controls,
+        )
+        roe_allowed[side] = allowed
+        to_pause_roe.extend(
+            entry
+            for entry in candidates
+            if id(entry) not in paused_density_ids
+        )
+    if to_pause_roe and allow_p0:
+        paused_roe = cancel_grid_entries(
+            exchange, coin, to_pause_roe, now, GRID_ROE_PAUSE_STATUS,
+            row=row, current_mid=current_mid, cache=cache,
+        )
+        paused += paused_roe
+        for entry in to_pause_roe:
+            side = str(entry.get("side") or "")
+            entry["roe_allowed"] = roe_allowed.get(side, target_per_side)
+            entry["roe_paused_at"] = now
+    paused_roe_ids = {id(entry) for entry in to_pause_roe}
+    if paused:
+        changed = True
+    mark_phase("pre_replacement_risk_pauses")
+
+    dense_regridded = 0
+    near_regrids = 0
+
+    projected_position_values: dict[str, Decimal] = {}
+    for side in ("buy", "sell"):
+        projected = signed_position_value(position_size, position_value) if policy == "limit" else position_value
+        for entry in active_grid_entries(row, side):
+            order_notional = Decimal(str(entry.get("size"))) * Decimal(str(entry.get("price", entry.get("limit_px"))))
+            if policy == "limit":
+                projected += order_notional if bool(entry.get("is_buy")) else -order_notional
+            elif grid_order_would_add_risk(position_size, bool(entry.get("is_buy"))):
+                projected += order_notional
+            else:
+                projected = max(Decimal("0"), projected - order_notional)
+        projected_position_values[side] = projected
+    previous_panic_state = (
+        row.get("panic_ratio"),
+        row.get("panic_ratio_threshold"),
+        row.get("panic_liquidation_px"),
+    )
+    previous_roe_state = (
+        row.get("roe"),
+        row.get("roe_density_threshold"),
+        row.get("roe_stop_threshold"),
+        row.get("roe_add_risk_allowed_buy"),
+        row.get("roe_add_risk_allowed_sell"),
+        row.get("roe_min_position_value"),
+    )
+    panic_ratio = grid_panic_ratio(row, position_size, current_mid, liquidation_px)
+    panic_threshold = grid_panic_ratio_threshold(row)
+    panic_reduced = 0
+    wrong_direction = grid_position_opposes_limit_target(
+        row, position_size, position_value
+    )
+    if wrong_direction:
+        audit_grid_action(
+            "grid_p0_wrong_direction_skipped",
+            coin=coin,
+            grid_id=row.get("id"),
+            position_size=decimal_to_plain(position_size),
+            position_value=decimal_to_plain(
+                signed_position_value(position_size, position_value)
+            ),
+            min_position_value=decimal_to_plain(min_position_value),
+            max_position_value=decimal_to_plain(max_position_value),
+            panic_ratio=(
+                decimal_to_plain(panic_ratio) if panic_ratio is not None else None
+            ),
+            panic_threshold=decimal_to_plain(panic_threshold),
+        )
+    row["panic_ratio_threshold"] = decimal_to_plain(panic_threshold)
+    row["panic_ratio"] = decimal_to_plain(panic_ratio) if panic_ratio is not None else None
+    row["panic_liquidation_px"] = decimal_to_plain(liquidation_px) if liquidation_px is not None else None
+    row["roe"] = decimal_to_plain(position_roe) if position_roe is not None else None
+    row["roe_density_threshold"] = decimal_to_plain(GRID_ROE_DENSITY_THRESHOLD)
+    row["roe_stop_threshold"] = decimal_to_plain(GRID_ROE_STOP_THRESHOLD)
+    row["roe_add_risk_allowed_buy"] = roe_allowed.get("buy", target_per_side)
+    row["roe_add_risk_allowed_sell"] = roe_allowed.get("sell", target_per_side)
+    row["roe_min_position_value"] = decimal_to_plain(GRID_ROE_MIN_POSITION_VALUE)
+    if previous_panic_state != (
+        row.get("panic_ratio"),
+        row.get("panic_ratio_threshold"),
+        row.get("panic_liquidation_px"),
+    ):
+        changed = True
+    if previous_roe_state != (
+        row.get("roe"),
+        row.get("roe_density_threshold"),
+        row.get("roe_stop_threshold"),
+        row.get("roe_add_risk_allowed_buy"),
+        row.get("roe_add_risk_allowed_sell"),
+        row.get("roe_min_position_value"),
+    ):
+        changed = True
+    if (
+        allow_p0
+        and not wrong_direction
+        and panic_ratio is not None
+        and panic_ratio <= panic_threshold
+    ):
+        panic_order = build_grid_panic_reduce_order(exchange, row, coin, asset, current_mid, position_size)
+        if panic_order is not None:
+            panic_order["panic_ratio"] = decimal_to_plain(panic_ratio)
+            panic_order["panic_ratio_threshold"] = decimal_to_plain(panic_threshold)
+            panic_reversal = None
+            # The reversal price depends on the IOC fill avgPx, so these two
+            # exchange actions must be submitted sequentially.
+            pair_submitted = False
+            keep_paired_reversal = False
+            submitted = submit_grid_panic_reduce(exchange, coin, panic_order, now, row, cache)
+            if submitted:
+                panic_reduced = 1
+                row["panic_reduce_at"] = now
+                row["panic_reduce_count"] = int(row.get("panic_reduce_count") or 0) + 1
+                row["panic_reduce_side"] = panic_order.get("side")
+                row["panic_reduce_size"] = panic_order.get("filled_size") or panic_order.get("size")
+                row["panic_reduce_price"] = panic_order.get("price")
+                row["panic_reduce_ratio"] = decimal_to_plain(panic_ratio)
+                row.pop("panic_reduce_error", None)
+                row.pop("panic_reduce_error_at", None)
+                changed = True
+                if pair_submitted and panic_reversal is not None:
+                    if keep_paired_reversal:
+                        levels.append(panic_reversal)
+                    changed = True
                 else:
                     panic_filled_avg_px = decimal_or_none(panic_order.get("filled_avg_px"))
                     panic_reversal_anchor_price = panic_filled_avg_px or current_mid
