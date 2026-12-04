@@ -171,6 +171,7 @@ GRID_LIFECYCLE_PHASE_P4 = "p4"
 GRID_LIFECYCLE_PHASE_P5 = "p5"  # debt restructure (historically P7)
 GRID_LIFECYCLE_PHASE_P6 = "p6"  # partial-debt accumulator (historically P8)
 GRID_LIFECYCLE_PHASE_P7 = "p7"  # withdrawable tail (historically P9)
+GRID_LIFECYCLE_PHASE_P8 = "p8"  # per-coin, per-side active notional cap
 # Retained only for legacy P10 order/intent helper compatibility. The phase is
 # intentionally absent from GRID_LIFECYCLE_PHASES and is never dispatched.
 GRID_LIFECYCLE_PHASE_P10 = "p10"
@@ -183,6 +184,7 @@ GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P5,
     GRID_LIFECYCLE_PHASE_P6,
     GRID_LIFECYCLE_PHASE_P7,
+    GRID_LIFECYCLE_PHASE_P8,
 )
 GRID_P8_REACCUMULATE_STATUS = "p8_reaccumulate"
 GRID_MAX_LEVELS_PER_SIDE = 1024
@@ -8482,6 +8484,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P3,
         GRID_LIFECYCLE_PHASE_P4,
         GRID_LIFECYCLE_PHASE_P5,
+        GRID_LIFECYCLE_PHASE_P8,
     }
     # P0/P4 submit IOC actions from the fresh mid, then fixed-price GTC
     # children without outward ALO search. P2 needs the book only after it has
@@ -8502,6 +8505,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P4,
         GRID_LIFECYCLE_PHASE_P5,
         GRID_LIFECYCLE_PHASE_P7,
+        GRID_LIFECYCLE_PHASE_P8,
     }
     needs_fills = phase in {
         GRID_LIFECYCLE_PHASE_P0,
@@ -8938,6 +8942,149 @@ def lifecycle_cancel_p7_candidate(
         levels.remove(entry)
         levels.append(entry)
     return True
+
+
+def lifecycle_enforce_p8_order_cap(
+    row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
+) -> tuple[int, bool]:
+    """Trim at most one farthest non-reduce-only order per side above the account cap."""
+    current_mid = decimal_or_none(ctx.get("current_mid")) or Decimal("0")
+    withdrawable = decimal_or_none(ctx.get("withdrawable"))
+    if current_mid <= 0 or withdrawable is None:
+        return 0, False
+    side_cap = max(Decimal("100"), withdrawable * Decimal("100"))
+
+    levels = row.setdefault("levels", [])
+    attempted_sides = cache.setdefault("lifecycle_p8_attempted_sides", set())
+    cancelled_count = 0
+    changed = False
+    coin = str(ctx["coin"])
+    account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
+
+    for side, is_buy in (("buy", True), ("sell", False)):
+        claim_key = (*account_key, coin, side)
+        if claim_key in attempted_sides:
+            continue
+        candidates: list[tuple[Decimal, int, dict[str, Any]]] = []
+        side_notional = Decimal("0")
+        for order in ctx.get("open_orders") or []:
+            if not isinstance(order, dict):
+                continue
+            if not fill_matches_coin(str(order.get("coin") or ""), coin):
+                continue
+            if bool(order.get("reduceOnly")):
+                continue
+            order_side = str(order.get("side") or "").strip().lower()
+            if order_side not in ({"b", "buy"} if is_buy else {"a", "sell"}):
+                continue
+            price = decimal_or_none(order.get("limitPx", order.get("price")))
+            size = decimal_or_none(order.get("sz", order.get("size")))
+            try:
+                oid = int(order.get("oid"))
+            except (TypeError, ValueError):
+                continue
+            if price is None or size is None or price <= 0 or size <= 0:
+                continue
+            side_notional += price * size
+            candidates.append((abs(price - current_mid), oid, order))
+
+        if side_notional <= side_cap or not candidates:
+            continue
+        # Claim before the API call so duplicate rows cannot exceed the
+        # one-cancel-per-coin-and-side quota in this worker round.
+        attempted_sides.add(claim_key)
+        _distance, oid, exchange_order = max(candidates, key=lambda item: (item[0], item[1]))
+        request = {"coin": coin, "oid": oid}
+        try:
+            reserve_grid_exchange_actions(cache)
+            result = ctx["exchange"].bulk_cancel([request])
+        except Exception as exc:
+            audit_grid_action(
+                "grid_p8_order_cap_cancel_error", coin=coin, grid_id=row.get("id"),
+                side=side, oid=oid, side_notional=decimal_to_plain(side_notional),
+                withdrawable=decimal_to_plain(withdrawable),
+                cap=decimal_to_plain(side_cap), error=str(exc),
+            )
+            continue
+        audit_grid_action(
+            "grid_p8_order_cap_cancel", coin=coin, grid_id=row.get("id"),
+            side=side, oid=oid, side_notional=decimal_to_plain(side_notional),
+            withdrawable=decimal_to_plain(withdrawable),
+            cap=decimal_to_plain(side_cap), result=result,
+        )
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            continue
+        cancelled, _errors = successful_cancel_oids(result, [request])
+        if oid not in cancelled:
+            continue
+
+        entry = None
+        for candidate in levels:
+            if (
+                not isinstance(candidate, dict)
+                or str(candidate.get("status") or "") != "active"
+                or candidate.get("oid") is None
+            ):
+                continue
+            try:
+                candidate_oid = int(candidate["oid"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if candidate_oid == oid:
+                entry = candidate
+                break
+        if entry is None:
+            price = decimal_or_none(exchange_order.get("limitPx", exchange_order.get("price")))
+            size = decimal_or_none(exchange_order.get("sz", exchange_order.get("size")))
+            if price is None or size is None or price <= 0 or size <= 0:
+                # Exchange confirmed the cancel, but malformed order details
+                # cannot safely be converted into a restorable P3 obligation.
+                audit_grid_action(
+                    "grid_p8_order_cap_cancel_unrestorable", coin=coin,
+                    grid_id=row.get("id"), oid=oid, side=side,
+                )
+                changed = True
+                cancelled_count += 1
+                continue
+            entry = grid_order_entry(
+                row, coin, ctx["asset"], is_buy, price, False,
+                size=size, gap=decimal_or_none(row.get("gap_rate")), preserve_size=True,
+            )
+            entry.update({
+                "grid_leg": 1,
+                "created_at": int(ctx["now"]),
+                "birth_source": "p8_order_cap",
+                "preserve_fill_size": True,
+                "p8_source_oid": oid,
+                "grid_id": row.get("id"),
+            })
+            levels.append(entry)
+
+        chain_id = economic_chain_id(row, entry)
+        entry["p8_source_oid"] = oid
+        entry["p8_cancelled_at"] = int(ctx["now"])
+        entry["oid"] = None
+        entry["status"] = GRID_CHAIN_DEBT_STATUS
+        entry["chain_debt_at"] = int(ctx["now"])
+        entry["last_error"] = (
+            "P8 cancelled to enforce per-side max(100, withdrawable*100) notional cap; queued for P3"
+        )
+        entry.pop("submitted_at", None)
+        entry.pop("p3_queue_seq", None)
+        lifecycle_assign_p3_queue_tail_seqs([entry], cache, row)
+        if entry in levels:
+            levels.remove(entry)
+            levels.append(entry)
+        audit_grid_action(
+            "grid_p8_order_cap_requeued", coin=coin, grid_id=row.get("id"),
+            economic_chain_id=chain_id, side=side, cancelled_oid=oid,
+            p3_queue_seq=entry.get("p3_queue_seq"),
+            side_notional=decimal_to_plain(side_notional),
+            withdrawable=decimal_to_plain(withdrawable), cap=decimal_to_plain(side_cap),
+        )
+        cancelled_count += 1
+        changed = True
+    return cancelled_count, changed
 
 
 def build_grid_p10_market_order(
@@ -11787,6 +11934,11 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
             ):
                 counters["p7_enqueued"] = int(counters.get("p7_enqueued") or 0) + 1
                 changed = True
+
+    elif phase == GRID_LIFECYCLE_PHASE_P8:
+        count, phase_changed = lifecycle_enforce_p8_order_cap(row, ctx, cache)
+        counters["p8_capped_orders"] = int(counters.get("p8_capped_orders") or 0) + count
+        changed = changed or phase_changed
 
     row["legacy_pause_remaining"] = sum(
         1 for entry in levels if isinstance(entry, dict) and str(entry.get("status") or "") == GRID_LEGACY_PAUSE_STATUS

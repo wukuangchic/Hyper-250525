@@ -1,0 +1,104 @@
+import unittest
+from decimal import Decimal
+from unittest.mock import Mock, patch
+
+import trail_worker as worker
+
+
+class P8OrderCapTests(unittest.TestCase):
+    def setUp(self):
+        self.buy_near = {
+            "side": "buy", "status": "active", "oid": 101, "is_buy": True,
+            "price": "90", "size": "1", "reduce_only": False,
+            "grid_leg": 1, "economic_chain_id": "buy-near",
+        }
+        self.buy_far = {
+            "side": "buy", "status": "active", "oid": 102, "is_buy": True,
+            "price": "80", "size": "1", "reduce_only": False,
+            "grid_leg": 1, "economic_chain_id": "buy-far",
+        }
+        self.sell_near = {
+            "side": "sell", "status": "active", "oid": 201, "is_buy": False,
+            "price": "110", "size": "1", "reduce_only": False,
+            "grid_leg": 1, "economic_chain_id": "sell-near",
+        }
+        self.sell_far = {
+            "side": "sell", "status": "active", "oid": 202, "is_buy": False,
+            "price": "120", "size": "1", "reduce_only": False,
+            "grid_leg": 1, "economic_chain_id": "sell-far",
+        }
+        self.old_debt = {
+            "side": "buy", "status": worker.GRID_CHAIN_DEBT_STATUS,
+            "p3_queue_seq": 5, "size": "0.1",
+        }
+        self.row = {
+            "id": "grid-btc", "type": "grid", "status": "active",
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "gap_rate": "0.01", "sz_decimals": 3,
+            "levels": [self.buy_near, self.buy_far, self.sell_near, self.sell_far, self.old_debt],
+        }
+        self.exchange = Mock()
+        self.exchange.bulk_cancel.return_value = {
+            "status": "ok", "response": {"data": {"statuses": ["success"]}}
+        }
+        self.ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 3}, "exchange": self.exchange,
+            "now": 1000, "current_mid": Decimal("100"),
+            "withdrawable": Decimal("1"),
+            "open_orders": [
+                {"coin": "BTC", "side": "B", "limitPx": "90", "sz": "1", "oid": 101, "reduceOnly": False},
+                {"coin": "BTC", "side": "B", "limitPx": "80", "sz": "1", "oid": 102, "reduceOnly": False},
+                {"coin": "BTC", "side": "A", "limitPx": "110", "sz": "1", "oid": 201, "reduceOnly": False},
+                {"coin": "BTC", "side": "A", "limitPx": "120", "sz": "1", "oid": 202, "reduceOnly": False},
+            ],
+        }
+        self.cache = {"grid_rows": [self.row], "action_limit_headroom": 10}
+
+    def test_cancels_farthest_order_once_per_side_and_queues_at_smallest_seq(self):
+        with patch("trail_worker.audit_grid_action"):
+            count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
+
+        self.assertEqual(count, 2)
+        self.assertTrue(changed)
+        self.assertEqual(
+            [call.args[0] for call in self.exchange.bulk_cancel.call_args_list],
+            [[{"coin": "BTC", "oid": 102}], [{"coin": "BTC", "oid": 202}]],
+        )
+        self.assertEqual(self.buy_far["status"], worker.GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(self.sell_far["status"], worker.GRID_CHAIN_DEBT_STATUS)
+        self.assertIsNone(self.buy_far["oid"])
+        self.assertIsNone(self.sell_far["oid"])
+        self.assertEqual(self.buy_far["p3_queue_seq"], 4)
+        self.assertEqual(self.sell_far["p3_queue_seq"], 3)
+        self.assertEqual(self.buy_far["economic_chain_id"], "buy-far")
+        self.assertEqual(self.sell_far["economic_chain_id"], "sell-far")
+
+    def test_dynamic_cap_uses_maximum_of_100_and_one_hundred_times_withdrawable(self):
+        self.ctx["withdrawable"] = Decimal("3")
+        self.ctx["open_orders"] = [
+            {"coin": "BTC", "side": "B", "limitPx": "100", "sz": "2.5", "oid": 101, "reduceOnly": False},
+            {"coin": "BTC", "side": "A", "limitPx": "100", "sz": "2.5", "oid": 201, "reduceOnly": False},
+        ]
+
+        with patch("trail_worker.audit_grid_action"):
+            count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
+
+        self.assertEqual(Decimal("300"), max(Decimal("100"), self.ctx["withdrawable"] * Decimal("100")))
+        self.assertEqual((0, False), (count, changed))
+        self.exchange.bulk_cancel.assert_not_called()
+
+    def test_reduce_only_orders_do_not_count_toward_cap(self):
+        self.ctx["open_orders"] = [
+            {"coin": "BTC", "side": "B", "limitPx": "500", "sz": "1", "oid": 301, "reduceOnly": True},
+        ]
+
+        with patch("trail_worker.audit_grid_action"):
+            count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
+
+        self.assertEqual((0, False), (count, changed))
+        self.exchange.bulk_cancel.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

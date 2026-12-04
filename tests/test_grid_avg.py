@@ -2767,6 +2767,8 @@ class GridAvgTests(unittest.TestCase):
                 ("BTC", "p6"),
                 ("ETH", "p7"),
                 ("BTC", "p7"),
+                ("ETH", "p8"),
+                ("BTC", "p8"),
             ],
         )
         save_server_batch.assert_called_once()
@@ -3758,9 +3760,9 @@ class GridAvgTests(unittest.TestCase):
         first_p5 = next(item for item in seen if item[0] == "p5")
         first_p6 = next(item for item in seen if item[0] == "p6")
         self.assertEqual(first_p5[:3], ("p5", None, {"shared": True}))
-        self.assertEqual(first_p6[:3], ("p6", None, {"shared": True}))
-        self.assertEqual(seen[-1][:3], ("p10", None, None))
-        self.assertEqual(info.clear_calls, 10)
+        self.assertEqual(first_p6[:3], ("p6", None, None))
+        self.assertEqual(seen[-1][:3], ("p8", None, None))
+        self.assertEqual(info.clear_calls, 9)
 
     def test_lifecycle_context_fetches_only_phase_required_data_and_keeps_asset_metadata(self) -> None:
         class FakeInfo:
@@ -3836,24 +3838,24 @@ class GridAvgTests(unittest.TestCase):
             cache["grid_action_phase"] = "p5"
             lifecycle_context(row, cache)
             self.assertEqual(info.calls["meta"], 1)
-            self.assertEqual(info.calls["mids"], 1)
+            self.assertEqual(info.calls["mids"], 2)
             self.assertEqual(info.calls["book"], 0)
             self.assertEqual(info.calls["state"], 1)
-            self.assertEqual(info.calls["spot"], 2)
+            self.assertEqual(info.calls["spot"], 3)
             self.assertEqual(info.calls["open"], 1)
-            self.assertEqual(info.calls["fills"], 2)
+            self.assertEqual(info.calls["fills"], 1)
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
             cache["grid_action_phase"] = "p2"
             lifecycle_context(row, cache)
             self.assertEqual(info.calls["meta"], 1)
-            self.assertEqual(info.calls["mids"], 2)
+            self.assertEqual(info.calls["mids"], 3)
             self.assertEqual(info.calls["book"], 0)
             self.assertEqual(info.calls["state"], 2)
-            self.assertEqual(info.calls["spot"], 3)
+            self.assertEqual(info.calls["spot"], 4)
             self.assertEqual(info.calls["open"], 1)
-            self.assertEqual(info.calls["fills"], 3)
+            self.assertEqual(info.calls["fills"], 2)
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
@@ -3861,7 +3863,7 @@ class GridAvgTests(unittest.TestCase):
             lifecycle_context(row, cache)
             self.assertEqual(info.calls["book"], 0)
             self.assertEqual(info.calls["state"], 3)
-            self.assertEqual(info.calls["spot"], 3)
+            self.assertEqual(info.calls["spot"], 4)
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
@@ -3869,7 +3871,18 @@ class GridAvgTests(unittest.TestCase):
             lifecycle_context(row, cache)
             self.assertEqual(info.calls["book"], 1)
             self.assertEqual(info.calls["state"], 4)
-            self.assertEqual(info.calls["spot"], 4)
+            self.assertEqual(info.calls["spot"], 5)
+
+            for name in ("mids", "books", "user_states", "spot_user_states", "fills", "open_orders"):
+                cache.pop(name, None)
+            cache["grid_action_phase"] = "p8"
+            lifecycle_context(row, cache)
+            self.assertEqual(info.calls["mids"], 6)
+            self.assertEqual(info.calls["book"], 1)
+            self.assertEqual(info.calls["state"], 4)
+            self.assertEqual(info.calls["spot"], 6)
+            self.assertEqual(info.calls["open"], 2)
+            self.assertEqual(info.calls["fills"], 2)
 
     def test_limit_chase_p3_waits_every_ten_seconds_for_market_and_replacement_capacity(self) -> None:
         class FakeInfo:
