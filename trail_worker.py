@@ -5175,6 +5175,8 @@ def submit_grid_panic_reduce(
         side=order.get("side"),
         price=order.get("price"),
         size=order.get("size"),
+        panic_ratio=order.get("panic_ratio"),
+        panic_ratio_threshold=order.get("panic_ratio_threshold"),
         reduce_only=True,
         economic_chain_id=(
             order.get("economic_chain_id")
@@ -5352,8 +5354,11 @@ def submit_grid_panic_pair(
         "panic_pair_submit",
         coin=coin,
         panic_price=panic_order.get("price"),
+        panic_side=panic_order.get("side"),
         reversal_price=reversal_order.get("price"),
         size=panic_order.get("size"),
+        panic_ratio=panic_order.get("panic_ratio"),
+        panic_ratio_threshold=panic_order.get("panic_ratio_threshold"),
         result=result,
     )
     log_event("grid_panic_pair_orders", {"coin": coin, "requests": requests, "result": result})
