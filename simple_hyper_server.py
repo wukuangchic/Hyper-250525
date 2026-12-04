@@ -1547,6 +1547,7 @@ INDEX_HTML = r"""<!doctype html>
     button:disabled { opacity:.55; }
     .panel { margin:12px 0; padding:14px; border:1px solid var(--line); border-radius:9px; background:var(--panel); }
     h2 { margin:0 0 10px; font-size:16px; }
+    .queue-count { display:inline-block; margin-left:8px; padding:2px 8px; border-radius:999px; background:#e8e2d8; color:var(--muted); font-size:12px; font-weight:700; vertical-align:1px; }
     .empty { color:var(--muted); }
     .panels { display:flex; flex-direction:column; gap:12px; }
     .panel { margin:0; min-width:0; }
@@ -1579,7 +1580,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
-      <section class="panel"><h2>P3 View</h2><div id="p3" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div></section>
     </div>
   </main>
@@ -1610,6 +1611,7 @@ INDEX_HTML = r"""<!doctype html>
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
+        $("p3-count").textContent = "队列数：暂不可用";
       } finally {
         button.disabled = false;
       }
@@ -1702,13 +1704,14 @@ INDEX_HTML = r"""<!doctype html>
     }
     function renderP3(rows) {
       const mount = $("p3");
+      $("p3-count").textContent = `队列数：${rows.length}`;
       mount.replaceChildren();
       mount.classList.toggle("empty", !rows.length);
       if (!rows.length) {
         mount.textContent = "P3 队列为空。";
         return;
       }
-      const columns = [["seq", "seq"], ["coin", "币种"], ["side", "方向"], ["leg", "leg"], ["iteration", "iter"], ["source", "来源"], ["status", "状态"], ["price", "价格"], ["size", "数量"], ["value", "价值"], ["economic_chain_id", "经济链"], ["chainPnl", "链盈亏"], ["updated", "更新时间"]];
+      const columns = [["seq", "seq"], ["coin", "币种"], ["side", "方向"], ["leg", "leg"], ["iteration", "iter"], ["source", "最近入队原因"], ["status", "状态"], ["price", "价格"], ["size", "数量"], ["value", "价值"], ["economic_chain_id", "经济链"], ["chainPnl", "链盈亏"], ["updated", "更新时间"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       const table = document.createElement("table");

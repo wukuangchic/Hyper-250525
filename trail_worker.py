@@ -728,10 +728,20 @@ def lifecycle_backfill_economic_chain_ids(
     return total, by_status, by_coin
 
 
-def lifecycle_assign_p3_queue_seq(entry: dict[str, Any], cache: dict[str, Any]) -> None:
+def lifecycle_record_p3_queue_reason(entry: dict[str, Any], reason: str | None) -> None:
+    """Persist why this item most recently entered or was reprioritized in P3."""
+    reason_text = str(reason or "").strip()
+    if reason_text and str(entry.get("status") or "") in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}:
+        entry["p3_queue_reason"] = reason_text
+
+
+def lifecycle_assign_p3_queue_seq(
+    entry: dict[str, Any], cache: dict[str, Any], *, reason: str | None = None
+) -> None:
     """Assign one worker-global sequence to newly created P3 debt."""
     if str(entry.get("status") or "") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}:
         return
+    lifecycle_record_p3_queue_reason(entry, reason)
     try:
         int(entry["p3_queue_seq"])
         return
@@ -755,6 +765,8 @@ def lifecycle_assign_p3_queue_tail_seqs(
     entries: list[dict[str, Any]],
     cache: dict[str, Any],
     fallback_row: dict[str, Any] | None = None,
+    *,
+    reason: str | None = None,
 ) -> None:
     """Place a group of new P3 debts below the current global queue tail."""
     rows = list(cache.get("grid_rows") or [])
@@ -781,6 +793,7 @@ def lifecycle_assign_p3_queue_tail_seqs(
     for entry in entries:
         if str(entry.get("status") or "") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}:
             continue
+        lifecycle_record_p3_queue_reason(entry, reason)
         entry["p3_queue_seq"] = next_seq
         next_seq -= 1
 
@@ -790,17 +803,19 @@ def lifecycle_assign_p3_queue_seq_by_position(
     cache: dict[str, Any],
     position_size: Decimal,
     fallback_row: dict[str, Any] | None = None,
+    *,
+    reason: str | None = None,
 ) -> None:
     """Put add-to-position P1/P2 debt at the queue tail; prioritize reductions."""
     side = str(entry.get("side") or "")
     if side not in {"buy", "sell"}:
-        lifecycle_assign_p3_queue_seq(entry, cache)
+        lifecycle_assign_p3_queue_seq(entry, cache, reason=reason)
         return
     is_buy = bool(entry.get("is_buy")) if entry.get("is_buy") is not None else side == "buy"
     if position_size != 0 and grid_order_would_add_risk(position_size, is_buy):
-        lifecycle_assign_p3_queue_tail_seqs([entry], cache, fallback_row)
+        lifecycle_assign_p3_queue_tail_seqs([entry], cache, fallback_row, reason=reason)
     else:
-        lifecycle_assign_p3_queue_seq(entry, cache)
+        lifecycle_assign_p3_queue_seq(entry, cache, reason=reason)
 
 
 def lifecycle_p3_failure_is_unknown(entry: dict[str, Any]) -> bool:
@@ -1021,7 +1036,9 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
             ]
             restored = lifecycle_p7_source_snapshot(source)
             restored.pop("p3_queue_seq", None)
-            lifecycle_assign_p3_queue_tail_seqs([restored], cache, row)
+            lifecycle_assign_p3_queue_tail_seqs(
+                [restored], cache, row, reason="P5 双边重组仅撤销一侧，原单恢复"
+            )
             levels.append(restored)
         row.pop("p7_restructure_intent", None)
         return True, 1
@@ -1043,7 +1060,9 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
                 restored = lifecycle_p7_source_snapshot(source)
                 restored.pop("p3_queue_seq", None)
                 restored_sources.append(restored)
-        lifecycle_assign_p3_queue_tail_seqs(restored_sources, cache, row)
+        lifecycle_assign_p3_queue_tail_seqs(
+            restored_sources, cache, row, reason="P5 重组未完成，原挂单恢复"
+        )
         levels.extend(restored_sources)
 
     buy_price = decimal_or_none(buy_source.get("price")) if isinstance(buy_source, dict) else None
@@ -1098,7 +1117,8 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
         order["status"] = GRID_CHAIN_DEBT_STATUS
         order["chain_debt_at"] = ctx["now"]
     lifecycle_assign_p3_queue_tail_seqs(
-        [order for order, _source in new_orders], cache, row
+        [order for order, _source in new_orders], cache, row,
+        reason="P5 重新排列后等待恢复挂单",
     )
     for order, _source in new_orders:
         levels.append(order)
@@ -1938,6 +1958,7 @@ def lifecycle_p4_zero_target_reduce(
         old_seq = debt.get("p3_queue_seq")
         new_seq = lifecycle_p4_p3_max_seq(cache, row) + 1
         debt["p3_queue_seq"] = new_seq
+        lifecycle_record_p3_queue_reason(debt, "P4 将最近的零目标减仓债务提到队首")
         cache["lifecycle_p3_next_seq"] = new_seq + 1
         changed = True
         if not bool(debt.get("reduce_only")):
@@ -2018,6 +2039,7 @@ def lifecycle_p4_zero_target_reduce(
         "p4_projected_position_value": decimal_to_plain(projected_value),
         "grid_id": row.get("id"),
     })
+    lifecycle_record_p3_queue_reason(order, "P4 检测到零目标仓位偏差并新建减仓单")
     seq = lifecycle_p4_p3_max_seq(cache, row) + 1
     order["p3_queue_seq"] = seq
     cache["lifecycle_p3_next_seq"] = seq + 1
@@ -8100,10 +8122,12 @@ def lifecycle_mark_deferred_or_discarded(
             order["status"] = GRID_MARGIN_STATUS
             order["margin_at"] = now
             order.pop("chain_debt_at", None)
+            lifecycle_record_p3_queue_reason(order, f"恢复下单遇到保证金不足：{error_text}")
             return GRID_MARGIN_STATUS
         order["status"] = GRID_CHAIN_DEBT_STATUS
         order["chain_debt_at"] = now
         order.pop("margin_at", None)
+        lifecycle_record_p3_queue_reason(order, f"恢复下单未成功：{error_text}")
         return GRID_CHAIN_DEBT_STATUS
     order["status"] = "discarded"
     order["discarded_at"] = now
@@ -8198,7 +8222,9 @@ def lifecycle_submit_order(
                 order.pop("p3_queue_seq", None)
                 return GRID_P8_REACCUMULATE_STATUS
         result = lifecycle_mark_deferred_or_discarded(order, now, error_text)
-        lifecycle_assign_p3_queue_seq(order, cache)
+        lifecycle_assign_p3_queue_seq(
+            order, cache, reason=f"P3 恢复下单未成功：{error_text}"
+        )
         return result
 
     order.pop("replace_never_cancel", None)
@@ -8325,7 +8351,9 @@ def lifecycle_submit_order(
             order.setdefault("chain_debt_at", now)
             order.pop("margin_at", None)
             order["last_error"] = "minimum order value not met; preserved leg-0 size; deferred locally"
-            lifecycle_assign_p3_queue_seq(order, cache)
+            lifecycle_assign_p3_queue_seq(
+                order, cache, reason="P3 恢复单低于交易所最小金额，保留到后续重试"
+            )
             return GRID_MIN_NOTIONAL_DEFERRED_RESULT
         order.pop("minimum_notional_deferred_signature", None)
         p3_p9_projection = None
@@ -8730,7 +8758,10 @@ def lifecycle_cancel_terminal_entry(
     entry.pop("pending_cancel_reason", None)
     entry.pop("terminal_cancel_attempted_at", None)
     entry.pop("p3_queue_seq", None)
-    lifecycle_assign_p3_queue_seq_by_position(entry, cache, position_size, row)
+    lifecycle_assign_p3_queue_seq_by_position(
+        entry, cache, position_size, row,
+        reason="P1 撤单释放保证金，原单排队恢复",
+    )
     audit_grid_action(
         "grid_p1_terminal_cancel_requeued",
         coin=coin,
@@ -8936,7 +8967,9 @@ def lifecycle_cancel_p7_candidate(
     entry["chain_debt_at"] = now
     entry.pop("submitted_at", None)
     entry.pop("p3_queue_seq", None)
-    lifecycle_assign_p3_queue_tail_seqs([entry], cache, row)
+    lifecycle_assign_p3_queue_tail_seqs(
+        [entry], cache, row, reason="P7 释放远端挂单保证金后排队恢复"
+    )
     levels = row.get("levels")
     if isinstance(levels, list) and entry in levels:
         levels.remove(entry)
@@ -9071,7 +9104,9 @@ def lifecycle_enforce_p8_order_cap(
         )
         entry.pop("submitted_at", None)
         entry.pop("p3_queue_seq", None)
-        lifecycle_assign_p3_queue_tail_seqs([entry], cache, row)
+        lifecycle_assign_p3_queue_tail_seqs(
+            [entry], cache, row, reason="P8 单边非减仓挂单金额超限，撤单后排队恢复"
+        )
         if entry in levels:
             levels.remove(entry)
             levels.append(entry)
@@ -9475,7 +9510,9 @@ def lifecycle_restore_p10_source(
     source["p10_source_oid"] = intent.get("source_oid")
     source.pop("submitted_at", None)
     source.pop("p3_queue_seq", None)
-    lifecycle_assign_p3_queue_seq(source, cache)
+    lifecycle_assign_p3_queue_seq(
+        source, cache, reason=f"历史 P10 恢复：{reason}"
+    )
     levels = row.get("levels")
     if isinstance(levels, list) and source in levels:
         levels.remove(source)
@@ -9658,7 +9695,9 @@ def lifecycle_materialize_p10_fill(
     child["status"] = GRID_CHAIN_DEBT_STATUS
     child["oid"] = None
     child["chain_debt_at"] = ctx["now"]
-    lifecycle_assign_p3_queue_seq(child, cache)
+    lifecycle_assign_p3_queue_seq(
+        child, cache, reason="历史 P10 市价成交后等待反向 replacement"
+    )
     levels.append(child)
     lifecycle_remove_p10_intent(row, source, cache)
 
@@ -10737,7 +10776,9 @@ def lifecycle_process_p8(
                     "chain_debt_at": now,
                 }
             )
-            lifecycle_assign_p3_queue_tail_seqs([order], cache, row)
+            lifecycle_assign_p3_queue_tail_seqs(
+                [order], cache, row, reason="P8 累积的最小金额余量达到恢复门槛"
+            )
             levels.append(order)
             promoted += 1
         if remainder_size > 0:
@@ -11011,7 +11052,8 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
                 entry["p10_restore"] = True
                 entry.pop("p3_queue_seq", None)
                 lifecycle_assign_p3_queue_seq_by_position(
-                    entry, cache, ctx["position_size"], row
+                    entry, cache, ctx["position_size"], row,
+                    reason="受保护反向单意外撤单，保留经济链等待恢复",
                 )
                 levels.remove(entry)
                 levels.append(entry)
@@ -11035,7 +11077,8 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
             # same lifecycle leg, not a new economic birth.
             entry.pop("p3_queue_seq", None)
             lifecycle_assign_p3_queue_seq_by_position(
-                entry, cache, ctx["position_size"], row
+                entry, cache, ctx["position_size"], row,
+                reason="P5 重整撤单后将原链单排队恢复",
             )
             levels.remove(entry)
             levels.append(entry)
@@ -11422,7 +11465,10 @@ def lifecycle_materialize_birth_intent(
         birth["grid_id"] = row.get("id")
         birth["preserve_fill_size"] = True
         birth["status"] = GRID_CHAIN_DEBT_STATUS
-        lifecycle_assign_p3_queue_seq(birth, cache)
+        lifecycle_assign_p3_queue_seq(
+            birth, cache,
+            reason=("P0 市价减仓后建立反向单" if source == "panic" else "P4 市价操作后建立 replacement 单"),
+        )
         levels.append(birth)
         appended.append(birth)
     intent["status"] = "materializing_branches"
