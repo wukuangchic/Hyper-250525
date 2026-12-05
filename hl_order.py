@@ -2565,7 +2565,17 @@ def query_console_view(args: argparse.Namespace) -> None:
             order.pop("size_raw", None)
             order.pop("oid", None)
         orders_by_coin_view.append(
-            {"coin": coin, "mid_price": group.get("mid_price", "n/a"), "orders": orders}
+            {
+                "coin": coin,
+                "mid_price": group.get("mid_price", "n/a"),
+                "orders": orders,
+                "has_position": group.get("has_position", False),
+                "direction": group.get("direction", "flat"),
+                "direction_label": group.get("direction_label", "空仓"),
+                "position_value": group.get("position_value", "n/a"),
+                "base_reduce_spread": group.get("base_reduce_spread", "n/a"),
+                "dynamic_add_spread": group.get("dynamic_add_spread", "n/a"),
+            }
         )
     queue_rows = format_p3_queue_rows(
         batch_rows, args.network, account, chain_profits=load_economic_chain_profit_map()
