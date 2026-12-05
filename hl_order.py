@@ -2350,6 +2350,69 @@ def query_console_view(args: argparse.Namespace) -> None:
         gap_rate = decimal_or_none(row.get("gap_rate"))
         if coin_key and gap_rate is not None and gap_rate > 0:
             saved_gap_by_coin[coin_key] = gap_rate
+
+    def base_gap_rate_for_coin(coin: str, dex: str, current_mid: Any) -> Decimal | None:
+        key = coin.casefold()
+        gap_rate = saved_gap_by_coin.get(key)
+        mid = decimal_or_none(current_mid)
+        if gap_rate is not None or mid is None or mid <= 0:
+            return gap_rate
+        try:
+            resolved_coin, asset = resolve_perp_asset(info, coin)
+            gap_rate = resolve_grid_spacing(
+                argparse.Namespace(gap=None), info, account, asset, dex, mid
+            )
+            saved_gap_by_coin[resolved_coin.casefold()] = gap_rate
+            return gap_rate
+        except Exception as exc:
+            log_event(
+                "console_p2_gap_error",
+                {"coin": coin, "type": type(exc).__name__, "message": str(exc)},
+            )
+            return None
+
+    def set_coin_overview(
+        group: dict[str, Any],
+        coin: str,
+        dex: str,
+        current_mid: Any,
+        position_size: Decimal,
+        position_value: Decimal | None,
+    ) -> None:
+        mid = decimal_or_none(current_mid)
+        position_value_abs = abs(position_value) if position_value is not None else None
+        if position_value_abs is None and position_size != 0 and mid is not None:
+            position_value_abs = abs(position_size * mid)
+        if position_value_abs is None:
+            position_value_abs = Decimal("0") if position_size == 0 else None
+
+        if position_size > 0:
+            direction, direction_label = "long", "做多"
+        elif position_size < 0:
+            direction, direction_label = "short", "做空"
+        else:
+            direction, direction_label = "flat", "空仓"
+
+        base_gap = base_gap_rate_for_coin(coin, dex, mid)
+        dynamic_add_gap = base_gap
+        if base_gap is not None and position_value_abs is not None and position_value_abs > Decimal("10"):
+            dynamic_add_gap = base_gap * Decimal(str(math.log(float(position_value_abs))))
+
+        group.update(
+            {
+                "has_position": position_size != 0,
+                "direction": direction,
+                "direction_label": direction_label,
+                "position_value": (
+                    f"{format_optional_decimal(position_value_abs)} USDC"
+                    if position_value_abs is not None
+                    else "n/a"
+                ),
+                "base_reduce_spread": format_rate_percent(base_gap),
+                "dynamic_add_spread": format_rate_percent(dynamic_add_gap),
+            }
+        )
+
     withdrawable = spot_usdc_withdrawable(info.spot_user_state(account))
     raw_deficit = user_action_rate_limit_metrics(info, account).get("deficit", "-")
     for dex in all_dex_names(info):
@@ -2376,6 +2439,8 @@ def query_console_view(args: argparse.Namespace) -> None:
                 coin,
                 {"mid_price": format_optional_decimal(mid_value), "orders": []},
             )
+            if "direction" not in group:
+                set_coin_overview(group, coin, dex, mid_value, Decimal("0"), Decimal("0"))
             if group.get("mid_price") in {None, "n/a"} and mid_value is not None:
                 group["mid_price"] = format_optional_decimal(mid_value)
             group["orders"].append(
@@ -2431,19 +2496,14 @@ def query_console_view(args: argparse.Namespace) -> None:
             elif position_value is not None:
                 position_value = abs(position_value)
 
-            gap_rate = saved_gap_by_coin.get(coin.casefold())
-            if gap_rate is None and current_mid is not None and current_mid > 0:
-                try:
-                    resolved_coin, asset = resolve_perp_asset(info, coin)
-                    gap_rate = resolve_grid_spacing(
-                        argparse.Namespace(gap=None), info, account, asset, dex, current_mid
-                    )
-                    saved_gap_by_coin[resolved_coin.casefold()] = gap_rate
-                except Exception as exc:
-                    log_event(
-                        "console_p4_gap_error",
-                        {"coin": coin, "type": type(exc).__name__, "message": str(exc)},
-                    )
+            group = orders_by_coin.setdefault(
+                coin,
+                {"mid_price": format_optional_decimal(current_mid), "orders": []},
+            )
+            if current_mid is not None:
+                group["mid_price"] = format_optional_decimal(current_mid)
+            set_coin_overview(group, coin, dex, current_mid, size, position_value)
+            gap_rate = base_gap_rate_for_coin(coin, dex, current_mid)
 
             add_order_value = Decimal("0")
             reduce_order_value = Decimal("0")

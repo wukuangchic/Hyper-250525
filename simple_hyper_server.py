@@ -1554,6 +1554,7 @@ INDEX_HTML = r"""<!doctype html>
     .panel { margin:0; min-width:0; }
     .coin-group { margin:12px 0 18px; }
     .coin-group h3 { margin:0 0 6px; font-size:14px; }
+    .coin-overview { margin:0 0 8px; }
     .table-wrap { overflow:auto; }
     table { width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }
     th, td { padding:7px 8px; border-bottom:1px solid var(--line); text-align:left; }
@@ -1687,19 +1688,32 @@ INDEX_HTML = r"""<!doctype html>
     function renderOrders(groups) {
       const mount = $("active-orders");
       mount.replaceChildren();
-      const groupsWithOrders = groups.filter(group => group.orders && group.orders.length);
-      mount.classList.toggle("empty", !groupsWithOrders.length);
-      if (!groupsWithOrders.length) {
+      const visibleGroups = groups.filter(group => (group.orders && group.orders.length) || group.has_position);
+      mount.classList.toggle("empty", !visibleGroups.length);
+      if (!visibleGroups.length) {
         mount.textContent = "当前没有活跃委托。";
         return;
       }
       const columns = [["size", "数量"], ["value", "订单价值"], ["price", "价格"], ["reduce_only", "reduce-only"]];
-      for (const group of groupsWithOrders) {
+      const overviewColumns = [["direction_label", "方向"], ["position_value", "当前持仓价值"], ["base_reduce_spread", "基础减仓价差"], ["dynamic_add_spread", "动态加仓价差"]];
+      for (const group of visibleGroups) {
         const section = document.createElement("section");
         section.className = "coin-group";
         const title = document.createElement("h3");
         title.textContent = `${group.coin} (${group.orders.length}) · 中间价 ${group.mid_price ?? "n/a"}`;
         section.appendChild(title);
+        const overview = document.createElement("div");
+        overview.className = "table-wrap coin-overview";
+        overview.appendChild(makeTable(overviewColumns, [group], "direction"));
+        section.appendChild(overview);
+        if (!group.orders.length) {
+          const emptyOrders = document.createElement("div");
+          emptyOrders.className = "empty";
+          emptyOrders.textContent = "当前没有活跃委托。";
+          section.appendChild(emptyOrders);
+          mount.appendChild(section);
+          continue;
+        }
         const wrap = document.createElement("div");
         wrap.className = "table-wrap";
         wrap.appendChild(makeTable(columns, group.orders, "direction", (cell, key, item) => {
