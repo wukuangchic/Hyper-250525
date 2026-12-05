@@ -1583,7 +1583,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
-      <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P4 新出生单记录</h3><div id="p4-births" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -1607,10 +1607,11 @@ INDEX_HTML = r"""<!doctype html>
         renderOrders(data.active_orders_by_coin || []);
         renderP3(data.p3_queue || []);
         renderP4(data.p4_view || []);
+        renderP4Births(data.p4_births || []);
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4"]) {
+        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1780,6 +1781,29 @@ INDEX_HTML = r"""<!doctype html>
         ["active_add_value", "活跃增仓挂单价值"],
         ["active_reduce_value", "活跃减仓挂单价值"],
         ["net_value", "合计差值"],
+      ];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mount.appendChild(wrap);
+    }
+    function renderP4Births(rows) {
+      const mount = $("p4-births");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "暂无 P4 新出生单记录。";
+        return;
+      }
+      const columns = [
+        ["time", "时间"],
+        ["coin", "币种"],
+        ["side", "方向"],
+        ["price", "价格"],
+        ["size", "数量"],
+        ["p3_queue_seq", "P3 seq"],
+        ["economic_chain_id", "经济链"],
+        ["status", "状态"],
       ];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
@@ -2363,6 +2387,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "active_orders_by_coin": view_data.get("active_orders_by_coin", []),
                     "p3_queue": view_data.get("p3_queue", []),
                     "p4_view": view_data.get("p4_view", []),
+                    "p4_births": view_data.get("p4_births", []),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }
             )

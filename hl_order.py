@@ -2323,6 +2323,61 @@ def load_recent_p0_triggers(limit: int = 10) -> list[dict[str, str]]:
     return rows
 
 
+def load_recent_p4_births(limit: int = 10) -> list[dict[str, str]]:
+    """Read the latest P4-created reduction orders from the worker action audit."""
+    audit_files = sorted(TRAIL_ACTION_AUDIT_PATH.parent.glob("trail-action-audit.jsonl*"))
+    events: list[dict[str, Any]] = []
+    for path in audit_files:
+        try:
+            opener = gzip.open if path.name.endswith(".gz") else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if event.get("action") != "grid_p4_zero_target_reduction_enqueued":
+                        continue
+                    try:
+                        event["_ts"] = int(event.get("ts"))
+                    except (TypeError, ValueError):
+                        continue
+                    events.append(event)
+        except (OSError, EOFError):
+            continue
+
+    rows: list[dict[str, str]] = []
+    for event in sorted(events, key=lambda item: item["_ts"], reverse=True)[:max(0, int(limit))]:
+        side = str(event.get("side") or "").strip().lower()
+        if side in {"b", "buy"}:
+            direction = "short"
+            side_label = "做空减仓 · 买"
+        elif side in {"a", "sell"}:
+            direction = "long"
+            side_label = "做多减仓 · 卖"
+        else:
+            direction = ""
+            side_label = "-"
+        try:
+            timestamp = datetime.fromtimestamp(event["_ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            timestamp = "-"
+        rows.append(
+            {
+                "time": timestamp,
+                "coin": str(event.get("coin") or "-"),
+                "direction": direction,
+                "side": side_label,
+                "price": format_optional_decimal(event.get("price")),
+                "size": format_optional_quantity(event.get("size")),
+                "p3_queue_seq": str(event.get("p3_queue_seq") or "-"),
+                "economic_chain_id": str(event.get("economic_chain_id") or "-"),
+                "status": "已新建并进入 P3",
+            }
+        )
+    return rows
+
+
 def query_console_view(args: argparse.Namespace) -> None:
     info, _exchange, account, _signer, _role = build_clients(
         args.network, args.timeout, "", need_exchange=False
@@ -2638,6 +2693,7 @@ def query_console_view(args: argparse.Namespace) -> None:
                 "positions": positions,
                 "p0_triggers": load_recent_p0_triggers(10),
                 "p4_view": p4_view,
+                "p4_births": load_recent_p4_births(10),
                 "withdrawable": format_optional_decimal(withdrawable),
                 "raw_deficit": raw_deficit,
                 "active_orders_by_coin": orders_by_coin_view,
