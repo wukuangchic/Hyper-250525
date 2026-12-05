@@ -1695,7 +1695,7 @@ INDEX_HTML = r"""<!doctype html>
         return;
       }
       const columns = [["size", "数量"], ["value", "订单价值"], ["price", "价格"], ["reduce_only", "reduce-only"]];
-      const overviewColumns = [["direction_label", "方向"], ["position_value", "当前持仓价值"], ["base_reduce_spread", "基础减仓价差"], ["dynamic_add_spread", "动态加仓价差"]];
+      const overviewColumns = [["direction_label", "方向"], ["position_value", "当前持仓价值"], ["base_reduce_spread", "基础减仓价差（绝对价差）"], ["dynamic_add_spread", "动态加仓价差（绝对价差）"]];
       for (const group of visibleGroups) {
         const section = document.createElement("section");
         section.className = "coin-group";

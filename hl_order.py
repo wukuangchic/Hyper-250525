@@ -741,6 +741,19 @@ def format_rate_percent(value: Any, decimals: int = 4) -> str:
     return f"{percent}%"
 
 
+def format_absolute_price_gap(value: Any, significant_digits: int = 6) -> str:
+    decimal = decimal_or_none(value)
+    if decimal is None:
+        return "n/a"
+    if decimal == 0:
+        return "0"
+    decimal_places = max(0, significant_digits - decimal.adjusted() - 1)
+    quant = Decimal(1).scaleb(-decimal_places)
+    rounded = decimal.quantize(quant, rounding=ROUND_HALF_UP)
+    display = f"{rounded:,.{decimal_places}f}"
+    return display.rstrip("0").rstrip(".") if "." in display else display
+
+
 def order_plan_request(plan: dict[str, Any]) -> dict[str, Any]:
     return {
         "coin": plan["coin"],
@@ -2398,6 +2411,13 @@ def query_console_view(args: argparse.Namespace) -> None:
         if base_gap is not None and position_value_abs is not None and position_value_abs > Decimal("10"):
             dynamic_add_gap = base_gap * Decimal(str(math.log(float(position_value_abs))))
 
+        base_gap_price = mid * base_gap if mid is not None and base_gap is not None else None
+        dynamic_add_gap_price = (
+            mid * dynamic_add_gap
+            if mid is not None and dynamic_add_gap is not None
+            else None
+        )
+
         group.update(
             {
                 "has_position": position_size != 0,
@@ -2408,8 +2428,8 @@ def query_console_view(args: argparse.Namespace) -> None:
                     if position_value_abs is not None
                     else "n/a"
                 ),
-                "base_reduce_spread": format_rate_percent(base_gap),
-                "dynamic_add_spread": format_rate_percent(dynamic_add_gap),
+                "base_reduce_spread": format_absolute_price_gap(base_gap_price),
+                "dynamic_add_spread": format_absolute_price_gap(dynamic_add_gap_price),
             }
         )
 
