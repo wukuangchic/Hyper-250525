@@ -1949,7 +1949,7 @@ def lifecycle_zero_target_available_size(
     return max(Decimal("0"), abs(position_size) - reserved_size)
 
 
-GRID_GAP_FORMULA_VERSION = 3
+GRID_GAP_FORMULA_VERSION = 4
 
 
 def fixed_grid_gap_fields(
@@ -2071,7 +2071,7 @@ def lifecycle_p4_zero_target_reduce(
     sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
     price_offset = current_mid * gap_rate * GRID_P4_ACTIVE_ORDER_GAP_MULTIPLE
     raw_price = current_mid - price_offset if is_buy else current_mid + price_offset
-    price = rounded_perp_price(raw_price, sz_decimals)
+    price = rounded_perp_price_outward(raw_price, sz_decimals, is_buy=is_buy)
     if gap_rate <= 0 or price <= 0:
         if row.get("p4_zero_target_status") != "invalid_gap_or_price":
             row["p4_zero_target_status"] = "invalid_gap_or_price"
@@ -3088,7 +3088,11 @@ def next_outward_grid_price(row: dict[str, Any], asset: dict[str, Any], order: d
         gap = Decimal(str(row["gap_rate"]))
     is_buy = bool(order.get("is_buy"))
     multiplier = Decimal("1") - gap if is_buy else Decimal("1") + gap
-    return rounded_perp_price(price * multiplier, int(row.get("sz_decimals") or asset["szDecimals"]))
+    return rounded_perp_price_outward(
+        price * multiplier,
+        int(row.get("sz_decimals") or asset["szDecimals"]),
+        is_buy=is_buy,
+    )
 
 
 def paused_only_grid_price_blocker(
@@ -3363,7 +3367,7 @@ def replacement_order_from_fill(
     if gap <= 0 or (next_is_buy and gap >= Decimal("1")):
         return None
     multiplier = Decimal("1") - gap if next_is_buy else Decimal("1") + gap
-    next_px = rounded_perp_price(submitted_limit_px * multiplier, sz_decimals)
+    next_px = rounded_perp_price_outward(submitted_limit_px * multiplier, sz_decimals, is_buy=next_is_buy)
     reduce_only = grid_order_should_reduce_only(position_size, next_is_buy, policy)
     order = grid_order_entry(row, coin, asset, next_is_buy, next_px, reduce_only, gap=gap)
     order["replacement_order"] = True
@@ -3392,7 +3396,7 @@ def panic_reversal_order_from_reduce(
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
     panic_gap = gap * GRID_PANIC_REVERSAL_GAP_MULTIPLIER
     multiplier = Decimal("1") - panic_gap if next_is_buy else Decimal("1") + panic_gap
-    next_px = rounded_perp_price(reduce_fill_price * multiplier, sz_decimals)
+    next_px = rounded_perp_price_outward(reduce_fill_price * multiplier, sz_decimals, is_buy=next_is_buy)
     if next_px <= 0:
         return None
     reduce_only = grid_order_should_reduce_only(position_size, next_is_buy, policy)
@@ -3530,7 +3534,7 @@ def limit_chase_replacement_order_from_market(
     chase_gap = gap * GRID_PANIC_REVERSAL_GAP_MULTIPLIER
     multiplier = Decimal("1") - chase_gap if replacement_is_buy else Decimal("1") + chase_gap
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
-    replacement_px = rounded_perp_price(market_fill_price * multiplier, sz_decimals)
+    replacement_px = rounded_perp_price_outward(market_fill_price * multiplier, sz_decimals, is_buy=replacement_is_buy)
     if replacement_px <= 0:
         return None
     order = grid_order_entry(
@@ -4722,7 +4726,7 @@ def next_depth_order(
         raw_next_px = base_px * multiplier
         if raw_next_px <= 0:
             return None
-        next_px = rounded_perp_price(raw_next_px, sz_decimals)
+        next_px = rounded_perp_price_outward(raw_next_px, sz_decimals, is_buy=is_buy)
     if next_px <= 0 or grid_price_would_cross_market(side, next_px, current_mid, best_bid, best_ask):
         return None
     reduce_only = grid_order_should_reduce_only(position_size, is_buy, policy)
@@ -6001,7 +6005,11 @@ def grid_effectively_at_limit(
     gap = Decimal(str(row.get(gap_key) or row["gap_rate"]))
     is_buy = side == "buy"
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
-    price = rounded_perp_price(reference_px * (Decimal("1") - gap if is_buy else Decimal("1") + gap), sz_decimals)
+    price = rounded_perp_price_outward(
+        reference_px * (Decimal("1") - gap if is_buy else Decimal("1") + gap),
+        sz_decimals,
+        is_buy=is_buy,
+    )
     if price <= 0:
         return position_value >= max_position_value
     size_key = "topup_buy_size" if is_buy else "topup_sell_size"
@@ -6055,7 +6063,7 @@ def near_grid_orders_if_stale(
     entries: list[dict[str, Any]] = []
     for gap_multiple in (GRID_NEAR_REGRID_TARGET_GAP_MULTIPLE,):
         multiplier = Decimal("1") - gap * gap_multiple if is_buy else Decimal("1") + gap * gap_multiple
-        target_px = rounded_perp_price(reference_px * multiplier, sz_decimals)
+        target_px = rounded_perp_price_outward(reference_px * multiplier, sz_decimals, is_buy=is_buy)
         if target_px > 0:
             entries.append(grid_order_entry(row, coin, asset, is_buy, target_px, reduce_only))
     return entries
@@ -8172,9 +8180,10 @@ def lifecycle_replacement_from_fill(
     if gap <= 0 or (is_buy and gap >= Decimal("1")):
         return None
     multiplier = Decimal("1") - gap if is_buy else Decimal("1") + gap
-    price = rounded_perp_price(
+    price = rounded_perp_price_outward(
         fill_price * multiplier,
         int(row.get("sz_decimals") or asset["szDecimals"]),
+        is_buy=is_buy,
     )
     if price <= 0:
         return None
@@ -9703,10 +9712,11 @@ def lifecycle_p10_reverse_target_price(
         else Decimal("0")
     )
     if gap_rate > 0:
-        gap_target = rounded_perp_price(
+        gap_target = rounded_perp_price_outward(
             fill_price
             * (Decimal("1") + gap_rate if market_is_buy else Decimal("1") - gap_rate),
             sz_decimals,
+            is_buy=not market_is_buy,
         )
         target_price = (
             max(target_price, gap_target)
@@ -11391,7 +11401,7 @@ def lifecycle_birth_twin_orders(
             )
             if not generated_too_close and not lifecycle_active_price_too_close(row, side, price):
                 return price, spacing_adjustments
-            next_price = rounded_perp_price(price * multiplier, sz_decimals)
+            next_price = rounded_perp_price_outward(price * multiplier, sz_decimals, is_buy=side == "buy")
             if next_price <= 0 or next_price == price:
                 return None
             price = next_price

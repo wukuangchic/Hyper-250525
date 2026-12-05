@@ -90,6 +90,7 @@ from simple_hyper.order_specs import (
     resolve_perp_asset,
     resolve_tpsl_spec,
     rounded_perp_price,
+    rounded_perp_price_outward,
     scale_order_size,
     scale_prices,
     side_code,
@@ -117,7 +118,7 @@ TRAIL_ACTION_AUDIT_PATH = RUNTIME_DIR / "logs" / "trail-action-audit.jsonl"
 ECONOMIC_LEDGER_DB_PATH = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
 SYMMETRIC_SIDE_ALIASES = {"both"}
 GRID_SIDE_ALIASES = {"grid"}
-DEFAULT_GRID_GAP_LABEL = ["auto-minTick", "auto-2xMakerFee"]
+DEFAULT_GRID_GAP_LABEL = ["auto-2xMakerFee"]
 DEFAULT_GRID_RANGE = ["auto", "auto"]
 GRID_TARGET_ORDERS_PER_SIDE = 16
 GRID_AVG_ASYMPTOTIC_SCALE = Decimal("0.404631578947368516")
@@ -750,15 +751,13 @@ def format_absolute_price_gap(
     mid = decimal_or_none(current_mid)
     if decimal is None or mid is None or mid <= 0 or sz_decimals is None:
         return "n/a"
-    if mid > Decimal("100000"):
-        tick = Decimal("1")
-    else:
-        significant_tick = Decimal("1").scaleb(mid.adjusted() - 4)
-        decimal_tick = Decimal("1").scaleb(-max(0, 6 - sz_decimals))
-        tick = max(significant_tick, decimal_tick)
-    rounded = (decimal / tick).to_integral_value(rounding=ROUND_HALF_UP) * tick
-    decimal_places = max(0, -tick.as_tuple().exponent)
-    return f"{rounded:,.{decimal_places}f}"
+    gap_rate = decimal / mid
+    if gap_rate <= 0 or gap_rate >= 1:
+        return "n/a"
+    buy_price = rounded_perp_price_outward(mid * (Decimal("1") - gap_rate), sz_decimals, is_buy=True)
+    sell_price = rounded_perp_price_outward(mid * (Decimal("1") + gap_rate), sz_decimals, is_buy=False)
+    applied_gap = max(mid - buy_price, sell_price - mid)
+    return format(applied_gap.normalize(), ",f")
 
 
 def order_plan_request(plan: dict[str, Any]) -> dict[str, Any]:
@@ -3574,8 +3573,8 @@ def refresh_grid_row_strategy_params(
 ) -> None:
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
     base_gap = Decimal(str(row["gap_rate"]))
-    first_buy_px = rounded_perp_price(current_mid * (Decimal("1") - base_gap), sz_decimals)
-    first_sell_px = rounded_perp_price(current_mid * (Decimal("1") + base_gap), sz_decimals)
+    first_buy_px = rounded_perp_price_outward(current_mid * (Decimal("1") - base_gap), sz_decimals, is_buy=True)
+    first_sell_px = rounded_perp_price_outward(current_mid * (Decimal("1") + base_gap), sz_decimals, is_buy=False)
     if first_buy_px <= 0 or first_buy_px >= first_sell_px:
         raise ValueError("grid --gap is too small for this price precision")
 
@@ -3689,21 +3688,17 @@ def resolve_grid_gap(
     if getattr(args, "gap", None) and not is_auto_grid_gap(args.gap):
         return parse_grid_gap(args.gap)
 
-    sz_decimals = int(asset["szDecimals"])
-    gap = max(minimum_grid_gap(start_px, sz_decimals), minimum_grid_gap(end_px, sz_decimals))
     fee_rates = effective_perp_fee_rates(info, account, asset, dex)
     maker_fee = fee_rates.get("maker_effective")
     if maker_fee is None:
         raise ValueError("grid default --gap requires the effective maker fee; specify --gap explicitly")
-    fee_gap = Decimal("2") * maker_fee
-
-    total_gap = gap + fee_gap
+    total_gap = Decimal("2") * maker_fee
     if total_gap <= 0:
         raise ValueError("grid default --gap resolved to a non-positive gap; specify --gap explicitly")
     args.resolved_grid_gap_spec = [
-        f"{format_rate_percent(total_gap)} (minTick {format_rate_percent(gap)} + 2 x maker {format_rate_percent(maker_fee)})"
+        f"{format_rate_percent(total_gap)} (2 x effective maker {format_rate_percent(maker_fee)})"
     ]
-    return gap, fee_gap
+    return total_gap, None
 
 
 def resolve_grid_spacing(
@@ -3718,17 +3713,15 @@ def resolve_grid_spacing(
         gap, _offset = parse_grid_gap(args.gap)
         return gap
 
-    sz_decimals = int(asset["szDecimals"])
-    min_gap = minimum_grid_gap(anchor_px, sz_decimals)
     fee_rates = effective_perp_fee_rates(info, account, asset, dex)
     maker_fee = fee_rates.get("maker_effective")
     if maker_fee is None:
         raise ValueError("grid default --gap requires the effective maker fee; specify --gap explicitly")
-    spacing = min_gap + Decimal("2") * maker_fee
+    spacing = Decimal("2") * maker_fee
     if spacing <= 0:
         raise ValueError("grid default --gap resolved to a non-positive spacing; specify --gap explicitly")
     args.resolved_grid_gap_spec = [
-        f"{format_rate_percent(spacing)} (minTick {format_rate_percent(min_gap)} + 2 x maker {format_rate_percent(maker_fee)})"
+        f"{format_rate_percent(spacing)} (2 x effective maker {format_rate_percent(maker_fee)})"
     ]
     return spacing
 
@@ -4071,8 +4064,8 @@ def build_grid_orders(
             position_value,
         )
     effective_gap = base_gap * avg_multiplier
-    first_buy_px = rounded_perp_price(anchor * (Decimal("1") - base_gap), sz_decimals)
-    first_sell_px = rounded_perp_price(anchor * (Decimal("1") + base_gap), sz_decimals)
+    first_buy_px = rounded_perp_price_outward(anchor * (Decimal("1") - base_gap), sz_decimals, is_buy=True)
+    first_sell_px = rounded_perp_price_outward(anchor * (Decimal("1") + base_gap), sz_decimals, is_buy=False)
     if first_buy_px <= 0 or first_buy_px >= first_sell_px:
         raise ValueError("grid --gap is too small for this price precision")
 
@@ -4105,7 +4098,7 @@ def build_grid_orders(
             (True, base_buy_size, f"buy {depth}", Decimal("1") - base_gap * Decimal(depth)),
             (False, base_sell_size, f"sell {depth}", Decimal("1") + base_gap * Decimal(depth)),
         ):
-            price = rounded_perp_price(anchor * multiplier, sz_decimals)
+            price = rounded_perp_price_outward(anchor * multiplier, sz_decimals, is_buy=is_buy)
             if price <= 0:
                 continue
             size = grid_size_for_min_notional(base_size, price, sz_decimals, min_notional)
@@ -5152,8 +5145,8 @@ def build_recovered_grid_batch_row(
     sell_size = sell_sizes[0] if sell_sizes else Decimal("0")
     if buy_size <= 0 or sell_size <= 0:
         sz_decimals = int(asset["szDecimals"])
-        buy_px = rounded_perp_price(current_mid * (Decimal("1") - gap_rate), sz_decimals)
-        sell_px = rounded_perp_price(current_mid * (Decimal("1") + gap_rate), sz_decimals)
+        buy_px = rounded_perp_price_outward(current_mid * (Decimal("1") - gap_rate), sz_decimals, is_buy=True)
+        sell_px = rounded_perp_price_outward(current_mid * (Decimal("1") + gap_rate), sz_decimals, is_buy=False)
         inferred_buy_size, inferred_sell_size = grid_limit_size_pair_for_trend(
             parse_percent_decimal(args.trend or "0", "--trend", allow_signed=True),
             sz_decimals,

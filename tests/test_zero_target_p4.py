@@ -39,7 +39,7 @@ class ZeroTargetP4Tests(unittest.TestCase):
         self.ctx.update(info=object(), account="account", dex="xyz")
 
         def resolve(args, *unused):
-            args.resolved_grid_gap_spec = ["0.02% (minTick + 2 x maker)"]
+            args.resolved_grid_gap_spec = ["0.02% (2 x effective maker 0.01%)"]
             return Decimal("0.0002")
 
         with patch("trail_worker.resolve_grid_spacing", side_effect=resolve) as calculate:
@@ -48,7 +48,7 @@ class ZeroTargetP4Tests(unittest.TestCase):
                 self.assertFalse(lifecycle_use_fixed_fee_gap(self.row, self.ctx))
         calculate.assert_called_once()
         self.assertEqual(self.row["gap_rate"], "0.0002")
-        self.assertEqual(self.row["grid_gap_formula_version"], 3)
+        self.assertEqual(self.row["grid_gap_formula_version"], 4)
         self.assertEqual(self.row["grid_gap_anchor_mid"], "100")
         self.assertEqual(resting["price"], "100")
         self.assertEqual(resting["plan"]["grid_gap"], "0.01")
@@ -143,7 +143,7 @@ class AutomaticGridTests(unittest.TestCase):
                 return {"BTC": "100"} if not dex else {"xyz:SPCX": "100"}
 
         def resolve(args, *unused):
-            args.resolved_grid_gap_spec = ["1% (minTick + 2 x maker)"]
+            args.resolved_grid_gap_spec = ["1% (2 x effective maker 0.5%)"]
             return Decimal("0.01")
 
         with (
@@ -158,7 +158,7 @@ class AutomaticGridTests(unittest.TestCase):
             self.assertTrue(all(c.kwargs["need_exchange"] is False for c in clients.call_args_list))
             for row, inventory in zip(rows, (Decimal("1"), Decimal("-1"))):
                 self.assertEqual(row["target_position_value"], "0")
-                self.assertEqual(row["grid_gap_formula_version"], 3)
+                self.assertEqual(row["grid_gap_formula_version"], 4)
                 self.assertEqual(row["levels"], [])
                 ctx = {
                     "coin": row["coin"], "asset": {"szDecimals": 2},

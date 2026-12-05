@@ -4496,10 +4496,10 @@ class GridAvgTests(unittest.TestCase):
                 spacing = resolve_grid_spacing(args, object(), "account", {"szDecimals": 3}, "", Decimal("400"))
 
             self.assertTrue(is_auto_grid_gap(value))
-            self.assertEqual(spacing, Decimal("0.000250"))
+            self.assertEqual(spacing, Decimal("0.000200"))
             self.assertEqual(
                 args.resolved_grid_gap_spec,
-                ["0.0250% (minTick 0.0050% + 2 x maker 0.0100%)"],
+                ["0.0200% (2 x effective maker 0.0100%)"],
             )
 
     def test_hip3_grid_gap_uses_asset_deployer_fee_scale(self) -> None:
@@ -4525,12 +4525,48 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(
             spacing,
-            Decimal("0.00005773508675947127042342944756"),
+            Decimal("0.000057600"),
         )
         self.assertEqual(
             args.resolved_grid_gap_spec,
-            ["0.0058% (minTick 0.0000% + 2 x maker 0.0029%)"],
+            ["0.0058% (2 x effective maker 0.0029%)"],
         )
+
+    def test_grid_gap_prices_round_outward_to_sz_decimals_tick(self) -> None:
+        class FakeInfo:
+            def user_state(self, account: str, dex: str = "") -> dict:
+                return {"assetPositions": []}
+
+        args = Namespace(
+            trend=None,
+            gap=["0.0058%"],
+            grid_min="10",
+            grid_position_limit_mode="abs",
+            grid_position_min_value="0",
+            grid_avg=None,
+            resolved_grid_gap_spec=None,
+        )
+        mid = Decimal("131.75")
+        base_gap = Decimal("0.000058")
+        plans = build_grid_orders(
+            args,
+            FakeInfo(),
+            "account",
+            "",
+            None,
+            "xyz:SKHY",
+            {"szDecimals": 2},
+            Decimal("100"),
+            mid,
+            Decimal("0.05"),
+        )
+        first_buy = next(plan for plan in plans if plan["label"] == "buy 1")
+        first_sell = next(plan for plan in plans if plan["label"] == "sell 1")
+
+        self.assertEqual(first_buy["limit_px"], Decimal("131.74"))
+        self.assertEqual(first_sell["limit_px"], Decimal("131.76"))
+        self.assertGreaterEqual(mid - first_buy["limit_px"], mid * base_gap)
+        self.assertGreaterEqual(first_sell["limit_px"] - mid, mid * base_gap)
 
     def test_grid_gap_positive_still_uses_explicit_spacing(self) -> None:
         args = Namespace(gap=["0.3%"], resolved_grid_gap_spec=None)
@@ -5123,7 +5159,7 @@ class GridAvgTests(unittest.TestCase):
 
         twins = lifecycle_birth_twin_orders(row, asset, near, Decimal("100"), Decimal("0.6"))
 
-        self.assertEqual([order["price"] for order in twins], ["98", "95.56"])
+        self.assertEqual([order["price"] for order in twins], ["98", "95.559"])
         self.assertEqual(twins[1]["plan"]["birth_far_anchor_price"], Decimal("97.5"))
         self.assertEqual(twins[1]["plan"]["birth_far_spacing_adjustments"], 2)
         self.assertFalse(lifecycle_active_price_too_close(row, "buy", Decimal(twins[1]["price"])))
@@ -5217,7 +5253,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNotNone(replacement)
         self.assertEqual(replacement["side"], "sell")
-        self.assertEqual(replacement["price"], "128.02")
+        self.assertEqual(replacement["price"], "128.03")
         self.assertEqual(replacement["plan"]["limit_chase_anchor_price"], Decimal("127.96"))
         self.assertEqual(replacement["plan"]["limit_chase_anchor_source"], "market_fill")
 
@@ -5425,7 +5461,7 @@ class GridAvgTests(unittest.TestCase):
         )
 
         self.assertTrue(submitted)
-        self.assertEqual(original_price, "65.135")
+        self.assertEqual(original_price, "65.134")
         self.assertEqual(order["price"], original_price)
         self.assertEqual(exchange.prices, [Decimal(original_price)])
         self.assertEqual(order["plan"]["order_type"], {"limit": {"tif": "Gtc"}})
@@ -9025,7 +9061,7 @@ class GridAvgTests(unittest.TestCase):
         moved = move_grid_order_away_from_active(row, asset, order)
 
         self.assertTrue(moved)
-        self.assertEqual(order["price"], "96.06")
+        self.assertEqual(order["price"], "96.058")
 
     def test_fresh_replacement_stops_at_paused_only_blocker_without_moving_it(self) -> None:
         row = {
@@ -9178,8 +9214,8 @@ class GridAvgTests(unittest.TestCase):
         )
 
         self.assertTrue(submitted)
-        self.assertEqual(order["price"], "95.138")
-        self.assertEqual([call[2] for call in exchange.orders], [Decimal("98.05"), Decimal("95.138")])
+        self.assertEqual(order["price"], "95.137")
+        self.assertEqual([call[2] for call in exchange.orders], [Decimal("98.05"), Decimal("95.137")])
         self.assertEqual([call[3] for call in exchange.orders], [{"limit": {"tif": "Alo"}}, {"limit": {"tif": "Gtc"}}])
         self.assertEqual(order["plan"]["order_type"], {"limit": {"tif": "Gtc"}})
         self.assertEqual(order["alo_rejects"], 1)
@@ -9915,7 +9951,7 @@ class GridAvgTests(unittest.TestCase):
         }
         row = {
             "gap_rate": "0.01",
-            "grid_gap_formula_version": 3,
+            "grid_gap_formula_version": 4,
             "levels": [
                 {"side": "sell", "status": "active", "price": "103.5"},
                 dynamic,
