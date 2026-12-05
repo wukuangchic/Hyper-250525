@@ -57,7 +57,7 @@ class P3DelistedTests(unittest.TestCase):
             self.assertFalse(worker.lifecycle_p3_market_delisted(row, second))
         self.assertEqual(resolve.call_count, 2)
 
-    def test_run_skips_delisted_before_ten_candidate_limit_and_keeps_cooldown(self):
+    def test_run_skips_delisted_before_limit_and_ignores_legacy_cooldown(self):
         blocked = self.row("mkts:USTECH", "mkts", range(100, 111))
         normal = self.row("BTC", "", range(1, 13))
         normal["levels"].append({"status": "chain_debt", "p3_queue_seq": 500,
@@ -78,7 +78,7 @@ class P3DelistedTests(unittest.TestCase):
             patch("trail_worker.audit_grid_action") as audit,
         ):
             worker.run_once()
-        self.assertEqual(targets, [("BTC", seq) for seq in range(12, 2, -1)])
+        self.assertEqual(targets, [("BTC", 500), *[("BTC", seq) for seq in range(12, 3, -1)]])
         self.assertEqual([(e["size"],e["economic_chain_id"],e["p3_queue_seq"]) for e in blocked["levels"]], identities)
         skips = [c for c in audit.call_args_list if c.args[0] == "grid_p3_delisted_skipped"]
         self.assertEqual(len(skips), 1)

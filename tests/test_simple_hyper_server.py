@@ -16,7 +16,7 @@ class BodyHandler:
 
 
 class PostHandler(BodyHandler):
-    path = "/api/run"
+    path = "/api/view"
 
     def __init__(self, content_length: str, body: bytes = b"") -> None:
         super().__init__(content_length, body)

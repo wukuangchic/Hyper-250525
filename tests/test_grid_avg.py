@@ -103,11 +103,9 @@ from trail_worker import (
     grid_target_orders_per_side,
     grid_survival_slot_available,
     maintain_grid,
-    maintain_grid_legacy,
     lifecycle_active_price_too_close,
     lifecycle_birth_twin_orders,
     lifecycle_backfill_economic_chain_ids,
-    lifecycle_legacy_pause_candidate,
     lifecycle_limit_return_force_non_reduce_only,
     lifecycle_mark_deferred_or_discarded,
     lifecycle_materialize_birth_intent,
@@ -448,22 +446,6 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNone(lifecycle_terminal_candidate(rows, "mainnet", "0xabc"))
 
-    def test_finite_chain_p6_uses_relative_nearest_legacy_pause(self) -> None:
-        btc = {
-            "type": "grid", "status": "active", "network": "mainnet", "account": "0xabc", "dex": "", "coin": "BTC",
-            "lifecycle_mid": "100",
-            "levels": [{"side": "buy", "status": "legacy_pause", "price": "90", "grid_leg": 1}],
-        }
-        eth = {
-            "type": "grid", "status": "active", "network": "mainnet", "account": "0xabc", "dex": "xyz", "coin": "xyz:ETH",
-            "lifecycle_mid": "200",
-            "levels": [{"side": "sell", "status": "legacy_pause", "price": "201", "grid_leg": 1}],
-        }
-
-        candidate = lifecycle_legacy_pause_candidate([btc, eth], "mainnet", "0xabc")
-
-        self.assertIsNotNone(candidate)
-        self.assertIs(candidate[0], eth)
 
     def test_cancelled_p6_preserves_legacy_pause_records(self) -> None:
         def run(withdrawable: Decimal) -> tuple[dict, int]:
@@ -575,7 +557,11 @@ class GridAvgTests(unittest.TestCase):
             maintain_grid(jpy, cache)
 
         self.assertEqual(xyz_exchange.requests, [{"coin": "xyz:JPY", "oid": 9}])
-        self.assertEqual(jpy["levels"], [])
+        self.assertEqual(len(jpy["levels"]), 1)
+        self.assertEqual(jpy_entry["status"], GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(jpy_entry["p3_queue_reason"], "P1 撤单释放保证金，原单排队恢复")
+        self.assertEqual(jpy_entry["status"], GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(jpy_entry["p3_queue_reason"], "P1 撤单释放保证金，原单排队恢复")
 
     def test_raw_deficit_preserves_negative_headroom(self) -> None:
         self.assertEqual(raw_action_limit_deficit({"action_limit_headroom": 101}), -101)
@@ -1163,7 +1149,7 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(debt["grid_leg"], 1)
             self.assertEqual(debt["birth_source"], "p8_partial_debt")
             self.assertTrue(debt["preserve_fill_size"])
-            self.assertEqual(debt["p3_queue_seq"], 6 + index)
+            self.assertEqual(debt["p3_queue_seq"], -index)
             self.assertEqual(debt["p8_source_oids"], [])
             self.assertEqual(debt["p8_batch_source_oids"], [101, 102])
             self.assertEqual(debt["p8_batch_index"], index)
@@ -1850,7 +1836,6 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("100")),
             patch("trail_worker.build_grid_panic_reduce_order", return_value=None) as panic_builder,
-            patch("trail_worker.lifecycle_process_p10", return_value=True) as p10_process,
             patch("trail_worker.audit_grid_action") as audit_mock,
         ):
             updated, changed = maintain_grid(row, cache)
@@ -1865,7 +1850,6 @@ class GridAvgTests(unittest.TestCase):
             cache.get("lifecycle_p0_attempted_coins", set()),
         )
         panic_builder.assert_called_once()
-        p10_process.assert_not_called()
         audit_mock.assert_not_called()
 
     def test_p2_runs_p5_anomaly_scan_under_original_deficit_gate(self) -> None:
@@ -1982,7 +1966,6 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.build_grid_panic_reduce_order", return_value=market),
             patch("trail_worker.submit_grid_panic_reduce", side_effect=TimeoutError("unknown result")),
             patch("trail_worker.lifecycle_p4_zero_target_reduce") as p4_submit,
-            patch("trail_worker.lifecycle_process_p10") as p10_process,
             patch("trail_worker.audit_grid_action") as audit_mock,
             patch("trail_worker.save_server_batch"),
         ):
@@ -1997,13 +1980,12 @@ class GridAvgTests(unittest.TestCase):
             maintain_grid(row, cache)
 
         p4_submit.assert_not_called()
-        p10_process.assert_not_called()
         self.assertEqual(
             [call.args[0] for call in audit_mock.call_args_list],
             ["grid_p4_after_p0_skipped"],
         )
 
-    def test_cancelled_p10_does_not_reconcile_legacy_intent(self) -> None:
+    def test_retired_p10_phase_does_not_reconcile_legacy_intent(self) -> None:
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
@@ -2024,14 +2006,13 @@ class GridAvgTests(unittest.TestCase):
             "lifecycle_p0_attempted_coins": {("mainnet", "0xabc", "BTC")},
         }
 
-        with (
-            patch("trail_worker.lifecycle_context", return_value=ctx),
-            patch("trail_worker.lifecycle_reconcile_p10_zero_target_intent", return_value=True) as p10_process,
-        ):
+        with patch("trail_worker.lifecycle_context", return_value=ctx):
             _updated, changed = maintain_grid(row, cache)
 
-        self.assertFalse(changed)
-        p10_process.assert_not_called()
+        self.assertEqual(
+            row["p10_promotion_intent"],
+            {"cloid": "0x1", "status": "awaiting_reconcile"},
+        )
         self.assertIn("p10_promotion_intent", row)
 
     def test_spot_usdc_withdrawable_matches_worker_total_minus_hold(self) -> None:
@@ -3397,7 +3378,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(lifecycle_p7_debt_value(eth), Decimal("12"))
         self.assertEqual(lifecycle_p5_restructure_priority_indexes([btc, eth], [0, 1]), [1, 0])
 
-    def test_p7_claim_is_account_wide_across_dex_and_coins(self) -> None:
+    def test_p5_active_restructure_claim_is_account_wide_across_dex_and_coins(self) -> None:
         def make_row() -> dict:
             return {
                 "gap_rate": "0.01",
@@ -3440,6 +3421,62 @@ class GridAvgTests(unittest.TestCase):
         self.assertTrue(first_changed)
         self.assertFalse(second_changed)
         self.assertEqual(exchange.calls, 1)
+
+    def test_p5_reprices_one_queued_pair_per_coin_and_preserves_metadata(self) -> None:
+        def make_row(coin: str) -> dict:
+            return {
+                "coin": coin,
+                "levels": [
+                    {
+                        "side": "buy", "status": GRID_CHAIN_DEBT_STATUS,
+                        "grid_leg": 1, "p3_queue_seq": 8, "price": "90", "size": "0.2",
+                        "economic_chain_id": f"{coin}-buy-chain",
+                    },
+                    {
+                        "side": "sell", "status": GRID_CHAIN_DEBT_STATUS,
+                        "grid_leg": 1, "p3_queue_seq": 7, "price": "110", "size": "0.3",
+                        "economic_chain_id": f"{coin}-sell-chain",
+                    },
+                ],
+            }
+
+        cache = {"action_limit_raw_deficit": -101}
+        snapshots = []
+        for coin in ("BTC", "ETH"):
+            row = make_row(coin)
+            before = [
+                (entry["p3_queue_seq"], entry["size"], entry["economic_chain_id"])
+                for entry in row["levels"]
+            ]
+            ctx = {
+                "network": "mainnet", "account": "0xabc", "coin": coin,
+                "withdrawable": Decimal("4"), "current_mid": Decimal("105"),
+                "asset": {"szDecimals": 2}, "now": 100,
+            }
+            changed, count = lifecycle_process_p5_restructure(row, ctx, cache)
+            self.assertTrue(changed)
+            self.assertEqual(count, 2)
+            self.assertEqual([entry["price"] for entry in row["levels"]], ["95", "115"])
+            self.assertEqual(
+                [
+                    (entry["p3_queue_seq"], entry["size"], entry["economic_chain_id"])
+                    for entry in row["levels"]
+                ],
+                before,
+            )
+            snapshots.append(row)
+
+        repeated, count = lifecycle_process_p5_restructure(
+            snapshots[0],
+            {
+                "network": "mainnet", "account": "0xabc", "coin": "BTC",
+                "withdrawable": Decimal("4"), "current_mid": Decimal("106"),
+                "asset": {"szDecimals": 2}, "now": 100,
+            },
+            cache,
+        )
+        self.assertFalse(repeated)
+        self.assertEqual(count, 0)
 
     def test_p9_scores_margin_times_relative_mid_deviation_across_account(self) -> None:
         btc_order = {
@@ -3489,7 +3526,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNone(lifecycle_p7_candidate([row], "mainnet", "0xabc"))
 
-    def test_p9_below_one_cancels_highest_score_and_appends_original_leg_to_p3_tail(self) -> None:
+    def test_p7_below_one_cancels_highest_score_and_appends_original_leg_to_p3_tail(self) -> None:
         prior_debt = {
             "side": "sell", "status": GRID_CHAIN_DEBT_STATUS,
             "grid_leg": 1, "p3_queue_seq": 4,
@@ -3535,9 +3572,9 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(candidate["status"], GRID_CHAIN_DEBT_STATUS)
         self.assertIsNone(candidate["oid"])
         self.assertEqual(candidate["grid_leg"], 0)
-        self.assertEqual(candidate["p3_queue_seq"], 5)
+        self.assertEqual(candidate["p3_queue_seq"], 3)
         self.assertTrue(candidate["p9_restore"])
-        self.assertEqual(candidate["p9_restore_not_before"], candidate["p9_cancel_confirmed_at"] + 3600)
+        self.assertNotIn("p9_restore_not_before", candidate)
         self.assertGreaterEqual(candidate["p9_cancel_confirmed_at"], 100)
         self.assertEqual(candidate["p9_score"], "2.4")
         self.assertEqual(maintained["levels"], [prior_debt, candidate])
@@ -4715,7 +4752,7 @@ class GridAvgTests(unittest.TestCase):
         )
 
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["source"], "P0")
+        self.assertEqual(rows[0]["source"], "历史来源 P0；最近入队原因未记录")
         self.assertEqual(rows[0]["economic_chain_id"], "CHAIN00001")
         self.assertEqual(rows[0]["chainPnl"], "+0.00533")
 
@@ -4816,17 +4853,17 @@ class GridAvgTests(unittest.TestCase):
         self.assertIsNone(grid_panic_ratio(long_row, Decimal("4"), Decimal("100"), Decimal("60")))
 
     def test_panic_threshold_migrates_legacy_defaults_only(self) -> None:
-        self.assertEqual(grid_panic_ratio_threshold({}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "10"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "20"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "30"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "50"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "60"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "65"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "70"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "75"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "80"}), Decimal("100"))
-        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "85"}), Decimal("100"))
+        self.assertEqual(grid_panic_ratio_threshold({}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "10"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "20"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "30"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "50"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "60"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "65"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "70"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "75"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "80"}), Decimal("1"))
+        self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "85"}), Decimal("1"))
         self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "15"}), Decimal("15"))
 
     def test_panic_reduce_order_uses_larger_of_position_twenty_percent_and_double_base(self) -> None:
@@ -5539,135 +5576,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertNotIn("replace_never_cancel", next_order)
         self.assertNotIn("panic_reversal_order", next_order)
 
-    def test_panic_reversal_submits_without_restore_limit_checks(self) -> None:
-        class FakeInfo:
-            def post(self, path, payload):
-                return {"nRequestsUsed": 0, "nRequestsCap": 1000}
-
-            def meta(self, dex=""):
-                return {"universe": [{"name": "BTC", "szDecimals": 2, "maxLeverage": 20}]}
-
-            def all_mids(self, dex=""):
-                return {"BTC": "100"}
-
-            def l2_snapshot(self, coin):
-                return {"levels": [[{"px": "99"}], [{"px": "101"}]]}
-
-            def user_state(self, account, dex=""):
-                return {
-                    "assetPositions": [
-                        {
-                            "position": {
-                                "coin": "BTC",
-                                "szi": "-4",
-                                "positionValue": "400",
-                                "liquidationPx": "130",
-                                "returnOnEquity": "-0.50",
-                            }
-                        }
-                    ]
-                }
-
-            def spot_user_state(self, account):
-                return {
-                    "balances": [{"token": 0, "coin": "USDC", "total": "100"}],
-                    "tokenToAvailableAfterMaintenance": [[0, "10"]],
-                }
-
-            def frontend_open_orders(self, account, dex=""):
-                return [{"coin": "BTC", "oid": 1}]
-
-            def user_fills_by_time(self, account, start_ms, end_ms):
-                return []
-
-        class FakeExchange:
-            def __init__(self) -> None:
-                self.orders = []
-                self.bulk_calls = 0
-
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                side_factor = Decimal("1.001") if is_buy else Decimal("0.999")
-                return Decimal(str(reference_price)) * side_factor
-
-            def bulk_orders(self, requests, grouping="na"):
-                self.bulk_calls += 1
-                raise AssertionError("panic flow must wait for IOC avgPx before submitting reversal")
-
-            def order(self, coin, is_buy, size, limit_px, order_type, reduce_only=False):
-                self.orders.append(
-                    (
-                        coin,
-                        is_buy,
-                        Decimal(str(limit_px)),
-                        order_type,
-                        reduce_only,
-                        Decimal(str(size)),
-                    )
-                )
-                if len(self.orders) == 1:
-                    return {
-                        "status": "ok",
-                        "response": {
-                            "data": {
-                                "statuses": [
-                                    {
-                                        "filled": {
-                                            "oid": 10,
-                                            "totalSz": "0.4",
-                                            "avgPx": "101",
-                                        }
-                                    }
-                                ]
-                            }
-                        },
-                    }
-                return {
-                    "status": "ok",
-                    "response": {"data": {"statuses": [{"resting": {"oid": 11}}]}},
-                }
-
-        info = FakeInfo()
-        exchange = FakeExchange()
-        row = {
-            "coin": "BTC",
-            "network": "mainnet",
-            "gap_rate": "0.01",
-            "min_order_value": "10",
-            "max_position_value": "1",
-            "base_buy_size": "1",
-            "base_sell_size": "1",
-            "slippage": "0.001",
-            "sz_decimals": 2,
-            "levels": [
-                {"side": "buy", "status": "active", "oid": 1, "price": "90", "size": "1", "reduce_only": True}
-            ],
-        }
-
-        cache = {"now": 123, "grid_action_phase": "p0"}
-        with patch("trail_worker.build_clients", return_value=(info, exchange, "acct", "signer", {})):
-            updated, changed = maintain_grid_legacy(row, cache)
-
-        self.assertTrue(changed)
-        self.assertEqual(exchange.bulk_calls, 0)
-        self.assertEqual(len(exchange.orders), 2)
-        self.assertEqual(exchange.orders[0][1], True)
-        self.assertTrue(exchange.orders[0][4])
-        self.assertEqual(exchange.orders[1][1], False)
-        self.assertFalse(exchange.orders[1][4])
-        self.assertEqual(exchange.orders[1][3], {"limit": {"tif": "Gtc"}})
-        self.assertEqual(exchange.orders[1][2], Decimal("103.02"))
-        self.assertEqual(exchange.orders[1][5], Decimal("0.4"))
-        reversal = next(entry for entry in updated["levels"] if entry.get("panic_reversal_order"))
-        self.assertEqual(reversal["status"], "active")
-        self.assertEqual(reversal["oid"], 11)
-        self.assertEqual(reversal["size"], "0.4")
-        self.assertTrue(reversal["replace_never_cancel"])
-        self.assertEqual(reversal["plan"]["panic_reversal_anchor_price"], Decimal("101"))
-        self.assertEqual(reversal["plan"]["panic_reversal_anchor_source"], "market_fill")
-        self.assertEqual(updated["panic_reduce_fill_price"], "101")
-        self.assertEqual(updated["panic_reversal_anchor_source"], "market_fill")
-        cached_open_orders = cache["open_orders"][("mainnet", "acct", "")]
-        self.assertTrue(any(int(order["oid"]) == 11 for order in cached_open_orders))
 
     def test_missing_scan_keeps_exchange_open_oid_without_resubmitting(self) -> None:
         entry = {
@@ -5771,104 +5679,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(reversal["status"], "cancelled_panic_unbacked")
         self.assertNotIn("replace_never_cancel", reversal)
 
-    def test_failed_panic_reversal_is_preserved_and_retried_with_filled_size(self) -> None:
-        class FakeInfo:
-            def post(self, path, payload):
-                return {"nRequestsUsed": 0, "nRequestsCap": 1000}
-
-            def meta(self, dex=""):
-                return {"universe": [{"name": "BTC", "szDecimals": 2, "maxLeverage": 20}]}
-
-            def all_mids(self, dex=""):
-                return {"BTC": "100"}
-
-            def l2_snapshot(self, coin):
-                return {"levels": [[{"px": "99"}], [{"px": "101"}]]}
-
-            def user_state(self, account, dex=""):
-                return {
-                    "assetPositions": [
-                        {
-                            "position": {
-                                "coin": "BTC",
-                                "szi": "-4",
-                                "positionValue": "400",
-                                "liquidationPx": "130",
-                                "returnOnEquity": "-0.50",
-                            }
-                        }
-                    ]
-                }
-
-            def spot_user_state(self, account):
-                return {
-                    "balances": [{"token": 0, "coin": "USDC", "total": "100"}],
-                    "tokenToAvailableAfterMaintenance": [[0, "100"]],
-                }
-
-            def frontend_open_orders(self, account, dex=""):
-                return [{"coin": "BTC", "oid": 1}]
-
-            def user_fills_by_time(self, account, start_ms, end_ms):
-                return []
-
-        class FakeExchange:
-            def __init__(self) -> None:
-                self.orders = []
-
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                return Decimal(str(reference_price)) * (Decimal("1.001") if is_buy else Decimal("0.999"))
-
-            def order(self, coin, is_buy, size, limit_px, order_type, reduce_only=False):
-                self.orders.append((is_buy, Decimal(str(size)), Decimal(str(limit_px)), reduce_only))
-                if len(self.orders) == 1:
-                    return {
-                        "status": "ok",
-                        "response": {"data": {"statuses": [{"filled": {"oid": 10, "totalSz": "0.4"}}]}},
-                    }
-                if len(self.orders) == 2:
-                    return {"status": "err", "response": "temporary exchange failure"}
-                return {
-                    "status": "ok",
-                    "response": {"data": {"statuses": [{"resting": {"oid": 11}}]}},
-                }
-
-        info = FakeInfo()
-        exchange = FakeExchange()
-        row = {
-            "coin": "BTC",
-            "network": "mainnet",
-            "gap_rate": "0.01",
-            "min_order_value": "10",
-            "max_position_value": "1",
-            "base_buy_size": "1",
-            "base_sell_size": "1",
-            "slippage": "0.001",
-            "sz_decimals": 2,
-            "levels": [
-                {"side": "buy", "status": "active", "oid": 1, "price": "90", "size": "1", "reduce_only": True}
-            ],
-        }
-
-        with patch("trail_worker.build_clients", return_value=(info, exchange, "acct", "signer", {})):
-            updated, changed = maintain_grid_legacy(row, {"now": 123, "grid_action_phase": "p0"})
-            self.assertTrue(changed)
-            reversal = next(entry for entry in updated["levels"] if entry.get("panic_reversal_order"))
-            self.assertEqual(reversal["status"], "paused_replacement")
-            self.assertEqual(reversal["size"], "0.4")
-            self.assertTrue(reversal["replace_never_cancel"])
-
-            updated, changed = maintain_grid_legacy(
-                updated,
-                {"now": 124, "grid_action_phase": "p1_paused_replacement"},
-            )
-
-        self.assertTrue(changed)
-        reversal = next(entry for entry in updated["levels"] if entry.get("panic_reversal_order"))
-        self.assertEqual(reversal["status"], "active")
-        self.assertEqual(reversal["oid"], 11)
-        self.assertEqual(reversal["size"], "0.4")
-        self.assertEqual([order[1] for order in exchange.orders], [Decimal("1.6"), Decimal("0.4"), Decimal("0.4")])
 
     def test_never_cancel_replacement_is_excluded_from_worker_cancellations(self) -> None:
         class FakeExchange:
@@ -5926,190 +5736,7 @@ class GridAvgTests(unittest.TestCase):
         prune_grid_levels(paused_row)
         self.assertEqual(paused_row["levels"], [first_paused, second_paused])
 
-    def test_panic_and_reversal_wait_every_ten_seconds_until_capacity_opens(self) -> None:
-        class FakeInfo:
-            def post(self, path, payload):
-                return {"nRequestsUsed": 9, "nRequestsCap": 10}
 
-            def meta(self, dex=""):
-                return {"universe": [{"name": "BTC", "szDecimals": 2, "maxLeverage": 20}]}
-
-            def all_mids(self, dex=""):
-                return {"BTC": "100"}
-
-            def l2_snapshot(self, coin):
-                return {"levels": [[{"px": "99"}], [{"px": "101"}]]}
-
-            def user_state(self, account, dex=""):
-                return {
-                    "assetPositions": [
-                        {
-                            "position": {
-                                "coin": "BTC",
-                                "szi": "-4",
-                                "positionValue": "400",
-                                "liquidationPx": "130",
-                                "returnOnEquity": "-0.50",
-                            }
-                        }
-                    ]
-                }
-
-            def spot_user_state(self, account):
-                return {
-                    "balances": [{"token": 0, "coin": "USDC", "total": "100"}],
-                    "tokenToAvailableAfterMaintenance": [[0, "100"]],
-                }
-
-            def frontend_open_orders(self, account, dex=""):
-                return [{"coin": "BTC", "oid": 1}]
-
-            def user_fills_by_time(self, account, start_ms, end_ms):
-                return []
-
-        class FakeExchange:
-            def __init__(self) -> None:
-                self.orders = []
-
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                side_factor = Decimal("1.001") if is_buy else Decimal("0.999")
-                return Decimal(str(reference_price)) * side_factor
-
-            def order(self, coin, is_buy, size, limit_px, order_type, reduce_only=False):
-                self.orders.append((coin, is_buy, Decimal(str(limit_px)), order_type, reduce_only))
-                if len(self.orders) == 1:
-                    return {
-                        "status": "err",
-                        "response": (
-                            "Too many cumulative requests sent (10 > 9) for cumulative volume traded $100. "
-                            "Place taker orders to free up 1 request per USDC traded."
-                        ),
-                    }
-                if len(self.orders) == 2:
-                    return {"status": "ok", "response": {"data": {"statuses": [{"filled": {"oid": 10}}]}}}
-                if len(self.orders) in {3, 4}:
-                    return {
-                        "status": "err",
-                        "response": (
-                            "Too many cumulative requests sent (10 > 9) for cumulative volume traded $100. "
-                            "Place taker orders to free up 1 request per USDC traded."
-                        ),
-                    }
-                return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 11}}]}}}
-
-        info = FakeInfo()
-        exchange = FakeExchange()
-        row = {
-            "coin": "BTC",
-            "network": "mainnet",
-            "gap_rate": "0.01",
-            "min_order_value": "10",
-            "max_position_value": "1",
-            "base_buy_size": "1",
-            "base_sell_size": "1",
-            "slippage": "0.001",
-            "sz_decimals": 2,
-            "levels": [
-                {"side": "buy", "status": "active", "oid": 1, "price": "90", "size": "1", "reduce_only": True}
-            ],
-        }
-
-        with (
-            patch("trail_worker.build_clients", return_value=(info, exchange, "acct", "signer", {})),
-            patch("trail_worker.time.sleep") as sleep_mock,
-        ):
-            updated, changed = maintain_grid_legacy(row, {"now": 123, "grid_action_phase": "p0"})
-
-        self.assertTrue(changed)
-        self.assertEqual(sleep_mock.call_count, 3)
-        self.assertTrue(all(call.args == (10,) for call in sleep_mock.call_args_list))
-        self.assertEqual(len(exchange.orders), 5)
-        reversal = next(entry for entry in updated["levels"] if entry.get("panic_reversal_order"))
-        self.assertEqual(reversal["status"], "active")
-        self.assertEqual(reversal["oid"], 11)
-        self.assertEqual(updated["panic_reduce_action_limit_wait_seconds"], 10)
-        self.assertEqual(updated["panic_reduce_action_limit_wait_count"], 1)
-        self.assertEqual(reversal["panic_reversal_action_limit_wait_seconds"], 10)
-        self.assertEqual(reversal["panic_reversal_action_limit_wait_at"], 123)
-        self.assertEqual(reversal["panic_reversal_action_limit_wait_count"], 2)
-
-    def test_active_reduce_only_mismatch_waits_for_exchange_missing_recovery(self) -> None:
-        active_sells = [
-            {
-                "side": "sell",
-                "status": "active",
-                "oid": oid,
-                "is_buy": False,
-                "price": str(price),
-                "size": "0.1",
-                "reduce_only": True,
-                "plan": {"reduce_only": True},
-            }
-            for oid, price in ((101, 101), (102, 102))
-        ]
-
-        class FakeInfo:
-            def meta(self, dex=""):
-                return {"universe": [{"name": "BTC", "szDecimals": 2, "maxLeverage": 20}]}
-
-            def all_mids(self, dex=""):
-                return {"BTC": "100"}
-
-            def l2_snapshot(self, coin):
-                return {"levels": [[{"px": "99"}], [{"px": "101"}]]}
-
-            def user_state(self, account, dex=""):
-                return {
-                    "assetPositions": [
-                        {
-                            "position": {
-                                "coin": "BTC",
-                                "szi": "1",
-                                "positionValue": "100",
-                                "returnOnEquity": "0",
-                            }
-                        }
-                    ]
-                }
-
-            def spot_user_state(self, account):
-                return {"balances": [{"token": 0, "coin": "USDC", "total": "100", "hold": "0"}]}
-
-            def frontend_open_orders(self, account, dex=""):
-                return [{"coin": "BTC", "oid": entry["oid"]} for entry in active_sells]
-
-            def user_fills_by_time(self, account, start_ms, end_ms):
-                return []
-
-        class FakeExchange:
-            def bulk_cancel(self, requests):
-                raise AssertionError("reduce-only mismatch must not trigger an active cancel")
-
-        row = {
-            "type": "grid",
-            "status": "active",
-            "coin": "BTC",
-            "network": "mainnet",
-            "position_limit_mode": "limit",
-            "min_position_value": "-1000",
-            "max_position_value": "1000",
-            "gap_rate": "0.01",
-            "min_order_value": "10",
-            "base_buy_size": "0.1",
-            "base_sell_size": "0.1",
-            "target_orders_per_side": 16,
-            "sz_decimals": 2,
-            "levels": active_sells,
-        }
-
-        with (
-            patch("trail_worker.build_clients", return_value=(FakeInfo(), FakeExchange(), "acct", "signer", {})),
-            patch("trail_worker.precheck_action_limit"),
-        ):
-            updated, _changed = maintain_grid_legacy(row, {"now": 123, "grid_action_phase": "p1_cancels"})
-
-        self.assertEqual([entry["status"] for entry in updated["levels"]], ["active", "active"])
-        self.assertEqual([entry["oid"] for entry in updated["levels"]], [101, 102])
 
     def test_old_refresh_reduce_only_replacement_is_migrated_to_paused_replacement(self) -> None:
         entry = {
@@ -8085,110 +7712,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(order["status"], "active")
         self.assertEqual(len(exchange.orders), 1)
 
-    def test_immediate_replacement_bypasses_limits_but_consumes_side_quota(self) -> None:
-        active_sells = [
-            {
-                "side": "sell",
-                "is_buy": False,
-                "status": "active",
-                "oid": oid,
-                "price": str(110 + oid),
-                "size": "1",
-                "reduce_only": False,
-            }
-            for oid in range(1, 34)
-        ]
-        filled = {
-            "side": "buy",
-            "is_buy": True,
-            "status": "filled",
-            "oid": 999,
-            "price": "100",
-            "size": "1",
-            "replacement_pending": True,
-        }
-
-        class FakeInfo:
-            def meta(self, dex=""):
-                return {"universe": [{"name": "BTC", "szDecimals": 2, "maxLeverage": 20}]}
-
-            def all_mids(self, dex=""):
-                return {"BTC": "100"}
-
-            def l2_snapshot(self, coin):
-                return {"levels": [[{"px": "99"}], [{"px": "101"}]]}
-
-            def user_state(self, account, dex=""):
-                return {
-                    "assetPositions": [
-                        {
-                            "position": {
-                                "coin": "BTC",
-                                "szi": "-1",
-                                "positionValue": "100",
-                                "returnOnEquity": "0",
-                            }
-                        }
-                    ]
-                }
-
-            def spot_user_state(self, account):
-                return {
-                    "balances": [{"token": 0, "coin": "USDC", "total": "100", "hold": "96"}],
-                    "tokenToAvailableAfterMaintenance": [[0, "100"]],
-                }
-
-            def frontend_open_orders(self, account, dex=""):
-                return [{"coin": "BTC", "oid": entry["oid"]} for entry in active_sells]
-
-            def user_fills_by_time(self, account, start_ms, end_ms):
-                return []
-
-        class FakeExchange:
-            def __init__(self) -> None:
-                self.orders = []
-
-            def order(self, coin, is_buy, size, limit_px, order_type, reduce_only=False):
-                self.orders.append((coin, is_buy, Decimal(str(limit_px)), order_type, reduce_only))
-                return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 2000}}]}}}
-
-        row = {
-            "type": "grid",
-            "status": "active",
-            "coin": "BTC",
-            "network": "mainnet",
-            "gap_rate": "0.01",
-            "min_order_value": "10",
-            "min_position_value": "0",
-            "max_position_value": "10000",
-            "base_buy_size": "1",
-            "base_sell_size": "1",
-            "sz_decimals": 2,
-            "levels": [*active_sells, filled],
-        }
-        cache = {
-            "now": 123,
-            "grid_action_phase": "p1_latest_replacement",
-            "action_limit_error": "cached cumulative action limit",
-            "action_limit_p1_budget_remaining": 0,
-            "action_limit_p1_enabled": True,
-            "action_limit_headroom": 0,
-        }
-        exchange = FakeExchange()
-
-        with (
-            patch("trail_worker.build_clients", return_value=(FakeInfo(), exchange, "acct", "signer", {})),
-            patch("trail_worker.precheck_action_limit"),
-        ):
-            updated, changed = maintain_grid_legacy(row, cache)
-
-        self.assertTrue(changed)
-        self.assertEqual(len(exchange.orders), 1)
-        replacement = next(entry for entry in updated["levels"] if entry.get("replacement_order"))
-        self.assertEqual(replacement["status"], "active")
-        self.assertEqual(replacement["oid"], 2000)
-        self.assertEqual(action_limit_p1_budget_remaining(cache), 0)
-        self.assertIn("submissions=buy:0,sell:1", updated["note"])
 
     def test_same_run_insufficient_margin_pauses_later_same_side_without_submit(self) -> None:
         class FakeExchange:
@@ -9610,10 +9133,10 @@ class GridAvgTests(unittest.TestCase):
         display_rows = format_p3_queue_rows(rows, "mainnet", "0xabc")
 
         self.assertEqual([(row["coin"], row["status"], row["source"]) for row in display_rows], [
-            ("BTC", "chain_debt", "P7"),
-            ("xyz:SPCX", "margin", "P6"),
-            ("JPY", "chain_debt", "P8"),
-            ("HYPE", "chain_debt", "P9"),
+            ("BTC", "chain_debt", "历史来源 P5重整；最近入队原因未记录"),
+            ("xyz:SPCX", "margin", "历史来源 历史暂停恢复；最近入队原因未记录"),
+            ("JPY", "chain_debt", "历史来源 P8余量恢复；最近入队原因未记录"),
+            ("HYPE", "chain_debt", "历史来源 P7；最近入队原因未记录"),
         ])
         self.assertEqual([row["seq"] for row in display_rows], ["1", "2", "3", "4"])
         self.assertEqual(display_rows[0]["price"], "60.00")
@@ -9628,7 +9151,7 @@ class GridAvgTests(unittest.TestCase):
         )
         self.assertEqual(len(btc_rows), 1)
         self.assertEqual(btc_rows[0]["coin"], "BTC")
-        self.assertEqual(btc_rows[0]["source"], "P7")
+        self.assertEqual(btc_rows[0]["source"], "历史来源 P5重整；最近入队原因未记录")
         self.assertEqual(btc_rows[0]["iteration"], "0")
         self.assertEqual(btc_rows[0]["value"], "60.00")
 

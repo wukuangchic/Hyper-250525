@@ -186,7 +186,6 @@ class AutomaticGridTests(unittest.TestCase):
             patch("trail_worker.load_server_batch", return_value=[]),
             patch("trail_worker.discover_position_grids", return_value=[new]),
             patch("trail_worker.save_server_batch") as save,
-            patch("trail_worker.load_economic_chain_realized_surplus_map", return_value={}),
             patch("trail_worker.audit_grid_action") as audit,
             patch("trail_worker.maintain_grid", side_effect=maintain),
         ):
@@ -201,5 +200,5 @@ class AutomaticGridTests(unittest.TestCase):
     def test_manual_grid_write_is_rejected_before_connecting(self):
         with patch("hl_order.build_clients") as connect:
             with self.assertRaisesRegex(ValueError, "created from open positions"):
-                place_order(Namespace(grid=True, query=False))
+                place_order(Namespace(grid=True, query=False, console_view_json=False))
         connect.assert_not_called()
