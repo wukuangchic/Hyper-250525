@@ -36,6 +36,7 @@ from hl_order import (
     refresh_grid_row_strategy_params,
     reversed_grid_strategy_values,
     resolve_grid_spacing,
+    save_server_batch,
     submit_with_action_limit_retry,
     spot_usdc_withdrawable,
     successful_cancel_oids,
@@ -4576,6 +4577,13 @@ class GridAvgTests(unittest.TestCase):
         self.assertFalse(is_auto_grid_gap(args.gap))
         self.assertEqual(spacing, Decimal("0.003"))
         self.assertIsNone(args.resolved_grid_gap_spec)
+
+    def test_server_batch_atomic_write_sets_private_runtime_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "server_batch.json"
+            save_server_batch([], path)
+
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
 
     def test_duplicate_grid_batch_guard_blocks_active_same_coin(self) -> None:
         rows = [

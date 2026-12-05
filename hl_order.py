@@ -4561,6 +4561,7 @@ def save_server_batch(rows: list[dict[str, Any]], path: Path = SERVER_BATCH_PATH
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp_path.write_text(json.dumps(rows, ensure_ascii=False, default=str, indent=2))
+        os.chmod(tmp_path, 0o640)
         tmp_path.replace(path)
     except PermissionError as exc:
         raise PermissionError(
