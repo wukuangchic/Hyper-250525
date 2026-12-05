@@ -518,4 +518,236 @@ systemd 常驻可参考：
 - `systemd/simple-hyper.service`
 - `scripts/simple-hyper-sync.sh`
 
-服务器权限建议：`/opt/simple-hyper` 及其父目录�
+服务器权限建议：`/opt/simple-hyper` 及其父目录必须由 `root` 所有且不可由 `simplehyper` 写；仅将 `/var/lib/simple-hyper` 运行时状态目录交给 `simplehyper` 写。首次部署先创建服务用户，并安装环境文件、root 执行副本和 units：
+
+```bash
+sudo useradd --system --home /var/lib/simple-hyper --shell /usr/sbin/nologin simplehyper
+sudo install -o root -g root -m 0755 scripts/simple-hyper-sync.sh /usr/local/sbin/simple-hyper-sync.sh
+sudo install -o root -g simplehyper -m 0640 simple-hyper.env /opt/simple-hyper/simple-hyper.env
+sudo install -o root -g root -m 0644 systemd/*.service systemd/*.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now simple-hyper.service simple-hyper-trail-worker.timer simple-hyper-sync.timer
+```
+
+同步脚本的 root 副本属于部署边界；仓库中的同步脚本有更新时，应重新执行对应的 `install` 命令。同步会迁移旧的 `server_batch.json`、`server_batch.lock`、`command_history.json` 和 `logs/`，并在服务成功重启后才记录新 ETag。`simple-hyper.env` 和 `.env` 会在 rsync 更新时保留。
+
+常用命令：
+
+```bash
+sudo systemctl restart simple-hyper.service
+systemctl status simple-hyper-sync.timer
+journalctl -u simple-hyper-sync.service -n 80 --no-pager
+```
+
+## 输出和日志
+
+前台输出只显示账户指标和订单核心字段。数字统一使用千分位并保留 2 位小数。
+
+```text
++- Account ----------------+
+| withdrawable(USDC): 0   |
+| 统一账户比率: 0.19%        |
+| 统一账户杠杆: 0.09x        |
+| legacy_pause: 0         |
++----------------------------+
++- Order ------------------+
+| coin: xyz:XYZ100           |
+| side: B                    |
+| midPx: 29,812.00 (725.55)  |
+| limitPx: 29,889.00         |
+| amount: 10.46              |
++----------------------------+
+```
+
+字段说明：
+
+- `side=B`：买入 / 看多。
+- `side=A`：卖出 / 看空。
+- `midPx`：当前中间价；如果别名有 `rate`，括号里显示换算价。
+- `limitPx`：交易所返回的挂单价格。
+- `amount`：按挂单价格和数量计算出的实际名义金额。
+
+完整日志保存在：
+
+```text
+logs/
+```
+
+服务器 trail 限流日志：
+
+```text
+logs/trail-rate-limit.jsonl
+```
+
+排错时可以加：
+
+```bash
+BTC buy --dry-run --verbose
+```
+
+如果出现 `Unknown perp coin`，优先用 `markets` 查真实 API 标的，然后在下单命令里直接使用真实标的。
+
+## 项目结构
+
+```text
+hl_order.py              # 下单 / 查询主入口
+hl_markets.py            # 标的查询入口
+trail_worker.py          # server_batch.json 的 trail 任务维护器
+simple_hyper/            # 可复用 Python 业务代码
+simple_hyper_server.py   # 手机网页控制台
+server_batch.json        # 本地/服务器运行时 batch 状态，不提交 Git
+command_history.json     # 旧命令控制台兼容数据，不提交 Git
+scripts/                 # 运维脚本
+systemd/                 # systemd 单元
+requirements.txt         # Python 依赖
+```
+
+设计约定：
+
+- `hl_order.py` / `hl_markets.py` 保留为命令入口，现有 `order`、`query`、`.cmd` 和网页服务调用方式不变。
+- `simple_hyper/` 放可导入业务代码：运行环境、控制台格式化、K 线渲染、订单解析、价格和数量计算。
+- `scripts/` 只放 shell/systemd 这类运维脚本。
+- 下单路径复用 `Exchange` 内部已经初始化好的 `Info`，减少重复初始化和重复拉取元数据；`query` 路径不创建交易客户端。
+
+## 环境和依赖
+
+`.venv/` 是当前目录专用 Python 虚拟环境，由首次安装命令创建。公开仓库不提交 `.venv/` 和本地 SDK 源码目录，依赖统一由 `requirements.txt` 安装。
+
+当前 SDK 信息：
+
+- SDK：`0.23.0`
+- commit：`7ee976d123b1e04295e4a1e37a424ca6a13bef88`
+- 官方仓库：https://github.com/hyperliquid-dex/hyperliquid-python-sdk
+- 官方 API 文档：https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api
+
+核心依赖：
+
+```text
+hyperliquid-python-sdk
+eth_account
+requests
+websocket-client
+msgpack
+```
+
+如果依赖损坏，可以删掉 `.venv/` 后重新执行首次安装命令。
+
+## 技术备注
+
+价格和数量规则：
+
+- 价格最多 `5` 个有效数字。
+- 永续价格小数位最多 `6 - szDecimals`。
+- 现货价格小数位最多 `8 - szDecimals`。
+- 数量精度由该资产的 `szDecimals` 控制。
+- Hyperliquid 同一合约是净仓位逻辑，不会同时存在一条多仓和一条空仓。
+
+`reduce_only` 规则：
+
+```text
+reduce_only=False：允许开仓、加仓、减仓、反手
+reduce_only=True：只允许减仓 / 平仓，不允许反手
+```
+
+统一账户指标口径：
+
+- `withdrawable(USDC)`：`balances[USDC].total - balances[USDC].hold`，与 Worker 的可提余额保护使用同一口径。
+- 统一账户比率：将各 DEX 的 maintenance margin 按 collateral token 聚合，再除以对应 spot 抵押品余额，取风险最高的一组。
+- 统一账户杠杆：当前总名义仓位 / 活跃抵押品余额。
+
+SDK 用法：
+
+```python
+import eth_account
+from hyperliquid.exchange import Exchange
+from hyperliquid.info import Info
+from hyperliquid.utils import constants
+
+info = Info(constants.MAINNET_API_URL, skip_ws=True)
+print(info.all_mids()["BTC"])
+
+wallet = eth_account.Account.from_key("0x你的私钥")
+exchange = Exchange(wallet, constants.MAINNET_API_URL, account_address="0x主账户地址")
+```
+
+## Grid 经济账本（服务器子程序）
+
+### Worker 性能与日志维护
+
+历史成交状态修复使用显式清单命令 `reconcile_historical_fills.py --manifest <已核验清单>
+--state-dir /var/lib/simple-hyper`，默认只回放检查；`--apply` 才写入状态。
+命令逐 OID 比对清单、交易所成交、只读账本和当前挂单，整批验证后才写入。
+已核对的历史成交保留原记录及 hash/tid，标记为 filled 且禁止自动补单，
+不会被正常历史裁剪删除；未闭合链保存在独立的 `historical_chain_residuals`
+待核对清单中，不进入可提交的 P3 队列。该命令不写账本，不构造交易客户端。
+备份和证据回执保存在状态目录的 `reconciliations/<manifest-sha256>/`。
+
+测试统一使用 `.venv/bin/python scripts/run_tests_isolated.py`。启动器会为测试子进程
+显式设置一次性的 `SIMPLE_HYPER_STATE_DIR`，避免 Linux/root 环境自动选中生产
+`/var/lib/simple-hyper`。仅切换工作目录不能隔离运行状态；服务器测试前后应核对
+生产状态文件哈希，并先保存真实状态快照。
+
+Grid 会将 `IncompleteRead`、`ChunkedEncodingError` 和响应提前结束识别为暂时性
+网络错误，历史 `error` 行也可进入原有订单/成交对账流程恢复；取消状态不自动恢复。
+保留成交数量的 leg-0 补单，在非 reduce-only 且最终价格对应金额低于最低金额时，
+保留原数量、经济链和 P3 队列位置，在本地延后，不调用交易所、不占恢复动作额度。
+价格、数量或减仓条件改变后会重新检查；已有匹配挂单优先接管，leg-1 的 P6 行为不变。
+
+Worker 每轮为同 network/timeout 的全部活跃 DEX 共用一组 SDK 客户端，
+避免重复加载 spot/perp 元数据和账户角色；缓存不跨轮保留，既有阶段边界的
+仓位、保证金、成交与盘口刷新继续执行。不同 timeout、network 和只读/交易客户端分开。
+
+`simple-hyper-log-maintenance.timer` 每五分钟检查三份 `trail-*.jsonl` 专用日志。
+单文件达到 32 MiB 时轮转并 gzip 压缩，压缩归档保留 30 天；不清理 SQLite 账本。
+维护先非阻塞获取 worker batch 锁和账本锁，忙时延后；先摄入所有完整审计记录，
+再切换文件代次。账本将代次映射到不重叠的逻辑 offset，避免新文件从字节 0
+开始与历史 action 主键冲突；未完成的末行留待下轮，轮转中断可从旧 inode 续读。
+压缩在释放 worker 锁后运行。不得用通用 copytruncate/logrotate 另行轮转审计日志。
+轮转后 `--rebuild-audit` 会拒绝只用当前文件重建，须先还原完整审计历史。
+
+安装 `systemd/simple-hyper-log-maintenance.{service,timer}` 后执行
+`systemctl daemon-reload` 和 `systemctl enable --now simple-hyper-log-maintenance.timer`。
+用 `systemctl start simple-hyper-log-maintenance.service` 可立即检查一次；
+维护进程与账本 CLI 通过 `grid-economic-ledger.sqlite3.lock` 协调。
+
+`grid_economic_ledger.py` 是只读观察进程：它读取 worker 的 action audit、
+`server_batch.json` 和 Hyperliquid 公共历史接口，不加载私钥，也没有下单、改单或撤单能力。
+
+账本用 `economic_chain_id` 串起一次市价成交、对应反向子单及后续替换单。
+新生成的根链号统一为 `C + 北京时间 YYMMDDHHmm + 4 位随机大小写字母`，仅在同一
+worker 运行内防止重复；已有旧链号保持不变，避免历史账本断链。
+P0/P4 的 `economic_chain_id` 与交易所 `cloid` 分开持久化。若实际成交只生成一个反向子单，
+继续使用根链号；若拆成 near/far 或更多层，则按 `_1`、`_2`、`_3` 顺序建立独立分支链。
+账本按每个子单的实际 size 权重，将同一笔 P0/P4 市价成交的数量、手续费和 `closedPnl`
+分摊到各分支；查询界面只显示并统计该订单自己的分支，不再合并兄弟分支。
+P5 平移分别继承原 BUY/SELL 分支链，P6 聚合来自多条尾数时才建立新的聚合链。
+worker 启动时会为尚未关联的 active 单及 P3 `margin/chain_debt` 队列项补链号：
+优先按 birth intent 或来源 OID 归链，没有来源时使用持久化 `p3_queue_seq` 生成稳定链号。
+`p3_queue_seq` 只负责队列顺序，与 `economic_chain_id` 是两个独立字段。
+只有买卖数量完全回到净零的链才进入 `flat_incremental_cash_after_fees`；
+尚未回补的链保留在 `open`，其 `incremental_cash_after_fees` 和统计盈利统一记为 `0`，
+不会提前算作已落袋利润；未闭合期间的原始净现金流单独保存在
+`unclosed_cash_flow_after_fees`，仅用于追溯，不能当作盈利。交易所的
+`closedPnl` 仍单独保存，便于同时比较账户会计口径和“高卖低接”的增量现金口径。
+
+服务器默认每五分钟运行一次：
+
+```bash
+systemctl status simple-hyper-economic-ledger.timer
+systemctl start simple-hyper-economic-ledger.service
+```
+
+持久化结果：
+
+- SQLite 明细：`/var/lib/simple-hyper/grid-economic-ledger.sqlite3`
+- JSON 摘要：`/var/lib/simple-hyper/logs/grid-economic-ledger-summary.json`
+
+本地只读验证、不请求交易所：
+
+```bash
+python3 grid_economic_ledger.py --no-fetch \
+  --audit-path /path/to/trail-action-audit.jsonl \
+  --state-path /path/to/server_batch.json \
+  --db-path /tmp/grid-economic-ledger.sqlite3 \
+  --summary-path /tmp/grid-economic-ledger-summary.json
+```
