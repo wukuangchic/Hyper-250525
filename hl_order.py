@@ -741,17 +741,24 @@ def format_rate_percent(value: Any, decimals: int = 4) -> str:
     return f"{percent}%"
 
 
-def format_absolute_price_gap(value: Any, significant_digits: int = 6) -> str:
+def format_absolute_price_gap(
+    value: Any,
+    current_mid: Any,
+    sz_decimals: int | None,
+) -> str:
     decimal = decimal_or_none(value)
-    if decimal is None:
+    mid = decimal_or_none(current_mid)
+    if decimal is None or mid is None or mid <= 0 or sz_decimals is None:
         return "n/a"
-    if decimal == 0:
-        return "0"
-    decimal_places = max(0, significant_digits - decimal.adjusted() - 1)
-    quant = Decimal(1).scaleb(-decimal_places)
-    rounded = decimal.quantize(quant, rounding=ROUND_HALF_UP)
-    display = f"{rounded:,.{decimal_places}f}"
-    return display.rstrip("0").rstrip(".") if "." in display else display
+    if mid > Decimal("100000"):
+        tick = Decimal("1")
+    else:
+        significant_tick = Decimal("1").scaleb(mid.adjusted() - 4)
+        decimal_tick = Decimal("1").scaleb(-max(0, 6 - sz_decimals))
+        tick = max(significant_tick, decimal_tick)
+    rounded = (decimal / tick).to_integral_value(rounding=ROUND_HALF_UP) * tick
+    decimal_places = max(0, -tick.as_tuple().exponent)
+    return f"{rounded:,.{decimal_places}f}"
 
 
 def order_plan_request(plan: dict[str, Any]) -> dict[str, Any]:
@@ -2352,6 +2359,7 @@ def query_console_view(args: argparse.Namespace) -> None:
     orders_by_coin: dict[str, dict[str, Any]] = {}
     batch_rows = load_server_batch()
     saved_gap_by_coin: dict[str, Decimal] = {}
+    resolved_asset_by_coin: dict[str, tuple[str, dict[str, Any]]] = {}
     for row in batch_rows:
         if not isinstance(row, dict):
             continue
@@ -2364,6 +2372,23 @@ def query_console_view(args: argparse.Namespace) -> None:
         if coin_key and gap_rate is not None and gap_rate > 0:
             saved_gap_by_coin[coin_key] = gap_rate
 
+    def asset_for_coin(coin: str) -> tuple[str, dict[str, Any]] | None:
+        key = coin.casefold()
+        if key in resolved_asset_by_coin:
+            return resolved_asset_by_coin[key]
+        try:
+            resolved_coin, asset = resolve_perp_asset(info, coin)
+            resolved = (resolved_coin, asset)
+            resolved_asset_by_coin[key] = resolved
+            resolved_asset_by_coin[resolved_coin.casefold()] = resolved
+            return resolved
+        except Exception as exc:
+            log_event(
+                "console_p2_asset_error",
+                {"coin": coin, "type": type(exc).__name__, "message": str(exc)},
+            )
+            return None
+
     def base_gap_rate_for_coin(coin: str, dex: str, current_mid: Any) -> Decimal | None:
         key = coin.casefold()
         gap_rate = saved_gap_by_coin.get(key)
@@ -2371,7 +2396,10 @@ def query_console_view(args: argparse.Namespace) -> None:
         if gap_rate is not None or mid is None or mid <= 0:
             return gap_rate
         try:
-            resolved_coin, asset = resolve_perp_asset(info, coin)
+            asset_result = asset_for_coin(coin)
+            if asset_result is None:
+                return None
+            resolved_coin, asset = asset_result
             gap_rate = resolve_grid_spacing(
                 argparse.Namespace(gap=None), info, account, asset, dex, mid
             )
@@ -2417,6 +2445,8 @@ def query_console_view(args: argparse.Namespace) -> None:
             if mid is not None and dynamic_add_gap is not None
             else None
         )
+        asset_result = asset_for_coin(coin)
+        sz_decimals = int(asset_result[1]["szDecimals"]) if asset_result is not None else None
 
         group.update(
             {
@@ -2428,8 +2458,8 @@ def query_console_view(args: argparse.Namespace) -> None:
                     if position_value_abs is not None
                     else "n/a"
                 ),
-                "base_reduce_spread": format_absolute_price_gap(base_gap_price),
-                "dynamic_add_spread": format_absolute_price_gap(dynamic_add_gap_price),
+                "base_reduce_spread": format_absolute_price_gap(base_gap_price, mid, sz_decimals),
+                "dynamic_add_spread": format_absolute_price_gap(dynamic_add_gap_price, mid, sz_decimals),
             }
         )
 
