@@ -211,11 +211,12 @@ Worker 每轮读取已配置交易账户在原生和 HIP-3 DEX 的永续持仓�
 - P5 `debt-restructure`（历史状态字段仍保留 `p7_` 前缀）：仅在 `raw deficit < -100` 且 `withdrawable < 5` 时运行；每个账户（跨 DEX、跨币种合并）每轮最多操作一组，且该币种 BUY/SELL 两侧 active 数量都必须 `> 5`。候选币种按债务估值降序处理：`min(active leg1 BUY 总数量, active leg1 SELL 总数量) × 该币种最小下单 value ÷ maxLeverage`；最小下单 value 取该 Grid 的 `min_order_value`，缺省使用系统最小值。已有未完成的 P5 撤单意图优先续处理。满足后选择 active `grid_leg=1` 的最远 BUY 和 SELL（不筛选 reduce-only），撤销两腿后按原跨度围绕当前 mid 对称规划；共同 size 取两腿较小值，较大一腿的剩余 size 按原价格、原方向进入同 Grid 的 P6 桶，不在两侧之间凭空增减。平移后的 BUY 继续继承原 BUY 的 `economic_chain_id`，SELL 继续继承原 SELL 的链号。两腿都撤销成功后，成对重组的新单以 `chain_debt` 写入，下一轮进入普通 P3 队列；尾数严格大于 `10 USDC` 时由同轮 P6 晋升，否则继续本地累计。若只有一腿撤销成功，则把已撤销的一腿按原属性恢复为 P3 债务。网络错误和部分撤单结果会持久化意图并在后续轮次重试。
 - P6 `partial-debt accumulator`（累计桶字段仍保留 `p8_` 前缀）：只处理本地持久化状态，不请求交易所。按同一 Grid 内的 BUY/SELL 分桶，使用 `Σ(剩余 size × 原挂单 price) ÷ Σ剩余 size` 计算加权平均价；累计 value 严格 `> 10 USDC` 后合并为一张保持原总 size 的 `grid_leg=1 + chain_debt`，分配新的队列 seq 并进入下一轮 P3 队尾。等于 `10 USDC` 仍留在 P6；不同方向、币种、DEX 或 Grid 永不合并。
 - P7 `withdrawable-tail`（历史恢复字段仍保留 `p9_` 前缀）：P0-P6 全部完成后，清除账户余额缓存并重新读取一次 withdrawable；严格 `< 1 USDC` 时，每个账户每轮从全部 Grid、DEX、币种的 active 非 reduce-only 单中最多撤一张。排序分数为 `(订单价格 × size ÷ 当前杠杆) × abs(mid - 订单价格) ÷ mid`，即预估占用保证金乘以相对盘口偏离率；选择最高分，交易所确认撤单后保留原 `grid_leg`，以新的队列 seq 重新进入 P3，不再设置或执行冷却时间。新入队项在下一次 P3 阶段按 seq 降序及原有资金/最低金额门槛处理；旧记录若仍有 `p9_restore_not_before` 字段也不再因此延迟。`withdrawable = 1` 不触发。
-- P10 晋级和 legacy-pause 恢复逻辑已取消；当前运行阶段连续编号为 P0–P7。原 P7/P8/P9 的持久化字段前缀保留，兼容服务器历史记录。
-- 每轮严格按 `P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7` 执行。P0/P1/P2 必须扫描；P3 仅在 raw deficit `< 0` 时执行；P4 更新本地队列；P2 的异常 OID 扫描仅在 raw deficit `< -100` 时执行；P5 只受自己的债务重组条件控制；P6 无余额和 action-limit 门槛，只做本地累计与入队；P7 在重新读取的 withdrawable 严格 `< 1` 时执行。
+- P8 `per-side order-value cap`：按账户、币种和方向分别统计活跃的非 reduce-only 挂单名义价值；每边上限为 `max(100 USDC, withdrawable × 100)`。某边超限时，选择离中间价最远的一张非 reduce-only 单；每轮每个币种每边最多撤一张。仅在交易所确认撤单后，才将该单按原价、数量和经济链信息写回 P3 队尾；队列 seq 小于当前队尾，按 P3 降序恢复时排在后面。
+- P10 晋级和 legacy-pause 恢复逻辑已取消；当前运行阶段连续编号为 P0–P8。原 P7/P8/P9 的持久化字段前缀保留，兼容服务器历史记录。
+- 每轮严格按 `P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8` 执行。P0/P1/P2 必须扫描；P3 仅在 raw deficit `< 0` 时执行；P4 更新本地队列；P2 的异常 OID 扫描仅在 raw deficit `< -100` 时执行；P5 只受自己的债务重组条件控制；P6 无余额和 action-limit 门槛，只做本地累计与入队；P7 在重新读取的 withdrawable 严格 `< 1` 时执行；P8 检查每个币种每边的非 reduce-only 挂单名义价值。
 - P2/P3 的限价单使用 ALO。若价格已经穿盘、ALO 被 post-only 拒绝，或与同侧已有 active 单距离不足，会沿远离盘口方向每次外移 `1 * gap` 后继续尝试；距离检查只看真实 active 单，不把旧 paused 记录当占位。P3 每次只处理当前队列目标，下一项等待后续队列处理。
 - 旧 P0/P4 市价意图用 cloid 对账，确保已成交数量及已生成的 near/far 子单得到完整衔接。
-- v2 生命周期不再执行 top-up、每侧 active-cap、固定 16 格、dense regrid、ROE/risk-density 暂停、普通 pause/recovery 或保活单逻辑。
+- v2 生命周期不再执行 top-up、每侧固定数量 16 张的 active 单上限、dense regrid、ROE/risk-density 暂停、普通 pause/recovery 或保活单逻辑；P8 的每侧名义价值上限仍生效。
 - Worker 继续输出 Info/Exchange/API 初始化调用的耗时统计，并把完整明细追加到 `logs/trail-api-timing.jsonl`。
 
 ### 查询和取消
