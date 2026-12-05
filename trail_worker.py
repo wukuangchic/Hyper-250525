@@ -116,7 +116,6 @@ GRID_P5_MIN_ACTIVE_PER_SIDE = 5
 GRID_P5_MIN_ORDER_AGE_SECONDS = 10 * 60
 GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("1")
 GRID_P3_P7_DEFERRED_STATUS = "p3_p7_deferred"
-GRID_MIN_NOTIONAL_DEFERRED_RESULT = "minimum_notional_deferred"
 GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT = "zero_target_capacity_deferred"
 GRID_P3_MAX_RESTORES_PER_RUN = 10
 GRID_PANIC_RATIO_LEGACY_DEFAULT_THRESHOLDS = {
@@ -6969,23 +6968,30 @@ def lifecycle_submit_order(
     order["audit_deficit"] = raw_action_limit_deficit(cache)
 
     def defer(error_text: str) -> str:
-        if (
-            lifecycle_leg(order) == 1
-            and not bool(order.get("zero_target_reduce_only"))
-            and is_min_order_value_error_text(error_text)
-        ):
-            size = decimal_or_none(order.get("size")) or Decimal("0")
-            price = decimal_or_none(order.get("price", order.get("limit_px"))) or Decimal("0")
-            if size > 0 and price > 0:
-                order["oid"] = None
-                order["status"] = GRID_P8_REACCUMULATE_STATUS
-                order["last_error"] = error_text
-                order["p8_reaccumulate_at"] = now
-                order["p8_reaccumulate_price"] = decimal_to_plain(price)
-                order["p8_reaccumulate_value"] = decimal_to_plain(size * price)
-                order["p8_reaccumulate_reason"] = "minimum_order_value_rejected"
-                order.pop("p3_queue_seq", None)
-                return GRID_P8_REACCUMULATE_STATUS
+        if is_min_order_value_error_text(error_text):
+            order["oid"] = None
+            order["status"] = GRID_CHAIN_DEBT_STATUS
+            order["last_error"] = error_text
+            order["chain_debt_at"] = now
+            order.pop("margin_at", None)
+            lifecycle_record_p3_queue_reason(
+                order, f"最低下单金额拒绝；size 已按最小单位逐步重试：{error_text}"
+            )
+            lifecycle_assign_p3_queue_seq(
+                order, cache, reason=f"最低下单金额拒绝，独立保留 P3：{error_text}"
+            )
+            audit_grid_action(
+                "grid_minimum_notional_step_retry_deferred",
+                coin=coin,
+                grid_id=row.get("id"),
+                economic_chain_id=economic_chain_id(row, order),
+                source_oid=order.get("source_oid"),
+                p3_queue_seq=order.get("p3_queue_seq"),
+                size=decimal_to_plain(order.get("size")),
+                price=decimal_to_plain(order.get("price", order.get("limit_px"))),
+                last_error=error_text,
+            )
+            return GRID_CHAIN_DEBT_STATUS
         result = lifecycle_mark_deferred_or_discarded(order, now, error_text)
         lifecycle_assign_p3_queue_seq(
             order, cache, reason=f"P3 恢复下单未成功：{error_text}"
@@ -7064,6 +7070,57 @@ def lifecycle_submit_order(
             allow_non_reduce_only_fallback=False,
         )
 
+    min_notional_step_retry_attempted = False
+
+    def submit_with_min_notional_step_retry() -> tuple[int | None, str, dict[str, Any] | None]:
+        nonlocal min_notional_step_retry_attempted
+        try:
+            return submit_grid_child_order(
+                exchange,
+                coin,
+                order,
+                cache,
+                increment_iteration=not force_gtc,
+            )
+        except RuntimeError as exc:
+            error_text = str(exc)
+            if (
+                min_notional_step_retry_attempted
+                or not is_min_order_value_error_text(error_text)
+            ):
+                raise
+            old_size = decimal_or_none(order.get("size")) or Decimal("0")
+            step = Decimal(1).scaleb(-int(asset["szDecimals"]))
+            bump_grid_order_size_one_step(asset, order)
+            new_size = decimal_or_none(order.get("size")) or Decimal("0")
+            if new_size <= old_size:
+                raise
+            min_notional_step_retry_attempted = True
+            retry_count = int(order.get("minimum_notional_step_retry_count") or 0) + 1
+            order["minimum_notional_step_retry_count"] = retry_count
+            order["minimum_notional_step_retry_at"] = now
+            audit_grid_action(
+                "grid_minimum_notional_size_step_retry",
+                coin=coin,
+                grid_id=row.get("id"),
+                economic_chain_id=economic_chain_id(row, order),
+                source_oid=order.get("source_oid"),
+                p3_queue_seq=order.get("p3_queue_seq"),
+                from_size=decimal_to_plain(old_size),
+                to_size=decimal_to_plain(new_size),
+                step=decimal_to_plain(step),
+                price=decimal_to_plain(order.get("price", order.get("limit_px"))),
+                retry_count=retry_count,
+                rejection=error_text,
+            )
+            return submit_grid_child_order(
+                exchange,
+                coin,
+                order,
+                cache,
+                increment_iteration=False,
+            )
+
     for attempt in range(GRID_ALO_PRICE_ATTEMPT_LIMIT):
         price = decimal_or_none(order.get("price", order.get("limit_px")))
         side = str(order.get("side") or "")
@@ -7087,40 +7144,6 @@ def lifecycle_submit_order(
                 order["p8_reaccumulate_price"] = decimal_to_plain(price)
                 order["p8_reaccumulate_value"] = decimal_to_plain(size * price)
                 return GRID_P8_REACCUMULATE_STATUS
-        # Leg-0 restores may retain their original fill size after prices fall.
-        # Keep that obligation intact instead of expanding it, discarding it,
-        # or repeatedly asking the exchange to accept a sub-minimum opening.
-        # Reduce-only closes retain the exchange's existing small-close path;
-        # check after P3's capacity fallback, which may turn a close into risk.
-        size = decimal_or_none(order.get("size")) or Decimal("0")
-        minimum = max(MIN_NOTIONAL, decimal_or_none(row.get("min_order_value")) or MIN_NOTIONAL)
-        if (
-            lifecycle_leg(order) == 0
-            and bool(order.get("preserve_fill_size"))
-            and not reduce_only
-            and size > 0
-            and size * price < minimum
-        ):
-            signature = [decimal_to_plain(price), decimal_to_plain(size), decimal_to_plain(minimum)]
-            if order.get("minimum_notional_deferred_signature") != signature:
-                audit_grid_action(
-                    "grid_minimum_notional_deferred", coin=coin, grid_id=row.get("id"),
-                    economic_chain_id=economic_chain_id(row, order),
-                    price=signature[0], size=signature[1], minimum=signature[2],
-                    notional=decimal_to_plain(size * price),
-                )
-                order["minimum_notional_deferred_at"] = now
-                order["minimum_notional_deferred_signature"] = signature
-            order["oid"] = None
-            order["status"] = GRID_CHAIN_DEBT_STATUS
-            order.setdefault("chain_debt_at", now)
-            order.pop("margin_at", None)
-            order["last_error"] = "minimum order value not met; preserved leg-0 size; deferred locally"
-            lifecycle_assign_p3_queue_seq(
-                order, cache, reason="P3 恢复单低于交易所最小金额，保留到后续重试"
-            )
-            return GRID_MIN_NOTIONAL_DEFERRED_RESULT
-        order.pop("minimum_notional_deferred_signature", None)
         p3_p9_projection = None
         if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3:
             account_key = lifecycle_row_account_key(
@@ -7188,13 +7211,7 @@ def lifecycle_submit_order(
                 )
                 return GRID_P3_P7_DEFERRED_STATUS
         try:
-            oid, state, submit_status = submit_grid_child_order(
-                exchange,
-                coin,
-                order,
-                cache,
-                increment_iteration=not force_gtc,
-            )
+            oid, state, submit_status = submit_with_min_notional_step_retry()
         except GridPostOnlyRejected as exc:
             if force_gtc or not search_outward:
                 return defer(str(exc))
@@ -7999,35 +8016,6 @@ def lifecycle_accumulate_p8_partial_debt(
     return True
 
 
-def lifecycle_migrate_min_rejected_debts_to_p8(row: dict[str, Any], now: int) -> int:
-    """Move persisted leg-1 minimum-value rejects out of P3 and into P8."""
-    levels = row.setdefault("levels", [])
-    migrated = 0
-    for entry in list(levels):
-        if (
-            not isinstance(entry, dict)
-            or bool(entry.get("zero_target_reduce_only"))
-            or lifecycle_leg(entry) != 1
-            or str(entry.get("status") or "") not in {
-                GRID_MARGIN_STATUS,
-                GRID_CHAIN_DEBT_STATUS,
-                GRID_P8_REACCUMULATE_STATUS,
-            }
-            or not is_min_order_value_error_text(str(entry.get("last_error") or ""))
-        ):
-            continue
-        size = decimal_or_none(entry.get("size")) or Decimal("0")
-        price = decimal_or_none(entry.get("price", entry.get("limit_px"))) or Decimal("0")
-        if not lifecycle_accumulate_p8_partial_debt(row, entry, size, price, now):
-            continue
-        levels.remove(entry)
-        migrated += 1
-    if migrated:
-        row["p8_min_reject_migrated"] = int(row.get("p8_min_reject_migrated") or 0) + migrated
-        row["p8_min_reject_migrated_at"] = now
-    return migrated
-
-
 def lifecycle_merge_p8_bucket(row: dict[str, Any], incoming: dict[str, Any], now: int) -> None:
     """Merge a migrated P8 remainder into the row's side bucket."""
     side = str(incoming.get("side") or "")
@@ -8420,7 +8408,6 @@ def lifecycle_process_fills(
             levels.remove(source)
         if result in {
             "submitted", GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS,
-            GRID_MIN_NOTIONAL_DEFERRED_RESULT,
         }:
             levels.append(child)
         elif result == GRID_P8_REACCUMULATE_STATUS:
@@ -9171,8 +9158,6 @@ def maintain_grid_p8(row: dict[str, Any], cache: dict[str, Any]) -> tuple[dict[s
     now = int(cache.setdefault("now", int(time.time())))
     changed = migrate_grid_lifecycle(row, now)
     changed = initialize_lifecycle_iterations(row) or changed
-    migrated = lifecycle_migrate_min_rejected_debts_to_p8(row, now)
-    changed = bool(migrated) or changed
     oversized_migrated = lifecycle_migrate_oversized_p8_debts(row, now, cache)
     changed = bool(oversized_migrated) or changed
     promoted, p8_changed = lifecycle_process_p8(row, now, cache)
@@ -9208,8 +9193,6 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         row["lifecycle_mid"] = decimal_to_plain(ctx["current_mid"])
     changed = migrate_grid_lifecycle(row, ctx["now"])
     changed = initialize_lifecycle_iterations(row) or changed
-    migrated = lifecycle_migrate_min_rejected_debts_to_p8(row, ctx["now"])
-    changed = bool(migrated) or changed
     oversized_migrated = lifecycle_migrate_oversized_p8_debts(row, ctx["now"], cache)
     changed = bool(oversized_migrated) or changed
     levels = row.setdefault("levels", [])
@@ -9353,7 +9336,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     allow_non_reduce_only_fallback=not bool(entry.get("zero_target_reduce_only")),
                 )
                 changed = True
-                if result in {GRID_MIN_NOTIONAL_DEFERRED_RESULT, GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT}:
+                if result == GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT:
                     # A local eligibility check did not spend a restore action.
                     # Keep its queue sequence while allowing other eligible debt.
                     cache["lifecycle_p3_restore_attempts"] = max(

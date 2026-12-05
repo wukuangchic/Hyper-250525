@@ -48,32 +48,40 @@ class GridRecoveryGuardTests(unittest.TestCase):
             self.assertFalse(worker.grid_row_recoverable_from_error(
                 {"type": "grid", "status": status, "coin": "HYPE", "error": error}))
 
-    def test_subminimum_leg_zero_stays_same_chain_without_exchange_retries(self):
+    def test_minimum_value_rejections_add_one_size_step_and_keep_leg_zero_in_p3(self):
         row, order = self.fixture()
+        attempted_sizes = []
+
+        def reject_minimum(exchange, coin, submitted, *args, **kwargs):
+            attempted_sizes.append(submitted["size"])
+            raise RuntimeError("Order must have minimum value of $10")
+
         with patch.object(worker, "submit_grid_child_order") as submit, \
              patch.object(worker, "audit_grid_action") as audit:
+            submit.side_effect = reject_minimum
             for _ in range(3):
-                self.assertEqual(self.submit(row, order), worker.GRID_MIN_NOTIONAL_DEFERRED_RESULT)
-            submit.assert_not_called()
-            self.assertEqual(audit.call_count, 1)
-        for key, value in {"size": "0.11", "economic_chain_id": "C2609211801mDys",
-                           "p3_queue_seq": 42, "chain_debt_at": 100, "iteration": 26220,
-                           "status": "chain_debt"}.items():
-            self.assertEqual(order[key], value)
+                self.assertEqual(self.submit(row, order), worker.GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(attempted_sizes, ["0.11", "0.12", "0.12", "0.13", "0.13", "0.14"])
+        self.assertEqual(submit.call_count, 6)
+        self.assertEqual(order["size"], "0.14")
+        self.assertEqual(order["economic_chain_id"], "C2609211801mDys")
+        self.assertEqual(order["p3_queue_seq"], 42)
+        self.assertEqual(order["chain_debt_at"], 123)
+        self.assertEqual(order["iteration"], 26220)
+        self.assertEqual(order["status"], "chain_debt")
+        self.assertEqual(audit.call_count, 6)
         self.assertEqual(row["levels"], [order])
 
     def test_qualifying_size_or_price_resumes_and_boundary_ten_is_valid(self):
         for size, price in [("0.14", "76.051"), ("0.11", "100"), ("0.1", "100")]:
             with self.subTest(size=size, price=price):
                 row, order = self.fixture()
-                with patch.object(worker, "audit_grid_action"):
-                    self.submit(row, order)
                 order.update(size=size, price=price, limit_px=price)
                 with patch.object(worker, "submit_grid_child_order", return_value=(99, "active", {"resting": {"oid": 99}})) as submit:
                     self.assertEqual(self.submit(row, order), "submitted")
                     submit.assert_called_once()
                 self.assertEqual(order["size"], size)
-                self.assertNotIn("minimum_notional_deferred_signature", order)
+                self.assertNotIn("minimum_notional_step_retry_count", order)
 
     def test_small_reduce_only_close_is_not_blocked(self):
         row, order = self.fixture()
@@ -82,15 +90,22 @@ class GridRecoveryGuardTests(unittest.TestCase):
             submit.assert_called_once()
             self.assertTrue(order["reduce_only"])
 
-    def test_protected_reverse_debt_is_kept_without_expansion_or_discard(self):
+    def test_protected_reverse_debt_keeps_protection_when_minimum_retry_fails(self):
         row, order = self.fixture()
         order.update(p10_never_cancel=True, p10_restore=True)
-        with patch.object(worker, "submit_grid_child_order") as submit, \
+        attempted_sizes = []
+
+        def reject_minimum(exchange, coin, submitted, *args, **kwargs):
+            attempted_sizes.append(submitted["size"])
+            raise RuntimeError("minTradeNtlRejected")
+
+        with patch.object(worker, "submit_grid_child_order", side_effect=reject_minimum) as submit, \
              patch.object(worker, "audit_grid_action"):
-            self.assertEqual(self.submit(row, order), worker.GRID_MIN_NOTIONAL_DEFERRED_RESULT)
-            submit.assert_not_called()
+            self.assertEqual(self.submit(row, order), worker.GRID_CHAIN_DEBT_STATUS)
+            self.assertEqual(attempted_sizes, ["0.11", "0.12"])
+            self.assertEqual(submit.call_count, 2)
         self.assertTrue(order["p10_never_cancel"])
-        self.assertEqual(order["size"], "0.11")
+        self.assertEqual(order["size"], "0.12")
         self.assertEqual(order["status"], "chain_debt")
 
     def test_guard_checks_effective_price_after_outward_search(self):
@@ -113,13 +128,13 @@ class GridRecoveryGuardTests(unittest.TestCase):
         cache = {"grid_action_phase": "p3", "grid_rows": [row]}
         with patch.object(worker, "grid_reduce_only_available_size", return_value=(Decimal("0"), Decimal("0.9"))), \
              patch.object(worker, "audit_grid_action"), \
-             patch.object(worker, "submit_grid_child_order") as submit:
+             patch.object(worker, "submit_grid_child_order", return_value=(99, "active", {})) as submit:
             self.assertEqual(self.submit(row, order, cache, position="-0.9"),
-                             worker.GRID_MIN_NOTIONAL_DEFERRED_RESULT)
-            submit.assert_not_called()
+                             "submitted")
+            submit.assert_called_once()
             self.assertFalse(order["reduce_only"])
 
-    def test_p2_retains_locally_deferred_child_after_consuming_confirmed_fill(self):
+    def test_p2_minimum_rejection_retries_and_retains_child_as_p3_debt(self):
         row, child = self.fixture()
         source = {"side": "sell", "is_buy": False, "status": "filled",
                   "replacement_pending": True, "grid_leg": 1, "oid": 9,
@@ -131,17 +146,57 @@ class GridRecoveryGuardTests(unittest.TestCase):
                "position_value": Decimal("70.2"), "current_mid": Decimal("78"),
                "best_bid": Decimal("77.99"), "best_ask": Decimal("78.01"),
                "open_orders": [], "open_oids": set(), "fills_by_oid": {}}
+        attempted_sizes = []
+
+        def reject_minimum(exchange, coin, submitted, *args, **kwargs):
+            attempted_sizes.append(submitted["size"])
+            raise RuntimeError("Order must have minimum value of $10")
+
         with patch.object(worker, "lifecycle_replacement_from_fill", return_value=child), \
              patch.object(worker, "audit_grid_action"), \
-             patch.object(worker, "submit_grid_child_order") as submit:
+             patch.object(worker, "submit_grid_child_order", side_effect=reject_minimum) as submit:
             count, changed = worker.lifecycle_process_fills(row, ctx, {})
-            submit.assert_not_called()
+            self.assertEqual(attempted_sizes, ["0.11", "0.12"])
+            self.assertEqual(submit.call_count, 2)
         self.assertTrue(changed)
         self.assertEqual(count, 0)
         self.assertEqual(row["levels"], [child])
         self.assertEqual(child["status"], "chain_debt")
-        self.assertEqual(child["size"], "0.11")
+        self.assertEqual(child["size"], "0.12")
         self.assertFalse(source["replacement_pending"])
+
+    def test_btc_minimum_rejection_retries_with_one_sz_decimals_unit(self):
+        row = {
+            "id": "btc-grid", "type": "grid", "status": "active", "coin": "BTC",
+            "network": "mainnet", "account": "0xabc", "grid_lifecycle_version": 2,
+            "min_order_value": "10", "sz_decimals": 5, "gap_rate": "0.0005",
+            "levels": [],
+        }
+        order = worker.grid_order_entry(
+            row, "BTC", {"szDecimals": 5, "maxLeverage": 20}, True,
+            Decimal("43296"), False, size=Decimal("0.00023"), preserve_size=True,
+        )
+        order.update(status="chain_debt", grid_leg=1, p3_queue_seq=1, preserve_fill_size=True)
+        attempted_sizes = []
+
+        def reject_then_accept(exchange, coin, submitted, *args, **kwargs):
+            attempted_sizes.append(submitted["size"])
+            if len(attempted_sizes) == 1:
+                raise RuntimeError("Order must have minimum value of $10")
+            return 99, "active", {"resting": {"oid": 99}}
+
+        with patch.object(worker, "submit_grid_child_order", side_effect=reject_then_accept), \
+             patch.object(worker, "audit_grid_action"):
+            result = worker.lifecycle_submit_order(
+                object(), "BTC", order, 123, row,
+                {"szDecimals": 5, "maxLeverage": 20}, Decimal("0"), Decimal("43296"),
+                Decimal("43295"), Decimal("43297"), set(), [], {}, search_outward=False,
+            )
+
+        self.assertEqual(result, "submitted")
+        self.assertEqual(attempted_sizes, ["0.00023", "0.00024"])
+        self.assertEqual(order["size"], "0.00024")
+        self.assertEqual(order["plan"]["size"], Decimal("0.00024"))
 
     def test_matching_existing_subminimum_order_is_adopted_before_guard(self):
         row, order = self.fixture()
@@ -152,7 +207,7 @@ class GridRecoveryGuardTests(unittest.TestCase):
             submit.assert_not_called()
         self.assertEqual(order["oid"], 99)
 
-    def test_local_deferral_does_not_spend_p3_budget_or_block_next_eligible_debt(self):
+    def test_minimum_value_reject_uses_p3_budget_and_keeps_queue_sequence(self):
         row, order = self.fixture()
         next_order = copy.deepcopy(order)
         next_order.update(size="0.14", p3_queue_seq=43, economic_chain_id="next-chain")
@@ -168,17 +223,27 @@ class GridRecoveryGuardTests(unittest.TestCase):
             "open_orders": [], "open_oids": set(), "fills_by_oid": {},
         }
         cache = {"grid_rows": [row], "grid_action_phase": "p3", "action_limit_headroom": 200}
+        attempted = []
+
+        def reject_first_debt(exchange, coin, submitted, *args, **kwargs):
+            attempted.append((submitted, submitted["size"]))
+            if submitted is order:
+                raise RuntimeError("minTradeNtlRejected")
+            return 99, "active", {}
+
         with patch.object(worker, "lifecycle_context", return_value=ctx), \
              patch.object(worker, "audit_grid_action"), \
-             patch.object(worker, "submit_grid_child_order", return_value=(99, "active", {})) as submit:
+             patch.object(worker, "submit_grid_child_order", side_effect=reject_first_debt) as submit:
             for candidate in [order, next_order]:
                 cache["lifecycle_p3_target"] = candidate
                 worker.maintain_grid(row, cache)
-            submit.assert_called_once()
+            self.assertEqual(submit.call_count, 2)
         self.assertEqual(cache["lifecycle_p3_restore_attempts"], 1)
         self.assertEqual(order["p3_queue_seq"], 42)
         self.assertEqual(order["status"], "chain_debt")
-        self.assertEqual(next_order["status"], "active")
+        self.assertEqual(order["size"], "0.12")
+        self.assertEqual(next_order["status"], "chain_debt")
+        self.assertEqual(len(attempted), 2)
 
 
 if __name__ == "__main__":

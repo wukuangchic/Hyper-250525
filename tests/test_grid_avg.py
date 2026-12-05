@@ -109,7 +109,6 @@ from trail_worker import (
     lifecycle_limit_return_force_non_reduce_only,
     lifecycle_mark_deferred_or_discarded,
     lifecycle_materialize_birth_intent,
-    lifecycle_migrate_min_rejected_debts_to_p8,
     lifecycle_migrate_oversized_p8_debts,
     lifecycle_prepare_economic_chain_ids,
     lifecycle_p3_pending_pool,
@@ -1271,7 +1270,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(order["size"], "1")
         self.assertEqual(order["p8_reaccumulate_value"], "9")
 
-    def test_minimum_value_rejected_leg_one_returns_to_p8(self) -> None:
+    def test_minimum_value_rejected_leg_one_adds_one_step_then_stays_p3(self) -> None:
         class MinimumRejectExchange:
             def order(self, *args, **kwargs):
                 raise RuntimeError(
@@ -1300,13 +1299,15 @@ class GridAvgTests(unittest.TestCase):
             Decimal("163.9"), Decimal("164.1"), set(), [], {}, search_outward=False,
         )
 
-        self.assertEqual(result, GRID_P8_REACCUMULATE_STATUS)
-        self.assertEqual(order["status"], GRID_P8_REACCUMULATE_STATUS)
-        self.assertEqual(order["p8_reaccumulate_value"], "1.6496")
-        self.assertEqual(order["p8_reaccumulate_reason"], "minimum_order_value_rejected")
-        self.assertNotIn("p3_queue_seq", order)
+        self.assertEqual(result, GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(order["status"], GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(order["size"], "0.02")
+        self.assertEqual(order["plan"]["size"], Decimal("0.02"))
+        self.assertEqual(order["p3_queue_seq"], 1687)
+        self.assertEqual(order["minimum_notional_step_retry_count"], 1)
+        self.assertEqual(order["last_error"], "Failed to submit grid child order: Order must have minimum value of $10. asset=110024")
 
-    def test_existing_minimum_value_debts_migrate_to_same_side_p8(self) -> None:
+    def test_legacy_minimum_value_debts_are_not_auto_migrated_to_p6(self) -> None:
         error = "Failed to submit grid child order: Order must have minimum value of $10. asset=110024"
         row = {
             "coin": "xyz:JPY", "gap_rate": "0.0002", "sz_decimals": 2,
@@ -1329,18 +1330,20 @@ class GridAvgTests(unittest.TestCase):
             ],
         }
 
-        migrated = lifecycle_migrate_min_rejected_debts_to_p8(row, 123)
+        row.update(type="grid", status="active", grid_lifecycle_version=2)
+        maintained, _changed = maintain_grid(
+            row,
+            {"grid_rows": [row], "grid_action_phase": GRID_LIFECYCLE_PHASE_P6, "now": 123},
+        )
 
-        self.assertEqual(migrated, 2)
-        self.assertEqual(len(row["levels"]), 1)
-        self.assertEqual(row["levels"][0]["p3_queue_seq"], 1689)
-        bucket = row["p8_partial_debts"][0]
-        self.assertEqual(bucket["side"], "sell")
-        self.assertEqual(bucket["size"], "0.03")
-        self.assertEqual(bucket["weighted_notional"], "4.9496")
-        self.assertEqual(row["p8_min_reject_migrated"], 2)
+        self.assertEqual(len(maintained["levels"]), 3)
+        self.assertEqual(
+            [entry["p3_queue_seq"] for entry in maintained["levels"]], [1687, 1688, 1689]
+        )
+        self.assertFalse(maintained.get("p8_partial_debts"))
+        self.assertNotIn("p8_min_reject_migrated", maintained)
 
-    def test_p3_minimum_value_reject_moves_generic_leg_one_to_p8(self) -> None:
+    def test_p3_minimum_value_reject_stays_independent_with_incremented_size(self) -> None:
         class MinimumRejectExchange:
             def order(self, *args, **kwargs):
                 raise RuntimeError("minTradeNtlRejected")
@@ -1381,10 +1384,11 @@ class GridAvgTests(unittest.TestCase):
             maintained, changed = maintain_grid(row, cache)
 
         self.assertTrue(changed)
-        self.assertEqual(maintained["levels"], [])
-        self.assertEqual(maintained["p8_partial_debts"][0]["side"], "sell")
-        self.assertEqual(maintained["p8_partial_debts"][0]["size"], "0.01")
-        self.assertEqual(maintained["p8_partial_debts"][0]["weighted_notional"], "1.6496")
+        self.assertEqual(maintained["levels"], [debt])
+        self.assertEqual(debt["status"], GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(debt["size"], "0.02")
+        self.assertEqual(debt["p3_queue_seq"], 1687)
+        self.assertFalse(maintained.get("p8_partial_debts"))
 
     def test_p3_moves_sub_ten_p8_origin_back_to_accumulator(self) -> None:
         class NoSubmitExchange:
