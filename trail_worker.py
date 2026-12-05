@@ -1949,7 +1949,7 @@ def lifecycle_zero_target_available_size(
     return max(Decimal("0"), abs(position_size) - reserved_size)
 
 
-GRID_GAP_FORMULA_VERSION = 2
+GRID_GAP_FORMULA_VERSION = 3
 
 
 def fixed_grid_gap_fields(
@@ -3062,12 +3062,25 @@ def set_grid_order_price(order: dict[str, Any], price: Decimal) -> None:
     plan["worst_notional"] = notional
 
 
+def p2_replacement_dynamic_gap(order: dict[str, Any] | None) -> Decimal | None:
+    if not isinstance(order, dict):
+        return None
+    gap = decimal_or_none(order.get("p2_replacement_effective_gap_rate"))
+    multiplier = decimal_or_none(order.get("p2_replacement_gap_multiplier"))
+    if gap is None or gap <= 0 or multiplier is None or multiplier <= 1:
+        return None
+    return gap
+
+
 def next_outward_grid_price(row: dict[str, Any], asset: dict[str, Any], order: dict[str, Any]) -> Decimal | None:
     price = decimal_or_none(order.get("price", order.get("limit_px")))
     if price is None or price <= 0:
         return None
     plan = order.get("plan")
-    if row.get("grid_gap_formula_version") == GRID_GAP_FORMULA_VERSION:
+    p2_gap = p2_replacement_dynamic_gap(order)
+    if p2_gap is not None:
+        gap = p2_gap
+    elif row.get("grid_gap_formula_version") == GRID_GAP_FORMULA_VERSION:
         gap = decimal_or_none(row.get("gap_rate"))
     else:
         gap = decimal_or_none(plan.get("grid_gap")) if isinstance(plan, dict) else None
@@ -3089,7 +3102,8 @@ def paused_only_grid_price_blocker(
     price = decimal_or_none(order.get("price", order.get("limit_px")))
     if not side or price is None or price <= 0:
         return None
-    threshold = price * Decimal(str(row["gap_rate"])) * GRID_ALO_SPACING_MULTIPLIER
+    gap = p2_replacement_dynamic_gap(order) or Decimal(str(row["gap_rate"]))
+    threshold = price * gap * GRID_ALO_SPACING_MULTIPLIER
     blockers = [
         entry
         for entry in grid_price_occupancy_entries(row, side)
@@ -3344,7 +3358,7 @@ def replacement_order_from_fill(
     position_value_abs = abs(position_value)
     gap_multiplier = Decimal("1")
     if position_value_abs > Decimal("10") and grid_order_would_add_risk(position_size, next_is_buy):
-        gap_multiplier = Decimal(str(math.log10(float(position_value_abs))))
+        gap_multiplier = Decimal(str(math.log(float(position_value_abs))))
     gap = base_gap * gap_multiplier
     if gap <= 0 or (next_is_buy and gap >= Decimal("1")):
         return None
@@ -3769,13 +3783,15 @@ def active_price_too_close(
     exclude: dict[str, Any] | None = None,
     spacing_multiplier: Decimal = Decimal("0.75"),
 ) -> bool:
+    gap = p2_replacement_dynamic_gap(exclude) or Decimal(str(row["gap_rate"]))
+    threshold = price * gap * spacing_multiplier
     for entry in grid_price_occupancy_entries(row, side):
         if exclude is not None and entry is exclude:
             continue
         existing = decimal_or_none(entry.get("price", entry.get("limit_px")))
         if existing is None or existing <= 0:
             continue
-        if abs(existing - price) <= price * Decimal(str(row["gap_rate"])) * spacing_multiplier:
+        if abs(existing - price) <= threshold:
             return True
     return False
 
@@ -8086,7 +8102,7 @@ def lifecycle_active_price_too_close(
     *,
     exclude: dict[str, Any] | None = None,
 ) -> bool:
-    gap = Decimal(str(row["gap_rate"]))
+    gap = p2_replacement_dynamic_gap(exclude) or Decimal(str(row["gap_rate"]))
     threshold = price * gap * GRID_ALO_SPACING_MULTIPLIER
     for entry in row.get("levels") or []:
         if not isinstance(entry, dict) or entry is exclude:
@@ -8151,7 +8167,7 @@ def lifecycle_replacement_from_fill(
     position_value_abs = abs(position_value)
     gap_multiplier = Decimal("1")
     if position_value_abs > Decimal("10") and grid_order_would_add_risk(position_size, is_buy):
-        gap_multiplier = Decimal(str(math.log10(float(position_value_abs))))
+        gap_multiplier = Decimal(str(math.log(float(position_value_abs))))
     gap = base_gap * gap_multiplier
     if gap <= 0 or (is_buy and gap >= Decimal("1")):
         return None

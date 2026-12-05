@@ -117,7 +117,7 @@ TRAIL_ACTION_AUDIT_PATH = RUNTIME_DIR / "logs" / "trail-action-audit.jsonl"
 ECONOMIC_LEDGER_DB_PATH = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
 SYMMETRIC_SIDE_ALIASES = {"both"}
 GRID_SIDE_ALIASES = {"grid"}
-DEFAULT_GRID_GAP_LABEL = ["auto-minTick", "auto-takerFee", "auto-makerFee"]
+DEFAULT_GRID_GAP_LABEL = ["auto-minTick", "auto-2xMakerFee"]
 DEFAULT_GRID_RANGE = ["auto", "auto"]
 GRID_TARGET_ORDERS_PER_SIDE = 16
 GRID_AVG_ASYMPTOTIC_SCALE = Decimal("0.404631578947368516")
@@ -3572,17 +3572,16 @@ def resolve_grid_gap(
     sz_decimals = int(asset["szDecimals"])
     gap = max(minimum_grid_gap(start_px, sz_decimals), minimum_grid_gap(end_px, sz_decimals))
     fee_rates = effective_perp_fee_rates(info, account, asset, dex)
-    taker_fee = fee_rates.get("taker_effective")
     maker_fee = fee_rates.get("maker_effective")
-    if taker_fee is None or maker_fee is None:
-        raise ValueError("grid default --gap requires effective taker and maker fees; specify --gap explicitly")
-    fee_gap = taker_fee + maker_fee
-    if fee_gap <= 0:
-        raise ValueError("grid default --gap resolved to a non-positive fee gap; specify --gap explicitly")
+    if maker_fee is None:
+        raise ValueError("grid default --gap requires the effective maker fee; specify --gap explicitly")
+    fee_gap = Decimal("2") * maker_fee
 
     total_gap = gap + fee_gap
+    if total_gap <= 0:
+        raise ValueError("grid default --gap resolved to a non-positive gap; specify --gap explicitly")
     args.resolved_grid_gap_spec = [
-        f"{format_rate_percent(total_gap)} (minTick {format_rate_percent(gap)} + taker {format_rate_percent(taker_fee)} + maker {format_rate_percent(maker_fee)})"
+        f"{format_rate_percent(total_gap)} (minTick {format_rate_percent(gap)} + 2 x maker {format_rate_percent(maker_fee)})"
     ]
     return gap, fee_gap
 
@@ -3602,15 +3601,14 @@ def resolve_grid_spacing(
     sz_decimals = int(asset["szDecimals"])
     min_gap = minimum_grid_gap(anchor_px, sz_decimals)
     fee_rates = effective_perp_fee_rates(info, account, asset, dex)
-    taker_fee = fee_rates.get("taker_effective")
     maker_fee = fee_rates.get("maker_effective")
-    if taker_fee is None or maker_fee is None:
-        raise ValueError("grid default --gap requires effective taker and maker fees; specify --gap explicitly")
-    spacing = min_gap + taker_fee + maker_fee
+    if maker_fee is None:
+        raise ValueError("grid default --gap requires the effective maker fee; specify --gap explicitly")
+    spacing = min_gap + Decimal("2") * maker_fee
     if spacing <= 0:
         raise ValueError("grid default --gap resolved to a non-positive spacing; specify --gap explicitly")
     args.resolved_grid_gap_spec = [
-        f"{format_rate_percent(spacing)} (minTick {format_rate_percent(min_gap)} + taker {format_rate_percent(taker_fee)} + maker {format_rate_percent(maker_fee)})"
+        f"{format_rate_percent(spacing)} (minTick {format_rate_percent(min_gap)} + 2 x maker {format_rate_percent(maker_fee)})"
     ]
     return spacing
 
@@ -6368,7 +6366,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--gap",
         nargs="+",
-        help="Grid spacing. Default, or 0: min price tick percent + effective taker fee + effective maker fee. E.g. 0.15%%.",
+        help="Grid spacing. Default, or 0: min price tick percent + 2 x effective maker fee. E.g. 0.15%%.",
     )
     parser.add_argument("--market", action="store_true", help="Submit as a market order using IOC with slippage protection.")
     parser.add_argument("--slippage", default=DEFAULT_SLIPPAGE, help="Market slippage protection. Default: 0.05. Also accepts 5%%.")

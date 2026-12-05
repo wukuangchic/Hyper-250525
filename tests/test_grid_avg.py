@@ -141,6 +141,7 @@ from trail_worker import (
     mark_missing_order_confirmed_open,
     mark_pending_cancel_confirmed_cancelled,
     mark_withdrawable_protected_restore_submitted,
+    next_outward_grid_price,
     modify_trail_stop,
     move_grid_order_away_from_active,
     near_grid_orders_if_stale,
@@ -4495,10 +4496,10 @@ class GridAvgTests(unittest.TestCase):
                 spacing = resolve_grid_spacing(args, object(), "account", {"szDecimals": 3}, "", Decimal("400"))
 
             self.assertTrue(is_auto_grid_gap(value))
-            self.assertEqual(spacing, Decimal("0.000550"))
+            self.assertEqual(spacing, Decimal("0.000250"))
             self.assertEqual(
                 args.resolved_grid_gap_spec,
-                ["0.0550% (minTick 0.0050% + taker 0.0400% + maker 0.0100%)"],
+                ["0.0250% (minTick 0.0050% + 2 x maker 0.0100%)"],
             )
 
     def test_hip3_grid_gap_uses_asset_deployer_fee_scale(self) -> None:
@@ -4524,11 +4525,11 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(
             spacing,
-            Decimal("0.0001153350867594712704234294476"),
+            Decimal("0.00005773508675947127042342944756"),
         )
         self.assertEqual(
             args.resolved_grid_gap_spec,
-            ["0.0115% (minTick 0.0000% + taker 0.0086% + maker 0.0029%)"],
+            ["0.0058% (minTick 0.0000% + 2 x maker 0.0029%)"],
         )
 
     def test_grid_gap_positive_still_uses_explicit_spacing(self) -> None:
@@ -9731,7 +9732,7 @@ class GridAvgTests(unittest.TestCase):
         )
         self.assertIsNotNone(replacement)
         self.assertEqual(replacement["size"], "0.1")
-        self.assertEqual(replacement["plan"]["grid_gap"], Decimal("0.02"))
+        self.assertEqual(replacement["plan"]["grid_gap"], Decimal("0.04605170185988092"))
 
         reverting_replacement = replacement_order_from_fill(
             row,
@@ -9791,9 +9792,9 @@ class GridAvgTests(unittest.TestCase):
         )
         self.assertIsNotNone(add_to_short)
         self.assertEqual(add_to_short["side"], "sell")
-        self.assertEqual(add_to_short["plan"]["grid_gap"], Decimal("0.02"))
-        self.assertEqual(add_to_short["p2_replacement_gap_multiplier"], "2")
-        self.assertEqual(add_to_short["price"], "91.8")
+        self.assertEqual(add_to_short["plan"]["grid_gap"], Decimal("0.04605170185988092"))
+        self.assertEqual(add_to_short["p2_replacement_gap_multiplier"], "4.605170185988092")
+        self.assertEqual(add_to_short["price"], "94.145")
 
         reduce_short = replacement_order_from_fill(
             row, "BTC", asset, Decimal("90"), False,
@@ -9861,11 +9862,11 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(len(row["levels"]), 1)
             child = row["levels"][0]
             self.assertEqual(child["side"], "sell")
-            self.assertEqual(child["price"], "91.8")
-            self.assertEqual(child["plan"]["grid_gap"], Decimal("0.02"))
+            self.assertEqual(child["price"], "94.145")
+            self.assertEqual(child["plan"]["grid_gap"], Decimal("0.04605170185988092"))
             self.assertEqual(child["p2_replacement_base_gap_rate"], "0.01")
-            self.assertEqual(child["p2_replacement_effective_gap_rate"], "0.02")
-            self.assertEqual(child["p2_replacement_gap_multiplier"], "2")
+            self.assertEqual(child["p2_replacement_effective_gap_rate"], "0.04605170185988092")
+            self.assertEqual(child["p2_replacement_gap_multiplier"], "4.605170185988092")
             self.assertEqual(child["p2_replacement_position_value_at_creation"], "100")
             self.assertEqual(row["gap_rate"], "0.01")
 
@@ -9902,6 +9903,29 @@ class GridAvgTests(unittest.TestCase):
         self.assertIsNotNone(boundary_child)
         self.assertEqual(boundary_child["plan"]["grid_gap"], Decimal("0.01"))
         self.assertEqual(boundary_child["p2_replacement_gap_multiplier"], "1")
+
+    def test_p2_dynamic_gap_controls_outward_retry_and_alo_spacing(self) -> None:
+        dynamic = {
+            "side": "sell",
+            "is_buy": False,
+            "status": "active",
+            "price": "100",
+            "p2_replacement_effective_gap_rate": "0.04",
+            "p2_replacement_gap_multiplier": "4",
+        }
+        row = {
+            "gap_rate": "0.01",
+            "grid_gap_formula_version": 3,
+            "levels": [
+                {"side": "sell", "status": "active", "price": "103.5"},
+                dynamic,
+            ],
+        }
+
+        self.assertEqual(next_outward_grid_price(row, {"szDecimals": 2}, dynamic), Decimal("104"))
+        self.assertTrue(lifecycle_active_price_too_close(
+            row, "sell", Decimal("100"), exclude=dynamic,
+        ))
 
     def test_long_multiplier_is_asymptotic_to_position_bounds(self) -> None:
         cases = (
