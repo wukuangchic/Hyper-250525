@@ -2357,6 +2357,8 @@ def query_console_view(args: argparse.Namespace) -> None:
     p4_view: list[dict[str, str]] = []
     orders_by_coin: dict[str, dict[str, Any]] = {}
     batch_rows = load_server_batch()
+    chain_profits = load_economic_chain_profit_map()
+    grid_entries_by_oid: dict[int, dict[str, Any]] = {}
     saved_gap_by_coin: dict[str, Decimal] = {}
     resolved_asset_by_coin: dict[str, tuple[str, dict[str, Any]]] = {}
     for row in batch_rows:
@@ -2366,6 +2368,14 @@ def query_console_view(args: argparse.Namespace) -> None:
             continue
         if str(row.get("account") or "").lower() != account.lower():
             continue
+        if row.get("type") == "grid":
+            for entry in row.get("levels") or []:
+                if not isinstance(entry, dict) or entry.get("oid") is None:
+                    continue
+                try:
+                    grid_entries_by_oid[int(entry["oid"])] = entry
+                except (TypeError, ValueError):
+                    continue
         coin_key = str(row.get("coin") or "").casefold()
         gap_rate = decimal_or_none(row.get("gap_rate"))
         if coin_key and gap_rate is not None and gap_rate > 0:
@@ -2484,6 +2494,21 @@ def query_console_view(args: argparse.Namespace) -> None:
                     None,
                 )
             direction = "long" if side_value in {"b", "buy"} else "short"
+            try:
+                oid = int(order.get("oid"))
+            except (TypeError, ValueError):
+                oid = 0
+            grid_entry = grid_entries_by_oid.get(oid)
+            if grid_entry is None:
+                economic_chain_id, leg, iteration, chain_pnl = "未归属", "-", "-", "-"
+            else:
+                economic_chain_id = str(grid_entry.get("economic_chain_id") or "未归属")
+                leg = str(grid_entry.get("grid_leg", "-"))
+                try:
+                    iteration = str(max(0, int(grid_entry.get("iteration") or 0)))
+                except (TypeError, ValueError):
+                    iteration = "0"
+                chain_pnl = economic_chain_profit_display(grid_entry, chain_profits)
             group = orders_by_coin.setdefault(
                 coin,
                 {"mid_price": format_optional_decimal(mid_value), "orders": []},
@@ -2502,6 +2527,10 @@ def query_console_view(args: argparse.Namespace) -> None:
                     "price": format_optional_decimal(price),
                     "value": format_open_order_value(order),
                     "reduce_only": bool(order.get("reduceOnly")),
+                    "economic_chain_id": economic_chain_id,
+                    "leg": leg,
+                    "iteration": iteration,
+                    "chainPnl": chain_pnl,
                     "oid": str(order.get("oid") or ""),
                 }
             )
@@ -2627,7 +2656,7 @@ def query_console_view(args: argparse.Namespace) -> None:
             }
         )
     queue_rows = format_p3_queue_rows(
-        batch_rows, args.network, account, chain_profits=load_economic_chain_profit_map()
+        batch_rows, args.network, account, chain_profits=chain_profits
     )
     print(
         json.dumps(
