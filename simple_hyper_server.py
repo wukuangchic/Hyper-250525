@@ -1586,7 +1586,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P4 新出生单记录</h3><div id="p4-births" class="empty">正在读取…</div></section>
-      <section class="panel"><h2>P5 View</h2><div id="p5" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P5 View</h2><h3 class="subpanel-title">最近100对处理结果</h3><div id="p5" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>

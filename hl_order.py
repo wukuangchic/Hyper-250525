@@ -2418,7 +2418,7 @@ def load_recent_p4_births(limit: int = 10) -> list[dict[str, str]]:
     return rows
 
 
-def load_recent_p5_restructures(limit: int = 10) -> list[dict[str, str]]:
+def load_recent_p5_restructures(limit: int = 100) -> list[dict[str, str]]:
     """Read the latest successfully repriced P5 queue pairs from the worker audit."""
     audit_files = sorted(TRAIL_ACTION_AUDIT_PATH.parent.glob("trail-action-audit.jsonl*"))
     events: list[dict[str, Any]] = []
@@ -2814,7 +2814,7 @@ def query_console_view(args: argparse.Namespace) -> None:
                 "p0_triggers": load_recent_p0_triggers(10),
                 "p4_view": p4_view,
                 "p4_births": load_recent_p4_births(10),
-                "p5_restructures": load_recent_p5_restructures(10),
+                "p5_restructures": load_recent_p5_restructures(100),
                 "withdrawable": format_optional_decimal(withdrawable),
                 "raw_deficit": raw_deficit,
                 "active_orders_by_coin": orders_by_coin_view,
