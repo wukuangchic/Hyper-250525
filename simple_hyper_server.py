@@ -1635,6 +1635,29 @@ INDEX_HTML = r"""<!doctype html>
       head.appendChild(row);
       return head;
     }
+    const moneyColumns = new Set([
+      "pnl", "withdrawable", "value", "position_value", "chainPnl",
+      "cumulative_cash_flow", "cumulative_fees", "debt_transfer_net",
+      "active_add_value", "active_reduce_value", "net_value", "debt_transfer",
+    ]);
+    function formatMoney(value) {
+      const text = String(value ?? "-").trim();
+      const match = text.match(/^([+-]?)(\d+)(?:\.(\d+))?(\s*.*)?$/);
+      if (!match) return text;
+      let whole = BigInt(match[2]);
+      const fraction = (match[3] ?? "").padEnd(3, "0");
+      let cents = BigInt(fraction.slice(0, 2));
+      if (fraction[2] >= "5") cents += 1n;
+      if (cents >= 100n) {
+        whole += 1n;
+        cents = 0n;
+      }
+      return `${match[1]}${whole}.${cents.toString().padStart(2, "0")}${match[4] ?? ""}`;
+    }
+    function displayCellValue(key, value) {
+      const text = String(value ?? "-");
+      return moneyColumns.has(key) ? formatMoney(text) : text;
+    }
     function makeTable(columns, rows, toneKey = null, mapValue = null) {
       const table = document.createElement("table");
       table.appendChild(makeTableHead(columns));
@@ -1646,7 +1669,7 @@ INDEX_HTML = r"""<!doctype html>
         for (const [key] of columns) {
           const cell = document.createElement("td");
           if (mapValue) mapValue(cell, key, item);
-          else cell.textContent = String(item[key] ?? "-");
+          else cell.textContent = displayCellValue(key, item[key]);
           row.appendChild(cell);
         }
         body.appendChild(row);
@@ -1686,7 +1709,7 @@ INDEX_HTML = r"""<!doctype html>
       const withdrawableMount = $("withdrawable");
       const deficitMount = $("raw-deficit");
       withdrawableMount.classList.toggle("empty", withdrawable == null || withdrawable === "n/a");
-      withdrawableMount.textContent = withdrawable == null || withdrawable === "n/a" ? "暂不可用" : `${withdrawable} USDC`;
+      withdrawableMount.textContent = withdrawable == null || withdrawable === "n/a" ? "暂不可用" : `${formatMoney(withdrawable)} USDC`;
       deficitMount.classList.toggle("empty", rawDeficit == null || rawDeficit === "-");
       deficitMount.textContent = rawDeficit == null || rawDeficit === "-" ? "暂不可用" : String(rawDeficit);
     }
@@ -1730,7 +1753,7 @@ INDEX_HTML = r"""<!doctype html>
           } else if (key === "reduce_only") {
             cell.textContent = item.reduce_only ? "是" : "否";
           } else {
-            cell.textContent = String(item[key] ?? "-");
+            cell.textContent = displayCellValue(key, item[key]);
           }
         }));
         section.appendChild(wrap);
@@ -1761,7 +1784,7 @@ INDEX_HTML = r"""<!doctype html>
           if (key === "side") {
             cell.textContent = item.side === "buy" ? "做多 · 买" : item.side === "sell" ? "做空 · 卖" : String(item.side ?? "-");
           } else {
-            cell.textContent = String(item[key] ?? "-");
+            cell.textContent = displayCellValue(key, item[key]);
           }
           row.appendChild(cell);
         }
@@ -1841,7 +1864,7 @@ INDEX_HTML = r"""<!doctype html>
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
-        cell.textContent = String(item[key] ?? "-");
+        cell.textContent = displayCellValue(key, item[key]);
         if (key.startsWith("buy_")) cell.className = "p5-buy";
         if (key.startsWith("sell_")) cell.className = "p5-sell";
       }));
