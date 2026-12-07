@@ -1048,27 +1048,13 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
     for candidate_buy, candidate_sell in queued_pairs:
         candidate_buy_chain_id = str(candidate_buy.get("economic_chain_id") or "").strip()
         candidate_sell_chain_id = str(candidate_sell.get("economic_chain_id") or "").strip()
-        candidate_buy_pnl = lifecycle_chain_profit_for_exit(candidate_buy, cache)
-        candidate_sell_pnl = lifecycle_chain_profit_for_exit(candidate_sell, cache)
-        chain_profit_map = cache.get("lifecycle_economic_chain_profit_map")
-        candidate_buy_summary = (
-            chain_profit_map.get(candidate_buy_chain_id)
-            if isinstance(chain_profit_map, dict)
-            else None
+        candidate_buy_pnl = lifecycle_chain_profit_for_exit(
+            candidate_buy, cache, current_mid=ctx.get("current_mid")
         )
-        candidate_sell_summary = (
-            chain_profit_map.get(candidate_sell_chain_id)
-            if isinstance(chain_profit_map, dict)
-            else None
+        candidate_sell_pnl = lifecycle_chain_profit_for_exit(
+            candidate_sell, cache, current_mid=ctx.get("current_mid")
         )
-        if (
-            candidate_buy_pnl is None
-            or candidate_sell_pnl is None
-            or not isinstance(candidate_buy_summary, dict)
-            or not isinstance(candidate_sell_summary, dict)
-            or not bool(candidate_buy_summary.get("profit_recognized"))
-            or not bool(candidate_sell_summary.get("profit_recognized"))
-        ):
+        if candidate_buy_pnl is None or candidate_sell_pnl is None:
             unconfirmed_pairs += 1
             continue
         selected_pair = (
@@ -1086,7 +1072,7 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
             "grid_p5_queue_pair_reprice_skipped",
             coin=ctx["coin"],
             unconfirmed_pair_count=unconfirmed_pairs,
-            reason="no equal-size queued pair has two confirmed chain PnLs",
+            reason="no equal-size queued pair has two confirmed mid-marked chain PnLs",
         )
         return False, 0
 
@@ -6783,6 +6769,7 @@ def lifecycle_replacement_from_fill(
     source: dict[str, Any],
     position_size: Decimal,
     position_value: Decimal,
+    net_size_after_fill: Decimal | None = None,
 ) -> dict[str, Any] | None:
     fill_price, fill_size = lifecycle_fill_price_size(source)
     base_gap = Decimal(str(row["gap_rate"]))
@@ -6816,7 +6803,11 @@ def lifecycle_replacement_from_fill(
         preserve_size=True,
     )
     order["replacement_order"] = True
-    order["grid_leg"] = 1 - lifecycle_leg(source)
+    order["grid_leg"] = (
+        (0 if abs(net_size_after_fill) <= Decimal("0.000000000001") else 1)
+        if net_size_after_fill is not None
+        else 1 - lifecycle_leg(source)
+    )
     order["source_grid_leg"] = lifecycle_leg(source)
     order["source_oid"] = source.get("oid")
     source_fill = source.get("fill")
@@ -6883,30 +6874,32 @@ def lifecycle_mark_deferred_or_discarded(
     now: int,
     error_text: str,
     cache: dict[str, Any] | None = None,
+    current_mid: Decimal | None = None,
 ) -> str:
-    """Preserve unfinished legs and unprofitable completed legs for P3."""
+    """Preserve chains in P3 unless net fills are flat and mid PnL is nonnegative."""
     order["oid"] = None
     order["last_error"] = error_text
-    leg = lifecycle_leg(order)
     preserve_restore = bool(order.get("p9_restore")) or bool(order.get("p10_restore"))
+    chain_net_size = lifecycle_chain_net_size(order, cache) if not preserve_restore else None
     chain_profit = (
-        lifecycle_chain_profit_for_exit(order, cache)
-        if leg == 0 and not preserve_restore
+        lifecycle_chain_profit_for_exit(order, cache, current_mid=current_mid)
+        if not preserve_restore
         else None
     )
-    keep_for_chain_profit = (
-        leg == 0
-        and not preserve_restore
-        and (chain_profit is None or chain_profit < 0)
+    chain_flat = (
+        chain_net_size is not None
+        and abs(chain_net_size) <= Decimal("0.000000000001")
     )
-    if (
-        leg == 1
-        or preserve_restore
-        or keep_for_chain_profit
-    ):
-        if keep_for_chain_profit:
-            profit_text = "未确认" if chain_profit is None else decimal_to_plain(chain_profit)
-            queue_reason = f"leg=0 链盈亏 {profit_text}，未达到 >= 0 退出条件；保留 P3"
+    can_exit_chain = chain_flat and chain_profit is not None and chain_profit >= 0
+    if preserve_restore or not can_exit_chain:
+        if not preserve_restore:
+            if not chain_flat:
+                net_text = "未确认" if chain_net_size is None else decimal_to_plain(chain_net_size)
+                queue_reason = f"链净成交数量为 {net_text}，不等于 0；保留 P3"
+            elif chain_profit is None:
+                queue_reason = "按中间价的链盈亏未确认；保留 P3"
+            else:
+                queue_reason = f"链盈亏 {decimal_to_plain(chain_profit)} USDC，小于 0；保留 P3"
             order["last_error"] = f"{error_text}; {queue_reason}"
         else:
             queue_reason = f"恢复下单遇到保证金不足：{error_text}" if is_insufficient_margin_text(error_text) else f"恢复下单未成功：{error_text}"
@@ -6926,20 +6919,15 @@ def lifecycle_mark_deferred_or_discarded(
     return "discarded"
 
 
-def lifecycle_chain_profit_for_exit(
+def lifecycle_chain_accounting_for_order(
     order: dict[str, Any], cache: dict[str, Any] | None
-) -> Decimal | None:
-    """Read the same recognized chain-PnL metric shown by the grid query.
-
-    A leg-0 exit is allowed only when this value is known and nonnegative.
-    If a replacement was sourced from a fill that the ledger has not ingested
-    yet, fail closed and retain the economic obligation in P3.
-    """
+) -> dict[str, Any] | None:
+    """Load confirmed fill/accounting inputs for one economic chain."""
     chain_id = str(order.get("economic_chain_id") or "").strip()
     if not chain_id or cache is None:
         return None
-    if "lifecycle_economic_chain_profit_map" not in cache:
-        profit_map: dict[str, dict[str, Any]] | None = None
+    if "lifecycle_economic_chain_accounting" not in cache:
+        metrics_map: dict[str, dict[str, Any]] | None = None
         fill_oids_by_chain: dict[str, set[str]] | None = None
         if ECONOMIC_LEDGER_DB_PATH.is_file():
             try:
@@ -6954,16 +6942,15 @@ def lifecycle_chain_profit_for_exit(
                 connection.row_factory = sqlite3.Row
                 try:
                     summaries = chain_summaries(connection)
-                    profit_map = {
+                    metrics_map = {
                         str(summary["economic_chain_id"]): {
-                            "profit": str(
-                                summary.get(
-                                    "strategy_adjusted_chain_pnl",
-                                    summary["incremental_cash_after_fees"],
-                                )
-                            ),
-                            "profit_recognized": bool(summary["profit_recognized"]),
-                            "last_fill_ms": int(summary["last_fill_ms"]),
+                            "net_size": decimal_or_none(summary.get("net_size")) or Decimal("0"),
+                            "cash_flow": decimal_or_none(summary.get("cash_flow")) or Decimal("0"),
+                            "fees": decimal_or_none(summary.get("fees")) or Decimal("0"),
+                            "debt_transfer_net": decimal_or_none(
+                                summary.get("p5_debt_transfer_net")
+                            ) or Decimal("0"),
+                            "last_fill_ms": int(summary.get("last_fill_ms") or 0),
                             "p5_debt_transfer_ids": set(
                                 summary.get("p5_debt_transfer_ids") or []
                             ),
@@ -6972,7 +6959,7 @@ def lifecycle_chain_profit_for_exit(
                     }
                     database_transfer_ids = {
                         transfer_id
-                        for summary in profit_map.values()
+                        for summary in metrics_map.values()
                         for transfer_id in summary.get("p5_debt_transfer_ids", set())
                     }
                     state_adjustments, _state_ids_by_chain, _state_transfer_ids = (
@@ -6982,19 +6969,18 @@ def lifecycle_chain_profit_for_exit(
                         )
                     )
                     for transfer_chain_id, adjustment in state_adjustments.items():
-                        summary = profit_map.setdefault(
+                        summary = metrics_map.setdefault(
                             transfer_chain_id,
                             {
-                                "profit": "0",
-                                "profit_recognized": False,
+                                "net_size": Decimal("0"),
+                                "cash_flow": Decimal("0"),
+                                "fees": Decimal("0"),
+                                "debt_transfer_net": Decimal("0"),
                                 "last_fill_ms": 0,
                                 "p5_debt_transfer_ids": set(),
                             },
                         )
-                        summary["profit"] = decimal_to_plain(
-                            (decimal_or_none(summary.get("profit")) or Decimal("0"))
-                            + adjustment
-                        )
+                        summary["debt_transfer_net"] += adjustment
                     allocated_oids: dict[str, set[str]] = {}
                     has_allocation_table = connection.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fill_chain_allocations'"
@@ -7020,16 +7006,17 @@ def lifecycle_chain_profit_for_exit(
                 finally:
                     connection.close()
             except Exception as exc:
-                profit_map = None
+                metrics_map = None
                 fill_oids_by_chain = None
                 log_event(
-                    "grid_chain_profit_read_error",
+                    "grid_chain_accounting_read_error",
                     {"type": type(exc).__name__, "message": str(exc)},
                 )
-        cache["lifecycle_economic_chain_profit_map"] = profit_map
+        cache["lifecycle_economic_chain_accounting"] = metrics_map
         cache["lifecycle_economic_chain_fill_oids"] = fill_oids_by_chain
-    profit_map = cache.get("lifecycle_economic_chain_profit_map")
-    if not isinstance(profit_map, dict):
+
+    metrics_map = cache.get("lifecycle_economic_chain_accounting")
+    if not isinstance(metrics_map, dict):
         return None
     source_oid = order.get("source_oid")
     if source_oid is not None:
@@ -7039,13 +7026,9 @@ def lifecycle_chain_profit_for_exit(
             or str(source_oid) not in fill_oids_by_chain.get(chain_id, set())
         ):
             return None
-    summary = profit_map.get(chain_id)
+    summary = metrics_map.get(chain_id)
     if summary is None:
-        # The query displays zero for a chain with no ledger fills. A sourced
-        # order cannot use that fallback: its fill must be mapped to this chain.
-        if source_oid is not None:
-            return None
-        return Decimal("0")
+        return None
     try:
         required_fill_ms = int(order.get("chain_profit_required_through_ms") or 0)
         ledger_fill_ms = int(summary.get("last_fill_ms") or 0)
@@ -7053,9 +7036,60 @@ def lifecycle_chain_profit_for_exit(
         return None
     if required_fill_ms and ledger_fill_ms < required_fill_ms:
         return None
-    if not bool(summary.get("profit_recognized")):
+    return summary
+
+
+def lifecycle_chain_net_size(
+    order: dict[str, Any], cache: dict[str, Any] | None
+) -> Decimal | None:
+    summary = lifecycle_chain_accounting_for_order(order, cache)
+    if summary is None:
         return None
-    return decimal_or_none(summary.get("profit"))
+    return decimal_or_none(summary.get("net_size"))
+
+
+def lifecycle_chain_net_size_before_order(
+    order: dict[str, Any], cache: dict[str, Any] | None
+) -> Decimal | None:
+    """Return chain inventory before this order's own recorded fill, if any."""
+    summary = lifecycle_chain_accounting_for_order(order, cache)
+    if summary is None:
+        return None
+    net_size = decimal_or_none(summary.get("net_size"))
+    if net_size is None:
+        return None
+    oid = order.get("oid")
+    chain_id = str(order.get("economic_chain_id") or "").strip()
+    fill_oids_by_chain = cache.get("lifecycle_economic_chain_fill_oids") if cache else None
+    if (
+        oid is not None
+        and isinstance(fill_oids_by_chain, dict)
+        and str(oid) in fill_oids_by_chain.get(chain_id, set())
+    ):
+        _fill_price, fill_size = lifecycle_fill_price_size(order)
+        if fill_size is None:
+            return None
+        is_buy = bool(order.get("is_buy")) or str(order.get("side") or "").lower() == "buy"
+        net_size -= fill_size if is_buy else -fill_size
+    return net_size
+
+
+def lifecycle_chain_profit_for_exit(
+    order: dict[str, Any],
+    cache: dict[str, Any] | None,
+    *,
+    current_mid: Decimal | None,
+) -> Decimal | None:
+    """Value a chain as if its current signed inventory closed at the mid."""
+    summary = lifecycle_chain_accounting_for_order(order, cache)
+    mid = decimal_or_none(current_mid)
+    if summary is None or mid is None or mid <= 0:
+        return None
+    net_size = decimal_or_none(summary.get("net_size")) or Decimal("0")
+    cash_flow = decimal_or_none(summary.get("cash_flow")) or Decimal("0")
+    fees = decimal_or_none(summary.get("fees")) or Decimal("0")
+    transfer_net = decimal_or_none(summary.get("debt_transfer_net")) or Decimal("0")
+    return net_size * mid + cash_flow - fees + transfer_net
 
 
 def lifecycle_p3_reduce_only_capacity_fallback(
@@ -7152,7 +7186,9 @@ def lifecycle_submit_order(
                 last_error=error_text,
             )
             return GRID_CHAIN_DEBT_STATUS
-        result = lifecycle_mark_deferred_or_discarded(order, now, error_text, cache)
+        result = lifecycle_mark_deferred_or_discarded(
+            order, now, error_text, cache, current_mid=current_mid
+        )
         lifecycle_assign_p3_queue_seq(
             order, cache, reason=f"P3 恢复下单未成功：{error_text}"
         )
@@ -7614,6 +7650,7 @@ def lifecycle_terminal_candidate(
     rows: list[dict[str, Any]],
     network: str,
     account: str,
+    cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     account_key = account.lower()
     candidates: list[tuple[int, int, dict[str, Any], dict[str, Any]]] = []
@@ -7627,8 +7664,10 @@ def lifecycle_terminal_candidate(
         for entry in candidate_row.get("levels") or []:
             if not isinstance(entry, dict) or str(entry.get("status") or "") != "active":
                 continue
+            chain_net_size = lifecycle_chain_net_size(entry, cache)
             if (
-                lifecycle_leg(entry) != 0
+                chain_net_size is None
+                or abs(chain_net_size) > Decimal("0.000000000001")
                 or entry.get("oid") is None
                 or bool(entry.get("reduce_only"))
                 or grid_order_is_never_cancel(entry)
@@ -8421,6 +8460,7 @@ def lifecycle_process_fills(
 ) -> tuple[int, bool]:
     levels = row.setdefault("levels", [])
     newly_filled: list[dict[str, Any]] = []
+    net_size_before_by_entry: dict[int, Decimal | None] = {}
     changed = False
     for entry in list(levels):
         if not isinstance(entry, dict) or not entry.get("side"):
@@ -8428,6 +8468,15 @@ def lifecycle_process_fills(
         if is_reconciled_history(entry):
             continue
         if bool(entry.get("replacement_pending")):
+            net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
+            net_size_before_by_entry[id(entry)] = net_size_before
+            if net_size_before is not None:
+                expected_leg = (
+                    0 if abs(net_size_before) <= Decimal("0.000000000001") else 1
+                )
+                if lifecycle_leg(entry) != expected_leg:
+                    entry["grid_leg"] = expected_leg
+                    changed = True
             newly_filled.append(entry)
             continue
         if str(entry.get("status") or "") == "filled":
@@ -8442,6 +8491,15 @@ def lifecycle_process_fills(
         if oid in ctx["open_oids"]:
             continue
         fill = ctx["fills_by_oid"].get(oid)
+        net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
+        net_size_before_by_entry[id(entry)] = net_size_before
+        if net_size_before is not None:
+            expected_leg = (
+                0 if abs(net_size_before) <= Decimal("0.000000000001") else 1
+            )
+            if lifecycle_leg(entry) != expected_leg:
+                entry["grid_leg"] = expected_leg
+                changed = True
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
             order_status = lifecycle_order_status_by_oid(ctx, oid)
@@ -8540,6 +8598,16 @@ def lifecycle_process_fills(
                 continue
         position_size = decimal_or_none(ctx.get("position_size")) or Decimal("0")
         position_value = decimal_or_none(ctx.get("position_value")) or Decimal("0")
+        net_size_before = net_size_before_by_entry.get(id(source))
+        _source_fill_price, source_fill_size = lifecycle_fill_price_size(source)
+        net_size_after_fill = None
+        if net_size_before is not None and source_fill_size is not None:
+            source_fill_is_buy = bool(source.get("is_buy")) or str(
+                source.get("side") or ""
+            ).lower() == "buy"
+            net_size_after_fill = net_size_before + (
+                source_fill_size if source_fill_is_buy else -source_fill_size
+            )
         child = lifecycle_replacement_from_fill(
             row,
             ctx["coin"],
@@ -8547,6 +8615,7 @@ def lifecycle_process_fills(
             source,
             position_size,
             position_value,
+            net_size_after_fill,
         )
         if child is None:
             source["last_error"] = "filled lifecycle order could not build its replacement"
@@ -8680,57 +8749,29 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
                 enqueued += 1
                 changed = True
                 continue
-            if lifecycle_leg(entry) == 0:
-                chain_profit = lifecycle_chain_profit_for_exit(entry, cache)
-                if chain_profit is None or chain_profit < 0:
-                    profit_text = (
-                        "未确认"
-                        if chain_profit is None
-                        else f"{decimal_to_plain(chain_profit)} USDC"
-                    )
-                    reason = (
-                        f"交易所撤销 leg=0 订单，但链盈亏为 {profit_text}；"
-                        "未达到 >= 0 退出条件，保留 P3 恢复"
-                    )
-                    entry["oid"] = None
-                    entry["status"] = GRID_CHAIN_DEBT_STATUS
-                    entry["chain_debt_at"] = ctx["now"]
-                    entry["last_error"] = reason
-                    entry.pop("submitted_at", None)
-                    entry.pop("cancelled_at", None)
-                    entry.pop("pending_cancel_at", None)
-                    entry.pop("pending_cancel_reason", None)
-                    entry.pop("p3_queue_seq", None)
-                    lifecycle_assign_p3_queue_seq_by_position(
-                        entry,
-                        cache,
-                        ctx["position_size"],
-                        row,
-                        reason=reason,
-                    )
-                    levels.remove(entry)
-                    levels.append(entry)
-                    audit_grid_action(
-                        "grid_leg0_exit_blocked_p3_requeued",
-                        coin=ctx["coin"],
-                        grid_id=row.get("id"),
-                        economic_chain_id=economic_chain_id(row, entry),
-                        cancelled_oid=oid,
-                        chain_profit=(
-                            decimal_to_plain(chain_profit)
-                            if chain_profit is not None
-                            else None
-                        ),
-                        p3_queue_seq=entry.get("p3_queue_seq"),
-                    )
-                    enqueued += 1
-                    changed = True
-                    continue
+            chain_net_size = lifecycle_chain_net_size(entry, cache)
+            chain_profit = lifecycle_chain_profit_for_exit(
+                entry, cache, current_mid=ctx.get("current_mid")
+            )
+            chain_flat = (
+                chain_net_size is not None
+                and abs(chain_net_size) <= Decimal("0.000000000001")
+            )
+            if chain_flat and chain_profit is not None and chain_profit >= 0:
                 levels.remove(entry)
                 changed = True
                 continue
-            # P5 only classifies the cancelled leg-1 order.  Leave the actual
-            # restore to the next worker's P3 queue, so all debt follows the
+            if not chain_flat:
+                size_text = "未确认" if chain_net_size is None else decimal_to_plain(chain_net_size)
+                reason = f"交易所撤销订单，但链净成交数量为 {size_text}，不等于 0；保留 P3 恢复"
+            elif chain_profit is None:
+                reason = "交易所撤销订单，但按中间价的链盈亏未确认；保留 P3 恢复"
+            else:
+                reason = (
+                    f"交易所撤销订单，但链盈亏为 {decimal_to_plain(chain_profit)} USDC；"
+                    "未达到 >= 0 退出条件，保留 P3 恢复"
+                )
+            # Keep unfinished chains in P3; all restores remain subject to the
             # same withdrawable, spacing, and action-budget gates.
             entry["oid"] = None
             entry["status"] = GRID_CHAIN_DEBT_STATUS
@@ -8747,6 +8788,24 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
             )
             levels.remove(entry)
             levels.append(entry)
+            audit_grid_action(
+                "grid_chain_exit_blocked_p3_requeued",
+                coin=ctx["coin"],
+                grid_id=row.get("id"),
+                economic_chain_id=economic_chain_id(row, entry),
+                cancelled_oid=oid,
+                net_filled_size=(
+                    decimal_to_plain(chain_net_size)
+                    if chain_net_size is not None
+                    else None
+                ),
+                chain_profit=(
+                    decimal_to_plain(chain_profit)
+                    if chain_profit is not None
+                    else None
+                ),
+                p3_queue_seq=entry.get("p3_queue_seq"),
+            )
             enqueued += 1
             changed = True
     return enqueued, changed
@@ -9457,7 +9516,10 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         attempted = cache.setdefault("lifecycle_p1_accounts", set())
         if ctx["withdrawable"] is not None and ctx["withdrawable"] < GRID_WITHDRAWABLE_PAUSE_THRESHOLD and account_key not in attempted:
             candidate = lifecycle_terminal_candidate(
-                cache.get("grid_rows") or [row], ctx["network"], ctx["account"]
+                cache.get("grid_rows") or [row],
+                ctx["network"],
+                ctx["account"],
+                cache,
             )
             if candidate is not None and candidate[0] is row:
                 attempted.add(account_key)
@@ -9513,6 +9575,16 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     or ctx["asset"].get("isDelisted") is True
                 ):
                     continue
+                chain_net_size = lifecycle_chain_net_size(entry, cache)
+                if chain_net_size is not None:
+                    expected_leg = (
+                        0
+                        if abs(chain_net_size) <= Decimal("0.000000000001")
+                        else 1
+                    )
+                    if lifecycle_leg(entry) != expected_leg:
+                        entry["grid_leg"] = expected_leg
+                        changed = True
                 p3_zero_target_direction_override = bool(entry.get("zero_target_reduce_only"))
                 if p3_zero_target_direction_override:
                     entry.pop("zero_target_reduce_only", None)

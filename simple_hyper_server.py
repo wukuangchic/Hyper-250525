@@ -1746,7 +1746,7 @@ INDEX_HTML = r"""<!doctype html>
         mount.textContent = "P3 队列为空。";
         return;
       }
-      const columns = [["seq", "seq"], ["coin", "币种"], ["side", "方向"], ["leg", "leg"], ["iteration", "iter"], ["source", "最近入队原因"], ["status", "状态"], ["price", "价格"], ["size", "数量"], ["value", "价值"], ["economic_chain_id", "经济链"], ["chainPnl", "链盈亏"], ["updated", "更新时间"]];
+      const columns = [["seq", "seq"], ["coin", "币种"], ["side", "方向"], ["leg", "leg"], ["iteration", "iter"], ["source", "最近入队原因"], ["status", "状态"], ["price", "价格"], ["size", "数量"], ["value", "价值"], ["economic_chain_id", "经济链"], ["chainPnl", "链盈亏（按中间价估值）"], ["net_filled_size", "净成交数量"], ["cumulative_cash_flow", "累计成交现金流"], ["cumulative_fees", "累计手续费"], ["debt_transfer_net", "累计债务转移净额"], ["updated", "更新时间"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       const table = document.createElement("table");

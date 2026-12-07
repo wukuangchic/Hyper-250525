@@ -1865,13 +1865,13 @@ def grid_entry_source_display(entry: dict[str, Any]) -> str:
     return "历史记录；最近入队原因未记录"
 
 
-def load_economic_chain_profit_map(
+def load_economic_chain_accounting_map(
     db_path: Path = ECONOMIC_LEDGER_DB_PATH,
     batch_rows: list[dict[str, Any]] | None = None,
     network: str | None = None,
     account: str | None = None,
-) -> dict[str, str] | None:
-    """Read strategy-adjusted chain PnL without mutating persisted state."""
+) -> dict[str, dict[str, Any]] | None:
+    """Read per-chain fills, fees, and deduplicated P5 transfers read-only."""
     if not db_path.is_file():
         return None
     try:
@@ -1884,13 +1884,18 @@ def load_economic_chain_profit_map(
         connection.row_factory = sqlite3.Row
         try:
             summaries = chain_summaries(connection)
-            chain_profits = {
-                str(chain["economic_chain_id"]): str(
-                    chain.get(
-                        "strategy_adjusted_chain_pnl",
-                        chain["incremental_cash_after_fees"],
-                    )
-                )
+            chain_metrics = {
+                str(chain["economic_chain_id"]): {
+                    "coins": list(chain.get("coins") or []),
+                    "net_size": decimal_or_none(chain.get("net_size")) or Decimal("0"),
+                    "cash_flow": decimal_or_none(chain.get("cash_flow")) or Decimal("0"),
+                    "fees": decimal_or_none(chain.get("fees")) or Decimal("0"),
+                    "debt_transfer_net": decimal_or_none(
+                        chain.get("p5_debt_transfer_net")
+                    ) or Decimal("0"),
+                    "p5_debt_transfer_ids": set(chain.get("p5_debt_transfer_ids") or []),
+                    "last_fill_ms": int(chain.get("last_fill_ms") or 0),
+                }
                 for chain in summaries
             }
             database_transfer_ids = {
@@ -1920,9 +1925,20 @@ def load_economic_chain_profit_map(
             )
         )
         for chain_id, adjustment in state_adjustments.items():
-            base_profit = decimal_or_none(chain_profits.get(chain_id)) or Decimal("0")
-            chain_profits[chain_id] = decimal_to_plain(base_profit + adjustment)
-        return chain_profits
+            summary = chain_metrics.setdefault(
+                chain_id,
+                {
+                    "coins": [],
+                    "net_size": Decimal("0"),
+                    "cash_flow": Decimal("0"),
+                    "fees": Decimal("0"),
+                    "debt_transfer_net": Decimal("0"),
+                    "p5_debt_transfer_ids": set(),
+                    "last_fill_ms": 0,
+                },
+            )
+            summary["debt_transfer_net"] += adjustment
+        return chain_metrics
     except (OSError, sqlite3.Error) as exc:
         log_event(
             "grid_query_economic_ledger_error",
@@ -1935,16 +1951,77 @@ def load_economic_chain_profit_map(
 
 def economic_chain_profit_display(
     entry: dict[str, Any],
-    chain_profits: dict[str, str] | None,
+    chain_metrics: dict[str, dict[str, Any]] | None,
+    current_mid: Any,
 ) -> str:
     chain_id = str(entry.get("economic_chain_id") or "").strip()
-    if not chain_id:
+    if not chain_id or chain_id in {"-", "未归属"}:
         return "-"
-    if chain_profits is None:
-        return "-"
-    profit = Decimal(str(chain_profits.get(chain_id, "0")))
+    if chain_metrics is None:
+        return "未确认"
+    summary = chain_metrics.get(chain_id)
+    mid = decimal_or_none(current_mid)
+    if summary is None or mid is None or mid <= 0:
+        return "未确认"
+    net_size = decimal_or_none(summary.get("net_size")) or Decimal("0")
+    cash_flow = decimal_or_none(summary.get("cash_flow")) or Decimal("0")
+    fees = decimal_or_none(summary.get("fees")) or Decimal("0")
+    transfer_net = decimal_or_none(summary.get("debt_transfer_net")) or Decimal("0")
+    profit = net_size * mid + cash_flow - fees + transfer_net
     text = decimal_to_plain(profit)
     return f"+{text}" if profit > 0 else text
+
+
+def economic_chain_leg_display(
+    entry: dict[str, Any],
+    chain_metrics: dict[str, dict[str, Any]] | None,
+) -> str:
+    """Display leg 0 only when the chain's signed fills are flat."""
+    chain_id = str(entry.get("economic_chain_id") or "").strip()
+    if not chain_id or chain_id in {"-", "未归属"}:
+        return "-"
+    if chain_metrics is None:
+        return "未确认"
+    summary = chain_metrics.get(chain_id) if chain_metrics is not None and chain_id else None
+    net_size = decimal_or_none(summary.get("net_size")) if summary is not None else None
+    if net_size is None:
+        return "未确认"
+    return "0" if abs(net_size) <= Decimal("0.000000000001") else "1"
+
+
+def economic_chain_accounting_display(
+    entry: dict[str, Any],
+    chain_metrics: dict[str, dict[str, Any]] | None,
+) -> dict[str, str]:
+    chain_id = str(entry.get("economic_chain_id") or "").strip()
+    if not chain_id or chain_id in {"-", "未归属"}:
+        return {
+            "net_filled_size": "-",
+            "cumulative_cash_flow": "-",
+            "cumulative_fees": "-",
+            "debt_transfer_net": "-",
+        }
+    if chain_metrics is None:
+        return {
+            "net_filled_size": "未确认",
+            "cumulative_cash_flow": "未确认",
+            "cumulative_fees": "未确认",
+            "debt_transfer_net": "未确认",
+        }
+    summary = chain_metrics.get(chain_id) if chain_metrics is not None and chain_id else None
+    if summary is None:
+        return {
+            "net_filled_size": "未确认",
+            "cumulative_cash_flow": "未确认",
+            "cumulative_fees": "未确认",
+            "debt_transfer_net": "未确认",
+        }
+    return {
+        "net_filled_size": format_optional_quantity(summary.get("net_size")),
+        "cumulative_cash_flow": format_optional_decimal(summary.get("cash_flow")),
+        "cumulative_fees": format_optional_decimal(summary.get("fees")),
+        "debt_transfer_net": format_optional_decimal(summary.get("debt_transfer_net")),
+    }
 
 
 def grid_entry_updated_display(entry: dict[str, Any]) -> str:
@@ -1976,7 +2053,7 @@ def format_grid_detail_rows(
     row: dict[str, Any],
     open_oids: set[int],
     current_mid: Decimal | None = None,
-    chain_profits: dict[str, str] | None = None,
+    chain_metrics: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
     entries = [
@@ -2022,7 +2099,7 @@ def format_grid_detail_rows(
         rows.append(
             {
                 "side": str(entry.get("side", "")),
-                "leg": str(entry.get("grid_leg", "-")),
+                "leg": economic_chain_leg_display(entry, chain_metrics),
                 "iteration": str(max(0, int(entry.get("iteration") or 0)))
                 if str(entry.get("iteration") or "0").lstrip("-").isdigit()
                 else "0",
@@ -2033,7 +2110,7 @@ def format_grid_detail_rows(
                 "size": format_optional_quantity(entry.get("size")),
                 "value": format_open_order_value({"limitPx": entry.get("price", entry.get("limit_px")), "sz": entry.get("size")}),
                 "economic_chain_id": str(entry.get("economic_chain_id") or "-"),
-                "chainPnl": economic_chain_profit_display(entry, chain_profits),
+                "chainPnl": economic_chain_profit_display(entry, chain_metrics, current_mid),
                 "oid": str(entry.get("oid", "")),
                 "updated": grid_entry_updated_display(entry),
                 "fillPx": format_optional_decimal(fill.get("px")) if fill else "-",
@@ -2142,7 +2219,8 @@ def format_p3_queue_rows(
     network: str,
     account: str | None,
     coin: str | None = None,
-    chain_profits: dict[str, str] | None = None,
+    chain_metrics: dict[str, dict[str, Any]] | None = None,
+    mid_prices_by_coin: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Format account-scoped P3 debt, optionally limited to one queried coin."""
     queue_rows: list[dict[str, str]] = []
@@ -2170,13 +2248,20 @@ def format_p3_queue_rows(
                 # Older rows may predate the persisted FIFO sequence.
                 sort_key = f"{10**20 + timestamp_ms:020d}:"
                 queue_seq_display = "-"
+            coin_name = str(row.get("coin") or "")
+            mid_price = None
+            if isinstance(mid_prices_by_coin, dict):
+                mid_price = mid_prices_by_coin.get(coin_name)
+                if mid_price is None:
+                    mid_price = mid_prices_by_coin.get(coin_name.casefold())
+            accounting = economic_chain_accounting_display(entry, chain_metrics)
             queue_rows.append(
                 {
                     "seq": queue_seq_display,
                     "dex": str(row.get("dex") or "default"),
-                    "coin": str(row.get("coin") or ""),
+                    "coin": coin_name,
                     "side": str(entry.get("side") or ""),
-                    "leg": str(entry.get("grid_leg", "-")),
+                    "leg": economic_chain_leg_display(entry, chain_metrics),
                     "iteration": str(max(0, int(entry.get("iteration") or 0)))
                     if str(entry.get("iteration") or "0").lstrip("-").isdigit()
                     else "0",
@@ -2189,7 +2274,8 @@ def format_p3_queue_rows(
                         {"limitPx": entry.get("price", entry.get("limit_px")), "sz": entry.get("size")}
                     ),
                     "economic_chain_id": str(entry.get("economic_chain_id") or "-"),
-                    "chainPnl": economic_chain_profit_display(entry, chain_profits),
+                    "chainPnl": economic_chain_profit_display(entry, chain_metrics, mid_price),
+                    **accounting,
                     "oid": str(entry.get("oid") or "-"),
                     "error": str(entry.get("last_error") or "-"),
                     "updated": grid_entry_updated_display(entry),
@@ -2205,9 +2291,12 @@ def print_p3_queue(
     network: str,
     account: str | None,
     coin: str | None = None,
-    chain_profits: dict[str, str] | None = None,
+    chain_metrics: dict[str, dict[str, Any]] | None = None,
+    mid_prices_by_coin: dict[str, Any] | None = None,
 ) -> None:
-    queue_rows = format_p3_queue_rows(batch_rows, network, account, coin, chain_profits)
+    queue_rows = format_p3_queue_rows(
+        batch_rows, network, account, coin, chain_metrics, mid_prices_by_coin
+    )
     if not queue_rows:
         return
     print_table(
@@ -2225,6 +2314,10 @@ def print_p3_queue(
             ("value", "value"),
             ("economic_chain_id", "economic_chain_id"),
             ("chainPnl", "链盈亏"),
+            ("net_filled_size", "净成交数量"),
+            ("cumulative_cash_flow", "累计成交现金流"),
+            ("cumulative_fees", "累计手续费"),
+            ("debt_transfer_net", "累计债务转移净额"),
             ("updated", "updated"),
         ],
         show_count=True,
@@ -2504,9 +2597,7 @@ def query_console_view(args: argparse.Namespace) -> None:
     p4_view: list[dict[str, str]] = []
     orders_by_coin: dict[str, dict[str, Any]] = {}
     batch_rows = load_server_batch()
-    chain_profits = load_economic_chain_profit_map(
-        batch_rows=batch_rows, network=args.network, account=account
-    )
+    current_mids_by_coin: dict[str, Decimal] = {}
     grid_entries_by_oid: dict[int, dict[str, Any]] = {}
     saved_gap_by_coin: dict[str, Decimal] = {}
     resolved_asset_by_coin: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -2626,6 +2717,11 @@ def query_console_view(args: argparse.Namespace) -> None:
     for dex in all_dex_names(info):
         state = info.user_state(account, dex=dex)
         mids = info.all_mids(dex)
+        for market_coin, raw_mid in mids.items():
+            parsed_mid = decimal_or_none(raw_mid)
+            if parsed_mid is not None and parsed_mid > 0:
+                current_mids_by_coin[str(market_coin)] = parsed_mid
+                current_mids_by_coin[str(market_coin).casefold()] = parsed_mid
         open_orders = collect_frontend_open_orders(info, account, dex)
         for order in open_orders:
             coin = str(order.get("coin") or "")
@@ -2657,7 +2753,7 @@ def query_console_view(args: argparse.Namespace) -> None:
                     iteration = str(max(0, int(grid_entry.get("iteration") or 0)))
                 except (TypeError, ValueError):
                     iteration = "0"
-                chain_pnl = economic_chain_profit_display(grid_entry, chain_profits)
+                chain_pnl = "-"
             group = orders_by_coin.setdefault(
                 coin,
                 {"mid_price": format_optional_decimal(mid_value), "orders": []},
@@ -2782,6 +2878,20 @@ def query_console_view(args: argparse.Namespace) -> None:
                     "net_value": format_optional_decimal(net_value),
                 }
             )
+    chain_metrics = load_economic_chain_accounting_map(
+        batch_rows=batch_rows, network=args.network, account=account
+    )
+    for coin, group in orders_by_coin.items():
+        mid_price = current_mids_by_coin.get(coin) or current_mids_by_coin.get(coin.casefold())
+        for order in group.get("orders") or []:
+            chain_entry = {"economic_chain_id": order.get("economic_chain_id")}
+            order["leg"] = economic_chain_leg_display(chain_entry, chain_metrics)
+            order["chainPnl"] = economic_chain_profit_display(
+                chain_entry,
+                chain_metrics,
+                mid_price,
+            )
+
     positions.sort(key=lambda row: row["coin"].casefold())
     orders_by_coin_view = []
     for coin, group in sorted(orders_by_coin.items(), key=lambda item: item[0].casefold()):
@@ -2805,7 +2915,11 @@ def query_console_view(args: argparse.Namespace) -> None:
             }
         )
     queue_rows = format_p3_queue_rows(
-        batch_rows, args.network, account, chain_profits=chain_profits
+        batch_rows,
+        args.network,
+        account,
+        chain_metrics=chain_metrics,
+        mid_prices_by_coin=current_mids_by_coin,
     )
     print(
         json.dumps(
@@ -2837,18 +2951,33 @@ def query_grid(args: argparse.Namespace) -> None:
         print("account_role_source:", role)
 
     batch_rows = load_server_batch()
-    chain_profits = load_economic_chain_profit_map(
-        batch_rows=batch_rows, network=args.network, account=account
-    )
     print_account_metrics(
         info,
         account,
         legacy_pause_total=grid_account_legacy_pause_total(batch_rows, args.network, account),
     )
     rows = grid_query_rows(batch_rows, args.network, account, coin)
+    current_mid = None
+    try:
+        mids = info.all_mids(dex)
+        if mids.get(coin) is not None:
+            current_mid = Decimal(str(mids[coin]))
+    except Exception as exc:
+        log_event("grid_query_mids_error", {"type": type(exc).__name__, "message": str(exc)})
+    chain_metrics = load_economic_chain_accounting_map(
+        batch_rows=batch_rows, network=args.network, account=account
+    )
+    mid_prices_by_coin = {coin: current_mid} if current_mid is not None else {}
     if not rows:
         print_box("Grid", [("coin", coin), ("status", "not found")])
-        print_p3_queue(batch_rows, args.network, account, coin, chain_profits)
+        print_p3_queue(
+            batch_rows,
+            args.network,
+            account,
+            coin,
+            chain_metrics,
+            mid_prices_by_coin,
+        )
         return
 
     open_oids: set[int] = set()
@@ -2859,13 +2988,6 @@ def query_grid(args: argparse.Namespace) -> None:
             open_oids.add(int(order["oid"]))
         except (TypeError, ValueError):
             continue
-    current_mid = None
-    try:
-        mids = info.all_mids(dex)
-        if mids.get(coin) is not None:
-            current_mid = Decimal(str(mids[coin]))
-    except Exception as exc:
-        log_event("grid_query_mids_error", {"type": type(exc).__name__, "message": str(exc)})
     position_size, position_value = (
         current_position_size_value(info, account, coin, dex, current_mid)
         if current_mid is not None
@@ -2911,7 +3033,7 @@ def query_grid(args: argparse.Namespace) -> None:
             ("note", str(row.get("note", ""))),
         ]
         print_box("Grid", summary)
-        detail_rows = format_grid_detail_rows(row, open_oids, current_mid, chain_profits)
+        detail_rows = format_grid_detail_rows(row, open_oids, current_mid, chain_metrics)
         print_table(
             "Grid Orders",
             detail_rows,
@@ -2930,7 +3052,14 @@ def query_grid(args: argparse.Namespace) -> None:
             ],
             show_count=False,
         )
-    print_p3_queue(batch_rows, args.network, account, coin, chain_profits)
+    print_p3_queue(
+        batch_rows,
+        args.network,
+        account,
+        coin,
+        chain_metrics,
+        mid_prices_by_coin,
+    )
     print_recent_history(info, account, coin=coin, limit=10)
 
 
@@ -2997,7 +3126,7 @@ def query_account(args: argparse.Namespace) -> None:
         batch_rows,
         args.network,
         account,
-        chain_profits=load_economic_chain_profit_map(
+        chain_metrics=load_economic_chain_accounting_map(
             batch_rows=batch_rows, network=args.network, account=account
         ),
     )
