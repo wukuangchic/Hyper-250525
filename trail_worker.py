@@ -1212,12 +1212,14 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
         buy={
             "before": decimal_to_plain(buy_price),
             "after": decimal_to_plain(new_buy_price),
+            "size": decimal_to_plain(abs(decimal_or_none(buy.get("size")) or Decimal("0"))),
             "seq": buy.get("p3_queue_seq"),
             "economic_chain_id": buy.get("economic_chain_id"),
         },
         sell={
             "before": decimal_to_plain(sell_price),
             "after": decimal_to_plain(new_sell_price),
+            "size": decimal_to_plain(abs(decimal_or_none(sell.get("size")) or Decimal("0"))),
             "seq": sell.get("p3_queue_seq"),
             "economic_chain_id": sell.get("economic_chain_id"),
         },

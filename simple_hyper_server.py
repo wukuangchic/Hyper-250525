@@ -1570,6 +1570,8 @@ INDEX_HTML = r"""<!doctype html>
     .side-badge.short { background:#fae8e6; }
     tr.long td:first-child { box-shadow:inset 3px 0 #269254; }
     tr.short td:first-child { box-shadow:inset 3px 0 #d34b4b; }
+    .p5-buy { color:#218344; font-weight:700; }
+    .p5-sell { color:#c83f3f; font-weight:700; }
   </style>
 </head>
 <body>
@@ -1584,6 +1586,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P4 新出生单记录</h3><div id="p4-births" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P5 View</h2><div id="p5" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -1608,10 +1611,11 @@ INDEX_HTML = r"""<!doctype html>
         renderP3(data.p3_queue || []);
         renderP4(data.p4_view || []);
         renderP4Births(data.p4_births || []);
+        renderP5(data.p5_restructures || []);
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births"]) {
+        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1808,6 +1812,39 @@ INDEX_HTML = r"""<!doctype html>
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, "direction"));
+      mount.appendChild(wrap);
+    }
+    function renderP5(rows) {
+      const mount = $("p5");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "暂无 P5 配对处理记录。";
+        return;
+      }
+      const columns = [
+        ["time", "时间"],
+        ["coin", "币种"],
+        ["mid", "中间价"],
+        ["buy_ref", "买单 leg / seq"],
+        ["buy_price", "买单价格：原 → 新"],
+        ["buy_size", "买单数量"],
+        ["buy_chain", "买单经济链"],
+        ["sell_ref", "卖单 leg / seq"],
+        ["sell_price", "卖单价格：原 → 新"],
+        ["sell_size", "卖单数量"],
+        ["sell_chain", "卖单经济链"],
+        ["source_spread", "原价差"],
+        ["repriced_spread", "重排后价差"],
+        ["debt_transfer", "债务转移"],
+      ];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
+        cell.textContent = String(item[key] ?? "-");
+        if (key.startsWith("buy_")) cell.className = "p5-buy";
+        if (key.startsWith("sell_")) cell.className = "p5-sell";
+      }));
       mount.appendChild(wrap);
     }
     $("refresh").addEventListener("click", refresh);
@@ -2388,6 +2425,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "p3_queue": view_data.get("p3_queue", []),
                     "p4_view": view_data.get("p4_view", []),
                     "p4_births": view_data.get("p4_births", []),
+                    "p5_restructures": view_data.get("p5_restructures", []),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }
             )

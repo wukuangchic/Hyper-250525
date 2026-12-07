@@ -2418,6 +2418,84 @@ def load_recent_p4_births(limit: int = 10) -> list[dict[str, str]]:
     return rows
 
 
+def load_recent_p5_restructures(limit: int = 10) -> list[dict[str, str]]:
+    """Read the latest successfully repriced P5 queue pairs from the worker audit."""
+    audit_files = sorted(TRAIL_ACTION_AUDIT_PATH.parent.glob("trail-action-audit.jsonl*"))
+    events: list[dict[str, Any]] = []
+    for path in audit_files:
+        try:
+            opener = gzip.open if path.name.endswith(".gz") else open
+            with opener(path, "rt", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        event = json.loads(line)
+                    except (TypeError, json.JSONDecodeError):
+                        continue
+                    if event.get("action") != "grid_p5_queue_pair_repriced":
+                        continue
+                    try:
+                        event["_ts"] = int(event.get("ts"))
+                    except (TypeError, ValueError):
+                        continue
+                    events.append(event)
+        except (OSError, EOFError):
+            continue
+
+    def display_price_move(value: Any) -> str:
+        if not isinstance(value, dict):
+            return "-"
+        return (
+            f"{format_optional_decimal(value.get('before'))} → "
+            f"{format_optional_decimal(value.get('after'))}"
+        )
+
+    rows: list[dict[str, str]] = []
+    for event in sorted(events, key=lambda item: item["_ts"], reverse=True)[:max(0, int(limit))]:
+        buy = event.get("buy") if isinstance(event.get("buy"), dict) else {}
+        sell = event.get("sell") if isinstance(event.get("sell"), dict) else {}
+        transfer = event.get("debt_transfer") if isinstance(event.get("debt_transfer"), dict) else None
+        try:
+            timestamp = datetime.fromtimestamp(event["_ts"]).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            timestamp = "-"
+
+        def order_ref(leg: Any, order: dict[str, Any]) -> str:
+            leg_value = leg if leg is not None else "-"
+            seq_value = order.get("seq") if order.get("seq") is not None else "-"
+            return f"leg{leg_value} · seq{seq_value}"
+
+        transfer_amount = (
+            f"{format_optional_decimal(transfer.get('amount_usdc'))} USDC"
+            if transfer is not None
+            else "无"
+        )
+        buy_size = event.get("buy_size") if event.get("buy_size") is not None else buy.get("size")
+        sell_size = event.get("sell_size") if event.get("sell_size") is not None else sell.get("size")
+        if buy_size is None and transfer is not None:
+            buy_size = transfer.get("size")
+        if sell_size is None and transfer is not None:
+            sell_size = transfer.get("size")
+        rows.append(
+            {
+                "time": timestamp,
+                "coin": str(event.get("coin") or "-"),
+                "mid": format_optional_decimal(event.get("mid")),
+                "buy_ref": order_ref(event.get("buy_leg"), buy),
+                "buy_price": display_price_move(buy),
+                "buy_size": format_optional_quantity(buy_size) if buy_size is not None else "历史记录未保存",
+                "buy_chain": str(buy.get("economic_chain_id") or "-"),
+                "sell_ref": order_ref(event.get("sell_leg"), sell),
+                "sell_price": display_price_move(sell),
+                "sell_size": format_optional_quantity(sell_size) if sell_size is not None else "历史记录未保存",
+                "sell_chain": str(sell.get("economic_chain_id") or "-"),
+                "source_spread": format_optional_decimal(event.get("source_spread")),
+                "repriced_spread": format_optional_decimal(event.get("repriced_spread")),
+                "debt_transfer": transfer_amount,
+            }
+        )
+    return rows
+
+
 def query_console_view(args: argparse.Namespace) -> None:
     info, _exchange, account, _signer, _role = build_clients(
         args.network, args.timeout, "", need_exchange=False
@@ -2736,6 +2814,7 @@ def query_console_view(args: argparse.Namespace) -> None:
                 "p0_triggers": load_recent_p0_triggers(10),
                 "p4_view": p4_view,
                 "p4_births": load_recent_p4_births(10),
+                "p5_restructures": load_recent_p5_restructures(10),
                 "withdrawable": format_optional_decimal(withdrawable),
                 "raw_deficit": raw_deficit,
                 "active_orders_by_coin": orders_by_coin_view,
