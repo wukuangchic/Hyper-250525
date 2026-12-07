@@ -8,6 +8,7 @@ import math
 import random
 import secrets
 import signal
+import sqlite3
 import threading
 import time
 import uuid
@@ -25,6 +26,7 @@ ensure_local_venv(__file__)
 
 from hl_order import (  # noqa: E402
     DEFAULT_SLIPPAGE,
+    ECONOMIC_LEDGER_DB_PATH,
     GRID_TARGET_ORDERS_PER_SIDE,
     SERVER_BATCH_PATH,
     all_dex_names,
@@ -6822,6 +6824,14 @@ def lifecycle_replacement_from_fill(
     order["grid_leg"] = 1 - lifecycle_leg(source)
     order["source_grid_leg"] = lifecycle_leg(source)
     order["source_oid"] = source.get("oid")
+    source_fill = source.get("fill")
+    source_fill_time_ms = (
+        int(source_fill.get("time") or 0)
+        if isinstance(source_fill, dict)
+        else 0
+    )
+    if source_fill_time_ms > 0:
+        order["chain_profit_required_through_ms"] = source_fill_time_ms
     order["grid_id"] = row.get("id")
     order["economic_chain_id"] = economic_chain_id(row, source)
     order["iteration"] = lifecycle_iteration(source)
@@ -6877,25 +6887,143 @@ def lifecycle_mark_deferred_or_discarded(
     order: dict[str, Any],
     now: int,
     error_text: str,
+    cache: dict[str, Any] | None = None,
 ) -> str:
-    """Preserve unfinished legs and legacy P9 restores; only margin failures use margin status."""
+    """Preserve unfinished legs and unprofitable completed legs for P3."""
     order["oid"] = None
     order["last_error"] = error_text
-    if lifecycle_leg(order) == 1 or bool(order.get("p9_restore")) or bool(order.get("p10_restore")):
+    leg = lifecycle_leg(order)
+    preserve_restore = bool(order.get("p9_restore")) or bool(order.get("p10_restore"))
+    chain_profit = (
+        lifecycle_chain_profit_for_exit(order, cache)
+        if leg == 0 and not preserve_restore
+        else None
+    )
+    keep_for_chain_profit = (
+        leg == 0
+        and not preserve_restore
+        and (chain_profit is None or chain_profit < 0)
+    )
+    if (
+        leg == 1
+        or preserve_restore
+        or keep_for_chain_profit
+    ):
+        if keep_for_chain_profit:
+            profit_text = "未确认" if chain_profit is None else decimal_to_plain(chain_profit)
+            queue_reason = f"leg=0 链盈亏 {profit_text}，未达到 >= 0 退出条件；保留 P3"
+            order["last_error"] = f"{error_text}; {queue_reason}"
+        else:
+            queue_reason = f"恢复下单遇到保证金不足：{error_text}" if is_insufficient_margin_text(error_text) else f"恢复下单未成功：{error_text}"
         if is_insufficient_margin_text(error_text):
             order["status"] = GRID_MARGIN_STATUS
             order["margin_at"] = now
             order.pop("chain_debt_at", None)
-            lifecycle_record_p3_queue_reason(order, f"恢复下单遇到保证金不足：{error_text}")
+            lifecycle_record_p3_queue_reason(order, queue_reason)
             return GRID_MARGIN_STATUS
         order["status"] = GRID_CHAIN_DEBT_STATUS
         order["chain_debt_at"] = now
         order.pop("margin_at", None)
-        lifecycle_record_p3_queue_reason(order, f"恢复下单未成功：{error_text}")
+        lifecycle_record_p3_queue_reason(order, queue_reason)
         return GRID_CHAIN_DEBT_STATUS
     order["status"] = "discarded"
     order["discarded_at"] = now
     return "discarded"
+
+
+def lifecycle_chain_profit_for_exit(
+    order: dict[str, Any], cache: dict[str, Any] | None
+) -> Decimal | None:
+    """Read the same recognized chain-PnL metric shown by the grid query.
+
+    A leg-0 exit is allowed only when this value is known and nonnegative.
+    If a replacement was sourced from a fill that the ledger has not ingested
+    yet, fail closed and retain the economic obligation in P3.
+    """
+    chain_id = str(order.get("economic_chain_id") or "").strip()
+    if not chain_id or cache is None:
+        return None
+    if "lifecycle_economic_chain_profit_map" not in cache:
+        profit_map: dict[str, dict[str, Any]] | None = None
+        fill_oids_by_chain: dict[str, set[str]] | None = None
+        if ECONOMIC_LEDGER_DB_PATH.is_file():
+            try:
+                from grid_economic_ledger import chain_summaries
+
+                connection = sqlite3.connect(
+                    f"file:{ECONOMIC_LEDGER_DB_PATH}?mode=ro", uri=True
+                )
+                connection.row_factory = sqlite3.Row
+                try:
+                    profit_map = {
+                        str(summary["economic_chain_id"]): {
+                            "profit": str(summary["incremental_cash_after_fees"]),
+                            "profit_recognized": bool(summary["profit_recognized"]),
+                            "last_fill_ms": int(summary["last_fill_ms"]),
+                        }
+                        for summary in chain_summaries(connection)
+                    }
+                    allocated_oids: dict[str, set[str]] = {}
+                    has_allocation_table = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fill_chain_allocations'"
+                    ).fetchone() is not None
+                    if has_allocation_table:
+                        for allocation in connection.execute(
+                            "SELECT source_oid, economic_chain_id FROM fill_chain_allocations"
+                        ):
+                            allocated_oids.setdefault(str(allocation[0]), set()).add(
+                                str(allocation[1])
+                            )
+                    fill_oids_by_chain = {}
+                    for fill in connection.execute(
+                        "SELECT oid, economic_chain_id FROM fills WHERE oid IS NOT NULL"
+                    ):
+                        oid = str(fill[0])
+                        allocated_chain_ids = allocated_oids.get(oid)
+                        chain_ids = allocated_chain_ids or (
+                            {str(fill[1])} if fill[1] else set()
+                        )
+                        for fill_chain_id in chain_ids:
+                            fill_oids_by_chain.setdefault(fill_chain_id, set()).add(oid)
+                finally:
+                    connection.close()
+            except Exception as exc:
+                profit_map = None
+                fill_oids_by_chain = None
+                log_event(
+                    "grid_chain_profit_read_error",
+                    {"type": type(exc).__name__, "message": str(exc)},
+                )
+        cache["lifecycle_economic_chain_profit_map"] = profit_map
+        cache["lifecycle_economic_chain_fill_oids"] = fill_oids_by_chain
+    profit_map = cache.get("lifecycle_economic_chain_profit_map")
+    if not isinstance(profit_map, dict):
+        return None
+    source_oid = order.get("source_oid")
+    if source_oid is not None:
+        fill_oids_by_chain = cache.get("lifecycle_economic_chain_fill_oids")
+        if (
+            not isinstance(fill_oids_by_chain, dict)
+            or str(source_oid) not in fill_oids_by_chain.get(chain_id, set())
+        ):
+            return None
+    summary = profit_map.get(chain_id)
+    if summary is None:
+        # The query displays zero for a chain with no ledger fills. A sourced
+        # order cannot use that fallback: its fill must be mapped to this chain.
+        if source_oid is not None:
+            return None
+        return Decimal("0")
+    try:
+        required_fill_ms = int(order.get("chain_profit_required_through_ms") or 0)
+        ledger_fill_ms = int(summary.get("last_fill_ms") or 0)
+    except (TypeError, ValueError):
+        return None
+    if required_fill_ms and ledger_fill_ms < required_fill_ms:
+        return None
+    if not bool(summary.get("profit_recognized")):
+        return None
+    return decimal_or_none(summary.get("profit"))
 
 
 def lifecycle_p3_reduce_only_capacity_fallback(
@@ -6992,7 +7120,7 @@ def lifecycle_submit_order(
                 last_error=error_text,
             )
             return GRID_CHAIN_DEBT_STATUS
-        result = lifecycle_mark_deferred_or_discarded(order, now, error_text)
+        result = lifecycle_mark_deferred_or_discarded(order, now, error_text, cache)
         lifecycle_assign_p3_queue_seq(
             order, cache, reason=f"P3 恢复下单未成功：{error_text}"
         )
@@ -7125,7 +7253,7 @@ def lifecycle_submit_order(
         price = decimal_or_none(order.get("price", order.get("limit_px")))
         side = str(order.get("side") or "")
         if price is None or price <= 0 or side not in {"buy", "sell"}:
-            return lifecycle_mark_deferred_or_discarded(order, now, "invalid lifecycle order price")
+            return defer("invalid lifecycle order price")
         if search_outward:
             while (
                 grid_price_would_cross_market(side, price, current_mid, best_bid, best_ask)
@@ -8521,6 +8649,51 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
                 changed = True
                 continue
             if lifecycle_leg(entry) == 0:
+                chain_profit = lifecycle_chain_profit_for_exit(entry, cache)
+                if chain_profit is None or chain_profit < 0:
+                    profit_text = (
+                        "未确认"
+                        if chain_profit is None
+                        else f"{decimal_to_plain(chain_profit)} USDC"
+                    )
+                    reason = (
+                        f"交易所撤销 leg=0 订单，但链盈亏为 {profit_text}；"
+                        "未达到 >= 0 退出条件，保留 P3 恢复"
+                    )
+                    entry["oid"] = None
+                    entry["status"] = GRID_CHAIN_DEBT_STATUS
+                    entry["chain_debt_at"] = ctx["now"]
+                    entry["last_error"] = reason
+                    entry.pop("submitted_at", None)
+                    entry.pop("cancelled_at", None)
+                    entry.pop("pending_cancel_at", None)
+                    entry.pop("pending_cancel_reason", None)
+                    entry.pop("p3_queue_seq", None)
+                    lifecycle_assign_p3_queue_seq_by_position(
+                        entry,
+                        cache,
+                        ctx["position_size"],
+                        row,
+                        reason=reason,
+                    )
+                    levels.remove(entry)
+                    levels.append(entry)
+                    audit_grid_action(
+                        "grid_leg0_exit_blocked_p3_requeued",
+                        coin=ctx["coin"],
+                        grid_id=row.get("id"),
+                        economic_chain_id=economic_chain_id(row, entry),
+                        cancelled_oid=oid,
+                        chain_profit=(
+                            decimal_to_plain(chain_profit)
+                            if chain_profit is not None
+                            else None
+                        ),
+                        p3_queue_seq=entry.get("p3_queue_seq"),
+                    )
+                    enqueued += 1
+                    changed = True
+                    continue
                 levels.remove(entry)
                 changed = True
                 continue
