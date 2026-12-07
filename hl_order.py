@@ -2222,7 +2222,12 @@ def format_p3_queue_rows(
     chain_metrics: dict[str, dict[str, Any]] | None = None,
     mid_prices_by_coin: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
-    """Format account-scoped P3 debt, optionally limited to one queried coin."""
+    """Format account-scoped P3 debt, optionally limited to one queried coin.
+
+    When the ledger is readable but has no summary for a historical chain, show
+    zero accounting values in this view. This is a display assumption only; the
+    worker's chain-exit checks continue to require confirmed ledger evidence.
+    """
     queue_rows: list[dict[str, str]] = []
     for row in batch_rows:
         if (
@@ -2254,14 +2259,37 @@ def format_p3_queue_rows(
                 mid_price = mid_prices_by_coin.get(coin_name)
                 if mid_price is None:
                     mid_price = mid_prices_by_coin.get(coin_name.casefold())
-            accounting = economic_chain_accounting_display(entry, chain_metrics)
+            chain_id = str(entry.get("economic_chain_id") or "").strip()
+            has_chain_id = bool(chain_id and chain_id not in {"-", "未归属"})
+            assume_missing_history_zero = (
+                chain_metrics is not None
+                and has_chain_id
+                and chain_id not in chain_metrics
+            )
+            if assume_missing_history_zero:
+                # The UI may assume zero for an unrepresented historical chain,
+                # but do not write this assumption into the ledger or worker state.
+                accounting = {
+                    "net_filled_size": format_optional_quantity(Decimal("0")),
+                    "cumulative_cash_flow": format_optional_decimal(Decimal("0")),
+                    "cumulative_fees": format_optional_decimal(Decimal("0")),
+                    "debt_transfer_net": format_optional_decimal(Decimal("0")),
+                }
+                leg_display = "0"
+                chain_pnl_display = "0"
+            else:
+                accounting = economic_chain_accounting_display(entry, chain_metrics)
+                leg_display = economic_chain_leg_display(entry, chain_metrics)
+                chain_pnl_display = economic_chain_profit_display(
+                    entry, chain_metrics, mid_price
+                )
             queue_rows.append(
                 {
                     "seq": queue_seq_display,
                     "dex": str(row.get("dex") or "default"),
                     "coin": coin_name,
                     "side": str(entry.get("side") or ""),
-                    "leg": economic_chain_leg_display(entry, chain_metrics),
+                    "leg": leg_display,
                     "iteration": str(max(0, int(entry.get("iteration") or 0)))
                     if str(entry.get("iteration") or "0").lstrip("-").isdigit()
                     else "0",
@@ -2274,7 +2302,7 @@ def format_p3_queue_rows(
                         {"limitPx": entry.get("price", entry.get("limit_px")), "sz": entry.get("size")}
                     ),
                     "economic_chain_id": str(entry.get("economic_chain_id") or "-"),
-                    "chainPnl": economic_chain_profit_display(entry, chain_metrics, mid_price),
+                    "chainPnl": chain_pnl_display,
                     **accounting,
                     "oid": str(entry.get("oid") or "-"),
                     "error": str(entry.get("last_error") or "-"),
