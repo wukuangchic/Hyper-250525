@@ -1867,22 +1867,62 @@ def grid_entry_source_display(entry: dict[str, Any]) -> str:
 
 def load_economic_chain_profit_map(
     db_path: Path = ECONOMIC_LEDGER_DB_PATH,
+    batch_rows: list[dict[str, Any]] | None = None,
+    network: str | None = None,
+    account: str | None = None,
 ) -> dict[str, str] | None:
-    """Read recognized per-chain profit without mutating the ledger."""
+    """Read strategy-adjusted chain PnL without mutating persisted state."""
     if not db_path.is_file():
         return None
     try:
-        from grid_economic_ledger import chain_summaries
+        from grid_economic_ledger import (
+            chain_summaries,
+            p5_debt_transfer_adjustments_from_rows,
+        )
 
         connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         connection.row_factory = sqlite3.Row
         try:
-            return {
-                str(chain["economic_chain_id"]): str(chain["incremental_cash_after_fees"])
-                for chain in chain_summaries(connection)
+            summaries = chain_summaries(connection)
+            chain_profits = {
+                str(chain["economic_chain_id"]): str(
+                    chain.get(
+                        "strategy_adjusted_chain_pnl",
+                        chain["incremental_cash_after_fees"],
+                    )
+                )
+                for chain in summaries
+            }
+            database_transfer_ids = {
+                transfer_id
+                for chain in summaries
+                for transfer_id in chain.get("p5_debt_transfer_ids", [])
             }
         finally:
             connection.close()
+        if batch_rows is None:
+            batch_rows = load_server_batch()
+        if network is not None or account is not None:
+            batch_rows = [
+                row
+                for row in batch_rows
+                if isinstance(row, dict)
+                and (network is None or str(row.get("network") or "mainnet") == network)
+                and (
+                    account is None
+                    or str(row.get("account") or "").lower() == account.lower()
+                )
+            ]
+        state_adjustments, _state_ids_by_chain, _state_transfer_ids = (
+            p5_debt_transfer_adjustments_from_rows(
+                batch_rows,
+                excluded_transfer_ids=database_transfer_ids,
+            )
+        )
+        for chain_id, adjustment in state_adjustments.items():
+            base_profit = decimal_or_none(chain_profits.get(chain_id)) or Decimal("0")
+            chain_profits[chain_id] = decimal_to_plain(base_profit + adjustment)
+        return chain_profits
     except (OSError, sqlite3.Error) as exc:
         log_event(
             "grid_query_economic_ledger_error",
@@ -2386,7 +2426,9 @@ def query_console_view(args: argparse.Namespace) -> None:
     p4_view: list[dict[str, str]] = []
     orders_by_coin: dict[str, dict[str, Any]] = {}
     batch_rows = load_server_batch()
-    chain_profits = load_economic_chain_profit_map()
+    chain_profits = load_economic_chain_profit_map(
+        batch_rows=batch_rows, network=args.network, account=account
+    )
     grid_entries_by_oid: dict[int, dict[str, Any]] = {}
     saved_gap_by_coin: dict[str, Decimal] = {}
     resolved_asset_by_coin: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -2716,7 +2758,9 @@ def query_grid(args: argparse.Namespace) -> None:
         print("account_role_source:", role)
 
     batch_rows = load_server_batch()
-    chain_profits = load_economic_chain_profit_map()
+    chain_profits = load_economic_chain_profit_map(
+        batch_rows=batch_rows, network=args.network, account=account
+    )
     print_account_metrics(
         info,
         account,
@@ -2874,7 +2918,9 @@ def query_account(args: argparse.Namespace) -> None:
         batch_rows,
         args.network,
         account,
-        chain_profits=load_economic_chain_profit_map(),
+        chain_profits=load_economic_chain_profit_map(
+            batch_rows=batch_rows, network=args.network, account=account
+        ),
     )
     print_recent_history(info, account, show_empty=True)
 

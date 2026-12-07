@@ -879,40 +879,51 @@ def lifecycle_p7_farthest_pair(
     return min(buys, key=lambda item: item[0])[1], max(sells, key=lambda item: item[0])[1]
 
 
-def lifecycle_p5_queued_pair(
+def lifecycle_p5_queued_pairs(
     row: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any], int] | None:
-    """Find the widest positive-span queued buy/sell pair on open leg 1."""
-    by_leg: dict[int, dict[str, list[tuple[Decimal, dict[str, Any]]]]] = {}
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """List queued BUY/SELL pairs with equal size and distinct chains, widest first."""
+    by_size: dict[Decimal, dict[str, list[tuple[Decimal, dict[str, Any]]]]] = {}
     for entry in row.get("levels") or []:
         if (
             not isinstance(entry, dict)
             or str(entry.get("status") or "")
             not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
-            or lifecycle_leg(entry) != 1
         ):
             continue
         side = str(entry.get("side") or "")
         if side not in {"buy", "sell"}:
             continue
+        chain_id = str(entry.get("economic_chain_id") or "").strip()
+        size = decimal_or_none(entry.get("size"))
         price = decimal_or_none(entry.get("price", entry.get("limit_px")))
-        if price is None or price <= 0:
+        if not chain_id or size is None or size == 0 or price is None or price <= 0:
             continue
-        by_leg.setdefault(1, {"buy": [], "sell": []})[side].append((price, entry))
+        by_size.setdefault(abs(size), {"buy": [], "sell": []})[side].append((price, entry))
 
-    pairs: list[tuple[Decimal, int, dict[str, Any], dict[str, Any]]] = []
-    for leg, sides in by_leg.items():
+    pairs: list[tuple[Decimal, Decimal, dict[str, Any], dict[str, Any]]] = []
+    for abs_size, sides in by_size.items():
         if not sides["buy"] or not sides["sell"]:
             continue
-        buy_price, buy = min(sides["buy"], key=lambda item: item[0])
-        sell_price, sell = max(sides["sell"], key=lambda item: item[0])
-        spread = sell_price - buy_price
-        if spread > 0:
-            pairs.append((spread, leg, buy, sell))
-    if not pairs:
-        return None
-    _spread, leg, buy, sell = max(pairs, key=lambda item: (item[0], -item[1]))
-    return buy, sell, leg
+        for buy_price, buy in sides["buy"]:
+            for sell_price, sell in sides["sell"]:
+                if (
+                    sell_price <= buy_price
+                    or str(buy.get("economic_chain_id") or "")
+                    == str(sell.get("economic_chain_id") or "")
+                ):
+                    continue
+                pairs.append((sell_price - buy_price, abs_size, buy, sell))
+    pairs.sort(
+        key=lambda item: (
+            item[0],
+            item[1],
+            str(item[2].get("p3_queue_seq") or ""),
+            str(item[3].get("p3_queue_seq") or ""),
+        ),
+        reverse=True,
+    )
+    return [(buy, sell) for _spread, _size, buy, sell in pairs]
 
 
 def lifecycle_p7_debt_value(row: dict[str, Any]) -> Decimal | None:
@@ -995,241 +1006,223 @@ def lifecycle_p7_cancel_result(
 
 
 def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]) -> tuple[bool, int]:
-    """Reprice one queued pair per coin or restructure one active pair per account."""
+    """Recenter one confirmed, equal-size queued BUY/SELL pair across any legs."""
     if (
         raw_action_limit_deficit(cache) >= GRID_P5_RAW_DEFICIT_THRESHOLD
         or ctx["withdrawable"] is None
         or ctx["withdrawable"] >= GRID_P5_WITHDRAWABLE_THRESHOLD
     ):
         return False, 0
-    levels = row.setdefault("levels", [])
+
+    # Old releases could persist an in-flight active-order cancellation intent.
+    # Do not resume its cancellations under the queue-only policy; leave it
+    # intact and make the skipped legacy state visible for manual reconciliation.
     intent = row.get("p7_restructure_intent")
-    if not isinstance(intent, dict):
-        queued_pair = lifecycle_p5_queued_pair(row)
-        if queued_pair is not None:
-            queued_claims = cache.setdefault("lifecycle_p5_queued_claims", set())
-            queued_claim_key = (
-                ctx["network"], str(ctx["account"]).lower(), str(ctx["coin"])
-            )
-            if queued_claim_key in queued_claims:
-                return False, 0
-            buy, sell, leg = queued_pair
-            buy_price = decimal_or_none(buy.get("price", buy.get("limit_px")))
-            sell_price = decimal_or_none(sell.get("price", sell.get("limit_px")))
-            current_mid = decimal_or_none(ctx.get("current_mid"))
-            if buy_price is None or sell_price is None or current_mid is None or current_mid <= 0:
-                return False, 0
-            spread = sell_price - buy_price
-            half = spread / Decimal("2")
-            sz_decimals = int(ctx["asset"]["szDecimals"])
-            new_buy_price = rounded_perp_price_outward(current_mid - half, sz_decimals, is_buy=True)
-            new_sell_price = rounded_perp_price_outward(current_mid + half, sz_decimals, is_buy=False)
-            if new_buy_price <= 0 or new_buy_price >= new_sell_price:
-                audit_grid_action(
-                    "grid_p5_queue_pair_reprice_skipped",
-                    coin=ctx["coin"], leg=leg,
-                    reason="recentered prices are not tradable",
-                    mid=decimal_to_plain(current_mid),
-                    source_spread=decimal_to_plain(spread),
-                )
-                return False, 0
-            queued_claims.add(queued_claim_key)
-            set_grid_order_price(buy, new_buy_price)
-            set_grid_order_price(sell, new_sell_price)
-            audit_grid_action(
-                "grid_p5_queue_pair_repriced",
-                coin=ctx["coin"], leg=leg,
-                mid=decimal_to_plain(current_mid),
-                source_spread=decimal_to_plain(spread),
-                repriced_spread=decimal_to_plain(new_sell_price - new_buy_price),
-                buy={
-                    "before": decimal_to_plain(buy_price),
-                    "after": decimal_to_plain(new_buy_price),
-                    "seq": buy.get("p3_queue_seq"),
-                    "economic_chain_id": buy.get("economic_chain_id"),
-                },
-                sell={
-                    "before": decimal_to_plain(sell_price),
-                    "after": decimal_to_plain(new_sell_price),
-                    "seq": sell.get("p3_queue_seq"),
-                    "economic_chain_id": sell.get("economic_chain_id"),
-                },
-            )
-            return True, 2
-
-        pair = lifecycle_p7_farthest_pair(row, now=ctx["now"])
-        if pair is None:
-            return False, 0
-        buy, sell = pair
-        buy_oid, sell_oid = int(buy["oid"]), int(sell["oid"])
-        if buy_oid not in ctx["open_oids"] or sell_oid not in ctx["open_oids"]:
-            return False, 0
-        active_claims = cache.setdefault("lifecycle_p5_active_claims", set())
-        active_claim_key = (ctx["network"], str(ctx["account"]).lower())
-        if active_claim_key in active_claims:
-            return False, 0
-        active_claims.add(active_claim_key)
-        intent = {
-            "status": "cancelling",
-            "created_at": ctx["now"],
-            "buy_oid": buy_oid,
-            "sell_oid": sell_oid,
-            "buy_source": deepcopy(buy),
-            "sell_source": deepcopy(sell),
-            "buy_cancelled": False,
-            "sell_cancelled": False,
-        }
-        row["p7_restructure_intent"] = intent
-    else:
-        active_claims = cache.setdefault("lifecycle_p5_active_claims", set())
-        active_claim_key = (ctx["network"], str(ctx["account"]).lower())
-        if active_claim_key in active_claims:
-            return False, 0
-        active_claims.add(active_claim_key)
-
-    requests: list[dict[str, int]] = []
-    for side in ("buy", "sell"):
-        if intent.get(f"{side}_cancelled"):
-            continue
-        oid = intent.get(f"{side}_oid")
-        if oid is not None:
-            requests.append({"coin": ctx["coin"], "oid": int(oid)})
-    if requests:
-        cancelled, errors = lifecycle_p7_cancel_result(ctx["exchange"], ctx["coin"], requests, cache)
-        if errors:
-            intent["last_error"] = "; ".join(errors)
-            intent["last_attempt_at"] = ctx["now"]
-        for side in ("buy", "sell"):
-            oid = intent.get(f"{side}_oid")
-            if oid is not None and int(oid) in cancelled:
-                intent[f"{side}_cancelled"] = True
-        if not cancelled:
-            return True, 0
-
-    buy_cancelled = bool(intent.get("buy_cancelled"))
-    sell_cancelled = bool(intent.get("sell_cancelled"))
-    if buy_cancelled != sell_cancelled:
-        restored_side = "buy" if buy_cancelled else "sell"
-        source = intent.get(f"{restored_side}_source")
-        if isinstance(source, dict):
-            restored_oid = intent.get(f"{restored_side}_oid")
-            levels[:] = [
-                entry for entry in levels
-                if not isinstance(entry, dict) or entry.get("oid") != restored_oid
-            ]
-            restored = lifecycle_p7_source_snapshot(source)
-            restored.pop("p3_queue_seq", None)
-            lifecycle_assign_p3_queue_tail_seqs(
-                [restored], cache, row, reason="P5 双边重组仅撤销一侧，原单恢复"
-            )
-            levels.append(restored)
-        row.pop("p7_restructure_intent", None)
-        return True, 1
-    if not (buy_cancelled and sell_cancelled):
-        return True, 0
-
-    buy_source = intent.get("buy_source")
-    sell_source = intent.get("sell_source")
-    source_oids = {intent.get("buy_oid"), intent.get("sell_oid")}
-    levels[:] = [
-        entry for entry in levels
-        if not isinstance(entry, dict) or entry.get("oid") not in source_oids
-    ]
-
-    def restore_both_sources() -> None:
-        restored_sources = []
-        for source in (buy_source, sell_source):
-            if isinstance(source, dict):
-                restored = lifecycle_p7_source_snapshot(source)
-                restored.pop("p3_queue_seq", None)
-                restored_sources.append(restored)
-        lifecycle_assign_p3_queue_tail_seqs(
-            restored_sources, cache, row, reason="P5 重组未完成，原挂单恢复"
+    if isinstance(intent, dict):
+        audit_grid_action(
+            "grid_p5_legacy_active_intent_skipped",
+            coin=ctx["coin"],
+            buy_oid=intent.get("buy_oid"),
+            sell_oid=intent.get("sell_oid"),
+            buy_cancelled=bool(intent.get("buy_cancelled")),
+            sell_cancelled=bool(intent.get("sell_cancelled")),
+            reason="P5 now processes queued P3 orders only",
         )
-        levels.extend(restored_sources)
+        return False, 0
 
-    buy_price = decimal_or_none(buy_source.get("price")) if isinstance(buy_source, dict) else None
-    sell_price = decimal_or_none(sell_source.get("price")) if isinstance(sell_source, dict) else None
-    if buy_price is None or sell_price is None or sell_price <= buy_price:
-        row["p7_restructure_error"] = "invalid source price span"
-        restore_both_sources()
-        row.pop("p7_restructure_intent", None)
-        return True, 2
+    queued_pairs = lifecycle_p5_queued_pairs(row)
+    if not queued_pairs:
+        return False, 0
+
+    queued_claims = cache.setdefault("lifecycle_p5_queued_claims", set())
+    queued_claim_key = (
+        ctx["network"], str(ctx["account"]).lower(), str(ctx["coin"])
+    )
+    if queued_claim_key in queued_claims:
+        return False, 0
+
+    selected_pair: (
+        tuple[dict[str, Any], dict[str, Any], str, str, Decimal, Decimal] | None
+    ) = None
+    unconfirmed_pairs = 0
+    for candidate_buy, candidate_sell in queued_pairs:
+        candidate_buy_chain_id = str(candidate_buy.get("economic_chain_id") or "").strip()
+        candidate_sell_chain_id = str(candidate_sell.get("economic_chain_id") or "").strip()
+        candidate_buy_pnl = lifecycle_chain_profit_for_exit(candidate_buy, cache)
+        candidate_sell_pnl = lifecycle_chain_profit_for_exit(candidate_sell, cache)
+        chain_profit_map = cache.get("lifecycle_economic_chain_profit_map")
+        candidate_buy_summary = (
+            chain_profit_map.get(candidate_buy_chain_id)
+            if isinstance(chain_profit_map, dict)
+            else None
+        )
+        candidate_sell_summary = (
+            chain_profit_map.get(candidate_sell_chain_id)
+            if isinstance(chain_profit_map, dict)
+            else None
+        )
+        if (
+            candidate_buy_pnl is None
+            or candidate_sell_pnl is None
+            or not isinstance(candidate_buy_summary, dict)
+            or not isinstance(candidate_sell_summary, dict)
+            or not bool(candidate_buy_summary.get("profit_recognized"))
+            or not bool(candidate_sell_summary.get("profit_recognized"))
+        ):
+            unconfirmed_pairs += 1
+            continue
+        selected_pair = (
+            candidate_buy,
+            candidate_sell,
+            candidate_buy_chain_id,
+            candidate_sell_chain_id,
+            candidate_buy_pnl,
+            candidate_sell_pnl,
+        )
+        break
+
+    if selected_pair is None:
+        audit_grid_action(
+            "grid_p5_queue_pair_reprice_skipped",
+            coin=ctx["coin"],
+            unconfirmed_pair_count=unconfirmed_pairs,
+            reason="no equal-size queued pair has two confirmed chain PnLs",
+        )
+        return False, 0
+
+    buy, sell, buy_chain_id, sell_chain_id, buy_chain_pnl, sell_chain_pnl = selected_pair
+
+    buy_price = decimal_or_none(buy.get("price", buy.get("limit_px")))
+    sell_price = decimal_or_none(sell.get("price", sell.get("limit_px")))
+    current_mid = decimal_or_none(ctx.get("current_mid"))
+    if buy_price is None or sell_price is None or current_mid is None or current_mid <= 0:
+        return False, 0
+
     spread = sell_price - buy_price
     half = spread / Decimal("2")
     sz_decimals = int(ctx["asset"]["szDecimals"])
-    new_buy_price = rounded_perp_price_outward(ctx["current_mid"] - half, sz_decimals, is_buy=True)
-    new_sell_price = rounded_perp_price_outward(ctx["current_mid"] + half, sz_decimals, is_buy=False)
+    new_buy_price = rounded_perp_price_outward(current_mid - half, sz_decimals, is_buy=True)
+    new_sell_price = rounded_perp_price_outward(current_mid + half, sz_decimals, is_buy=False)
     if new_buy_price <= 0 or new_buy_price >= new_sell_price:
-        row["p7_restructure_error"] = "restructured prices are not tradable"
-        restore_both_sources()
-        row.pop("p7_restructure_intent", None)
-        return True, 2
-    buy_size = decimal_or_none(buy_source.get("size")) if isinstance(buy_source, dict) else None
-    sell_size = decimal_or_none(sell_source.get("size")) if isinstance(sell_source, dict) else None
-    if buy_size is None or sell_size is None or buy_size <= 0 or sell_size <= 0:
-        row["p7_restructure_error"] = "invalid source size"
-        restore_both_sources()
-        row.pop("p7_restructure_intent", None)
-        return True, 2
-    step = Decimal(1).scaleb(-sz_decimals)
-    paired_size = (min(buy_size, sell_size) / step).to_integral_value(rounding=ROUND_FLOOR) * step
-    if paired_size <= 0:
-        row["p7_restructure_error"] = "paired source size rounds to zero"
-        restore_both_sources()
-        row.pop("p7_restructure_intent", None)
-        return True, 2
-    buy_residual_size = buy_size - paired_size
-    sell_residual_size = sell_size - paired_size
-    new_orders = [
-        (
-            grid_order_entry(row, ctx["coin"], ctx["asset"], True, new_buy_price, bool(buy_source.get("reduce_only")), size=paired_size, gap=Decimal(str(row["gap_rate"])), preserve_size=True),
-            buy_source,
-        ),
-        (
-            grid_order_entry(row, ctx["coin"], ctx["asset"], False, new_sell_price, bool(sell_source.get("reduce_only")), size=paired_size, gap=Decimal(str(row["gap_rate"])), preserve_size=True),
-            sell_source,
-        ),
-    ]
-    for order, source in new_orders:
-        order["grid_leg"] = 1
-        order["p7_restructure"] = True
-        order["p7_source_buy_oid"] = intent.get("buy_oid")
-        order["p7_source_sell_oid"] = intent.get("sell_oid")
-        order["economic_chain_id"] = economic_chain_id(row, source)
-        order["status"] = GRID_CHAIN_DEBT_STATUS
-        order["chain_debt_at"] = ctx["now"]
-    lifecycle_assign_p3_queue_tail_seqs(
-        [order for order, _source in new_orders], cache, row,
-        reason="P5 重新排列后等待恢复挂单",
-    )
-    for order, _source in new_orders:
-        levels.append(order)
-    for source, residual_size, source_price in (
-        (buy_source, buy_residual_size, buy_price),
-        (sell_source, sell_residual_size, sell_price),
-    ):
-        if residual_size > 0:
-            lifecycle_accumulate_p8_partial_debt(
-                row,
-                source,
-                residual_size,
-                source_price,
-                ctx["now"],
-            )
-    row["p7_restructure"] = {
-        "at": ctx["now"],
-        "mid": decimal_to_plain(ctx["current_mid"]),
-        "spread": decimal_to_plain(spread),
-        "size": decimal_to_plain(paired_size),
-        "buy_residual_size": decimal_to_plain(buy_residual_size),
-        "sell_residual_size": decimal_to_plain(sell_residual_size),
-        "buy_price": decimal_to_plain(new_buy_price),
-        "sell_price": decimal_to_plain(new_sell_price),
-    }
-    row.pop("p7_restructure_intent", None)
-    return True, 2
+        audit_grid_action(
+            "grid_p5_queue_pair_reprice_skipped",
+            coin=ctx["coin"],
+            buy_leg=lifecycle_leg(buy),
+            sell_leg=lifecycle_leg(sell),
+            reason="recentered prices are not tradable",
+            mid=decimal_to_plain(current_mid),
+            source_spread=decimal_to_plain(spread),
+        )
+        return False, 0
 
+    debt_transfer: dict[str, Any] | None = None
+    transfer_delta = (sell_chain_pnl - buy_chain_pnl) / Decimal("2")
+    if transfer_delta != 0:
+        if transfer_delta > 0:
+            from_chain_id, to_chain_id = buy_chain_id, sell_chain_id
+            transfer_amount = transfer_delta
+        else:
+            from_chain_id, to_chain_id = sell_chain_id, buy_chain_id
+            transfer_amount = -transfer_delta
+        transfer_seed = json.dumps(
+            [
+                str(ctx["network"]),
+                str(ctx["account"]).lower(),
+                str(row.get("id") or ctx["coin"]),
+                buy_chain_id,
+                sell_chain_id,
+                str(buy.get("p3_queue_seq") or ""),
+                str(sell.get("p3_queue_seq") or ""),
+                decimal_to_plain(buy_chain_pnl),
+                decimal_to_plain(sell_chain_pnl),
+                decimal_to_plain(transfer_amount),
+                from_chain_id,
+                to_chain_id,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        transfer_id = uuid.uuid5(uuid.NAMESPACE_URL, transfer_seed).hex
+        debt_transfer = {
+            "transfer_id": transfer_id,
+            "at": int(ctx["now"]),
+            "coin": ctx["coin"],
+            "from_chain_id": from_chain_id,
+            "to_chain_id": to_chain_id,
+            "amount_usdc": decimal_to_plain(transfer_amount),
+            "buy_chain_id": buy_chain_id,
+            "sell_chain_id": sell_chain_id,
+            "buy_leg": lifecycle_leg(buy),
+            "sell_leg": lifecycle_leg(sell),
+            "size": decimal_to_plain(abs(decimal_or_none(buy.get("size")) or Decimal("0"))),
+            "buy_p3_queue_seq": buy.get("p3_queue_seq"),
+            "sell_p3_queue_seq": sell.get("p3_queue_seq"),
+            "buy_adjusted_pnl_before": decimal_to_plain(buy_chain_pnl),
+            "sell_adjusted_pnl_before": decimal_to_plain(sell_chain_pnl),
+        }
+
+    transfer_history = row.get("p5_debt_transfers")
+    if transfer_history is not None and not isinstance(transfer_history, list):
+        audit_grid_action(
+            "grid_p5_queue_pair_reprice_skipped",
+            coin=ctx["coin"],
+            buy_chain_id=buy_chain_id,
+            sell_chain_id=sell_chain_id,
+            reason="p5_debt_transfers state is not a list",
+        )
+        return False, 0
+
+    if debt_transfer is not None:
+        if transfer_history is None:
+            transfer_history = row.setdefault("p5_debt_transfers", [])
+        if not any(
+            isinstance(item, dict)
+            and str(item.get("transfer_id") or "") == debt_transfer["transfer_id"]
+            for item in transfer_history
+        ):
+            transfer_history.append(
+                {
+                    **debt_transfer,
+                    "network": ctx["network"],
+                    "account": str(ctx["account"]).lower(),
+                    "grid_id": row.get("id"),
+                }
+            )
+
+    queued_claims.add(queued_claim_key)
+    set_grid_order_price(buy, new_buy_price)
+    set_grid_order_price(sell, new_sell_price)
+    if debt_transfer is not None:
+        audit_grid_action(
+            "grid_p5_debt_transfer",
+            **debt_transfer,
+            network=ctx["network"],
+            account=str(ctx["account"]).lower(),
+            grid_id=row.get("id"),
+        )
+    audit_grid_action(
+        "grid_p5_queue_pair_repriced",
+        coin=ctx["coin"],
+        buy_leg=lifecycle_leg(buy),
+        sell_leg=lifecycle_leg(sell),
+        mid=decimal_to_plain(current_mid),
+        source_spread=decimal_to_plain(spread),
+        repriced_spread=decimal_to_plain(new_sell_price - new_buy_price),
+        debt_transfer=debt_transfer,
+        buy={
+            "before": decimal_to_plain(buy_price),
+            "after": decimal_to_plain(new_buy_price),
+            "seq": buy.get("p3_queue_seq"),
+            "economic_chain_id": buy.get("economic_chain_id"),
+        },
+        sell={
+            "before": decimal_to_plain(sell_price),
+            "after": decimal_to_plain(new_sell_price),
+            "seq": sell.get("p3_queue_seq"),
+            "economic_chain_id": sell.get("economic_chain_id"),
+        },
+    )
+    return True, 2
 
 def grid_order_far_from_mid(entry: dict[str, Any], current_mid: Decimal, rate: Decimal) -> bool:
     price = decimal_or_none(entry.get("price", entry.get("limit_px")))
@@ -6948,21 +6941,58 @@ def lifecycle_chain_profit_for_exit(
         fill_oids_by_chain: dict[str, set[str]] | None = None
         if ECONOMIC_LEDGER_DB_PATH.is_file():
             try:
-                from grid_economic_ledger import chain_summaries
+                from grid_economic_ledger import (
+                    chain_summaries,
+                    p5_debt_transfer_adjustments_from_rows,
+                )
 
                 connection = sqlite3.connect(
                     f"file:{ECONOMIC_LEDGER_DB_PATH}?mode=ro", uri=True
                 )
                 connection.row_factory = sqlite3.Row
                 try:
+                    summaries = chain_summaries(connection)
                     profit_map = {
                         str(summary["economic_chain_id"]): {
-                            "profit": str(summary["incremental_cash_after_fees"]),
+                            "profit": str(
+                                summary.get(
+                                    "strategy_adjusted_chain_pnl",
+                                    summary["incremental_cash_after_fees"],
+                                )
+                            ),
                             "profit_recognized": bool(summary["profit_recognized"]),
                             "last_fill_ms": int(summary["last_fill_ms"]),
+                            "p5_debt_transfer_ids": set(
+                                summary.get("p5_debt_transfer_ids") or []
+                            ),
                         }
-                        for summary in chain_summaries(connection)
+                        for summary in summaries
                     }
+                    database_transfer_ids = {
+                        transfer_id
+                        for summary in profit_map.values()
+                        for transfer_id in summary.get("p5_debt_transfer_ids", set())
+                    }
+                    state_adjustments, _state_ids_by_chain, _state_transfer_ids = (
+                        p5_debt_transfer_adjustments_from_rows(
+                            cache.get("grid_rows") or [],
+                            excluded_transfer_ids=database_transfer_ids,
+                        )
+                    )
+                    for transfer_chain_id, adjustment in state_adjustments.items():
+                        summary = profit_map.setdefault(
+                            transfer_chain_id,
+                            {
+                                "profit": "0",
+                                "profit_recognized": False,
+                                "last_fill_ms": 0,
+                                "p5_debt_transfer_ids": set(),
+                            },
+                        )
+                        summary["profit"] = decimal_to_plain(
+                            (decimal_or_none(summary.get("profit")) or Decimal("0"))
+                            + adjustment
+                        )
                     allocated_oids: dict[str, set[str]] = {}
                     has_allocation_table = connection.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fill_chain_allocations'"
@@ -9887,12 +9917,8 @@ def run_once(*, discover_positions: bool = False) -> None:
             grid_cache.pop("lifecycle_p3_target", None)
             grid_cache.pop("lifecycle_p3_pending_pool", None)
         else:
-            indexes = (
-                lifecycle_p5_restructure_priority_indexes(rows, active_grid_indexes)
-                if phase == GRID_LIFECYCLE_PHASE_P5
-                else active_grid_indexes
-            )
-            for index in indexes:
+            # P5 only recenters queued P3 pairs; it has no active-order selection.
+            for index in active_grid_indexes:
                 process_grid_index(index, f"grid {phase}")
         if phase != GRID_LIFECYCLE_PHASE_P6:
             reconcile_cached_grid_open_orders(rows, active_grid_indexes, grid_cache)

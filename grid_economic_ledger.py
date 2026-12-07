@@ -169,6 +169,8 @@ def connect_db(path: Path) -> sqlite3.Connection:
         );
         CREATE INDEX IF NOT EXISTS actions_chain_idx
             ON actions(economic_chain_id, ts);
+        CREATE INDEX IF NOT EXISTS actions_action_idx
+            ON actions(action);
         CREATE INDEX IF NOT EXISTS actions_oid_idx
             ON actions(oid);
         CREATE TABLE IF NOT EXISTS order_map (
@@ -579,6 +581,81 @@ def refresh_fill_links(connection: sqlite3.Connection) -> int:
     return connection.total_changes - before
 
 
+def p5_debt_transfer_adjustments_from_records(
+    records: Iterable[dict[str, Any]],
+    *,
+    excluded_transfer_ids: set[str] | None = None,
+) -> tuple[dict[str, Decimal], dict[str, set[str]], set[str]]:
+    """Return zero-sum per-chain adjustments from immutable P5 transfer events."""
+    adjustments: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    transfer_ids_by_chain: dict[str, set[str]] = defaultdict(set)
+    seen: set[str] = set(excluded_transfer_ids or set())
+    accepted: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        transfer_id = str(record.get("transfer_id") or "").strip()
+        from_chain = str(record.get("from_chain_id") or "").strip()
+        to_chain = str(record.get("to_chain_id") or "").strip()
+        amount = decimal_value(record.get("amount_usdc"))
+        if (
+            not transfer_id
+            or transfer_id in seen
+            or not from_chain
+            or not to_chain
+            or from_chain == to_chain
+            or amount <= 0
+        ):
+            continue
+        seen.add(transfer_id)
+        accepted.add(transfer_id)
+        # Transfer debt from A to B: A receives a PnL credit and B assumes
+        # the same amount of debt. The account-wide sum therefore stays fixed.
+        adjustments[from_chain] += amount
+        adjustments[to_chain] -= amount
+        transfer_ids_by_chain[from_chain].add(transfer_id)
+        transfer_ids_by_chain[to_chain].add(transfer_id)
+    return dict(adjustments), dict(transfer_ids_by_chain), accepted
+
+
+def p5_debt_transfer_adjustments_from_rows(
+    rows: Iterable[dict[str, Any]],
+    *,
+    excluded_transfer_ids: set[str] | None = None,
+) -> tuple[dict[str, Decimal], dict[str, set[str]], set[str]]:
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        transfers = row.get("p5_debt_transfers")
+        if isinstance(transfers, list):
+            records.extend(item for item in transfers if isinstance(item, dict))
+    return p5_debt_transfer_adjustments_from_records(
+        records, excluded_transfer_ids=excluded_transfer_ids
+    )
+
+
+def p5_debt_transfer_adjustments_from_actions(
+    connection: sqlite3.Connection,
+) -> tuple[dict[str, Decimal], dict[str, set[str]], set[str]]:
+    table_exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='actions'"
+    ).fetchone() is not None
+    if not table_exists:
+        return {}, {}, set()
+    records: list[dict[str, Any]] = []
+    for item in connection.execute(
+        "SELECT payload_json FROM actions WHERE action='grid_p5_debt_transfer' ORDER BY source_offset"
+    ):
+        try:
+            record = json.loads(item[0])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    return p5_debt_transfer_adjustments_from_records(records)
+
+
 def chain_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     allocations_by_oid: dict[str, list[sqlite3.Row]] = defaultdict(list)
@@ -683,11 +760,15 @@ def chain_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
                 item["realized_surplus_after_fees"] = item["cash_flow"] - item["fees"]
                 item["realized_surplus_last_flat_ms"] = int(row["time_ms"])
 
+    transfer_adjustments, transfer_ids_by_chain, _transfer_ids = (
+        p5_debt_transfer_adjustments_from_actions(connection)
+    )
     summaries: list[dict[str, Any]] = []
     for item in grouped.values():
         flat = abs(item["net_size"]) <= Decimal("0.000000000001")
         raw_cash_after_fees = item["cash_flow"] - item["fees"]
         recognized_profit = raw_cash_after_fees if flat else Decimal("0")
+        transfer_net = transfer_adjustments.get(item["economic_chain_id"], Decimal("0"))
         summaries.append(
             {
                 "economic_chain_id": item["economic_chain_id"],
@@ -700,6 +781,11 @@ def chain_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
                 "cash_flow": decimal_text(item["cash_flow"]),
                 "fees": decimal_text(item["fees"]),
                 "incremental_cash_after_fees": decimal_text(recognized_profit),
+                "p5_debt_transfer_net": decimal_text(transfer_net),
+                "strategy_adjusted_chain_pnl": decimal_text(recognized_profit + transfer_net),
+                "p5_debt_transfer_ids": sorted(
+                    transfer_ids_by_chain.get(item["economic_chain_id"], set())
+                ),
                 "unclosed_cash_flow_after_fees": decimal_text(
                     Decimal("0") if flat else raw_cash_after_fees
                 ),
