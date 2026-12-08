@@ -116,6 +116,7 @@ GRID_P5_RAW_DEFICIT_THRESHOLD = -100
 GRID_P5_WITHDRAWABLE_THRESHOLD = Decimal("5")
 GRID_P5_MIN_ACTIVE_PER_SIDE = 5
 GRID_P5_MIN_ORDER_AGE_SECONDS = 10 * 60
+GRID_P5_SEQ_RESTRUCTURE_COOLDOWN_SECONDS = 24 * 60 * 60
 GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("1")
 GRID_P3_P7_DEFERRED_STATUS = "p3_p7_deferred"
 GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT = "zero_target_capacity_deferred"
@@ -926,6 +927,22 @@ def lifecycle_p5_queued_pairs(
     return [(buy, sell) for _spread, _size, buy, sell in pairs]
 
 
+def lifecycle_p5_seq_in_restructure_cooldown(
+    entry: dict[str, Any], now: int
+) -> bool:
+    """Return whether this P3 sequence was restructured within the last 24 hours."""
+    if "p5_last_restructured_at" not in entry:
+        return False
+    try:
+        last_restructured_at = int(entry["p5_last_restructured_at"])
+    except (TypeError, ValueError, OverflowError):
+        # A malformed persisted marker must not silently bypass the cooldown.
+        return True
+    if last_restructured_at <= 0:
+        return True
+    return int(now) - last_restructured_at < GRID_P5_SEQ_RESTRUCTURE_COOLDOWN_SECONDS
+
+
 def lifecycle_p7_debt_value(row: dict[str, Any]) -> Decimal | None:
     """Estimate the reworkable leg-1 debt value for P5 prioritization."""
     if lifecycle_p7_farthest_pair(row) is None:
@@ -1045,7 +1062,15 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
         tuple[dict[str, Any], dict[str, Any], str, str, Decimal, Decimal] | None
     ) = None
     unconfirmed_pairs = 0
+    cooldown_pairs = 0
+    now = int(ctx["now"])
     for candidate_buy, candidate_sell in queued_pairs:
+        if (
+            lifecycle_p5_seq_in_restructure_cooldown(candidate_buy, now)
+            or lifecycle_p5_seq_in_restructure_cooldown(candidate_sell, now)
+        ):
+            cooldown_pairs += 1
+            continue
         candidate_buy_chain_id = str(candidate_buy.get("economic_chain_id") or "").strip()
         candidate_sell_chain_id = str(candidate_sell.get("economic_chain_id") or "").strip()
         candidate_buy_pnl = lifecycle_chain_profit_for_exit(
@@ -1072,7 +1097,12 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
             "grid_p5_queue_pair_reprice_skipped",
             coin=ctx["coin"],
             unconfirmed_pair_count=unconfirmed_pairs,
-            reason="no equal-size queued pair has two confirmed mid-marked chain PnLs",
+            cooldown_pair_count=cooldown_pairs,
+            reason=(
+                "all candidate pairs include a seq restructured within the last 24 hours"
+                if cooldown_pairs == len(queued_pairs)
+                else "no eligible equal-size queued pair has two confirmed mid-marked chain PnLs"
+            ),
         )
         return False, 0
 
@@ -1178,6 +1208,9 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
     queued_claims.add(queued_claim_key)
     set_grid_order_price(buy, new_buy_price)
     set_grid_order_price(sell, new_sell_price)
+    restructured_at = now
+    buy["p5_last_restructured_at"] = restructured_at
+    sell["p5_last_restructured_at"] = restructured_at
     if debt_transfer is not None:
         audit_grid_action(
             "grid_p5_debt_transfer",
@@ -1194,6 +1227,8 @@ def lifecycle_process_p5_restructure(row: dict[str, Any], ctx: dict[str, Any], c
         mid=decimal_to_plain(current_mid),
         source_spread=decimal_to_plain(spread),
         repriced_spread=decimal_to_plain(new_sell_price - new_buy_price),
+        seq_cooldown_seconds=GRID_P5_SEQ_RESTRUCTURE_COOLDOWN_SECONDS,
+        seq_cooldown_until=restructured_at + GRID_P5_SEQ_RESTRUCTURE_COOLDOWN_SECONDS,
         debt_transfer=debt_transfer,
         buy={
             "before": decimal_to_plain(buy_price),

@@ -3495,6 +3495,10 @@ class GridAvgTests(unittest.TestCase):
                 ],
                 before,
             )
+            self.assertEqual(
+                [entry["p5_last_restructured_at"] for entry in row["levels"]],
+                [100, 100],
+            )
             snapshots.append(row)
 
         repeated, count = lifecycle_process_p5_restructure(
@@ -3508,6 +3512,33 @@ class GridAvgTests(unittest.TestCase):
         )
         self.assertFalse(repeated)
         self.assertEqual(count, 0)
+
+        cache["lifecycle_p5_queued_claims"].discard(("mainnet", "0xabc", "BTC"))
+        within_cooldown, count = lifecycle_process_p5_restructure(
+            snapshots[0],
+            {
+                "network": "mainnet", "account": "0xabc", "coin": "BTC",
+                "withdrawable": Decimal("4"), "current_mid": Decimal("106"),
+                "asset": {"szDecimals": 2}, "now": 100 + 24 * 60 * 60 - 1,
+            },
+            cache,
+        )
+        self.assertFalse(within_cooldown)
+        self.assertEqual(count, 0)
+        self.assertEqual([entry["price"] for entry in snapshots[0]["levels"]], ["95", "115"])
+
+        at_cooldown_boundary, count = lifecycle_process_p5_restructure(
+            snapshots[0],
+            {
+                "network": "mainnet", "account": "0xabc", "coin": "BTC",
+                "withdrawable": Decimal("4"), "current_mid": Decimal("106"),
+                "asset": {"szDecimals": 2}, "now": 100 + 24 * 60 * 60,
+            },
+            cache,
+        )
+        self.assertTrue(at_cooldown_boundary)
+        self.assertEqual(count, 2)
+        self.assertEqual([entry["price"] for entry in snapshots[0]["levels"]], ["96", "116"])
 
     def test_p9_scores_margin_times_relative_mid_deviation_across_account(self) -> None:
         btc_order = {
