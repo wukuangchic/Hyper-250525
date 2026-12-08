@@ -9746,7 +9746,10 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
     return row, changed
 
 
-def discover_position_grids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def discover_position_grids(
+    rows: list[dict[str, Any]],
+    client_contexts: dict[str, tuple[Any, str, list[str]]] | None = None,
+) -> list[dict[str, Any]]:
     """Discover nonzero perp positions for the configured account before P0."""
     networks = {"mainnet"} | {
         str(row.get("network") or "mainnet")
@@ -9766,6 +9769,8 @@ def discover_position_grids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         try:
             info, _, account, _, _ = build_clients(network, 5, "BTC", need_exchange=False)
             dex_names = all_dex_names(info)
+            if client_contexts is not None:
+                client_contexts[network] = (info, account, dex_names)
         except Exception as exc:
             print(f"trail_worker: grid discovery {network} unavailable: {type(exc).__name__}")
             continue
@@ -9832,14 +9837,262 @@ def discover_position_grids(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return created
 
 
+def discover_untracked_open_order_grids(
+    rows: list[dict[str, Any]],
+    client_contexts: dict[str, tuple[Any, str, list[str]]] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Adopt exchange resting orders that are absent from every local grid row.
+
+    This is the account-level P9 entry point.  It only records the existing
+    exchange order; it does not submit, resize, or cancel it.  The persisted OID
+    and economic chain ID make later worker rounds idempotent.
+    """
+    networks = {"mainnet"} | {
+        str(row.get("network") or "mainnet")
+        for row in rows
+        if row.get("type") == "grid" and row.get("status") in {"active", "error"}
+    }
+    tracked_oids: set[int] = set()
+    for row in rows:
+        for entry in row.get("levels") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                oid = int(entry.get("oid"))
+            except (TypeError, ValueError):
+                continue
+            if oid > 0:
+                tracked_oids.add(oid)
+
+    created_rows: list[dict[str, Any]] = []
+    adopted = 0
+    now = int(time.time())
+    for network in sorted(networks):
+        context = (client_contexts or {}).get(network)
+        if context is not None:
+            info, account, dex_names = context
+        else:
+            try:
+                info, _, account, _, _ = build_clients(network, 5, "BTC", need_exchange=False)
+                dex_names = all_dex_names(info)
+            except Exception as exc:
+                print(f"trail_worker: P9 open-order discovery {network} unavailable: {type(exc).__name__}")
+                continue
+
+        mids_by_dex: dict[str, dict[str, Any]] = {}
+        assets_by_coin: dict[str, dict[str, Any]] = {}
+        rows_by_coin: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in [*rows, *created_rows]:
+            if row.get("type") != "grid" or row.get("status") not in {"active", "error"}:
+                continue
+            row_network = str(row.get("network") or "mainnet")
+            row_account = str(row.get("account") or "").lower()
+            coin = str(row.get("coin") or "")
+            dex = str(row.get("dex") or "")
+            if row_network != network or (row_account and row_account != account.lower()) or not coin:
+                continue
+            rows_by_coin.setdefault((network, dex, coin.upper()), row)
+
+        for dex in dex_names:
+            try:
+                open_orders = collect_frontend_open_orders(info, account, dex)
+            except Exception as exc:
+                print(f"trail_worker: P9 open-order discovery {network}:{dex or 'default'} unavailable: {type(exc).__name__}")
+                continue
+            for open_order in open_orders:
+                if not isinstance(open_order, dict):
+                    continue
+                try:
+                    oid = int(open_order.get("oid"))
+                except (TypeError, ValueError):
+                    continue
+                if oid <= 0 or oid in tracked_oids:
+                    continue
+                trigger_px = decimal_or_none(open_order.get("triggerPx"))
+                if (
+                    bool(open_order.get("isTrigger"))
+                    or bool(open_order.get("isPositionTpsl"))
+                    or (trigger_px is not None and trigger_px.is_finite() and trigger_px > 0)
+                ):
+                    continue
+                coin = str(open_order.get("coin") or "").strip()
+                if not coin or coin_dex(coin) != dex:
+                    continue
+                side = str(open_order.get("side") or "").strip().upper()
+                if side not in {"B", "A", "BUY", "SELL"}:
+                    continue
+                is_buy = side in {"B", "BUY"}
+                price = decimal_or_none(open_order.get("limitPx"))
+                size = decimal_or_none(open_order.get("sz"))
+                if (
+                    price is None or size is None
+                    or not price.is_finite() or not size.is_finite()
+                    or price <= 0 or size <= 0
+                ):
+                    continue
+
+                row_key = (network, dex, coin.upper())
+                row = rows_by_coin.get(row_key)
+                asset = assets_by_coin.get(coin)
+                if asset is None:
+                    try:
+                        resolved_coin, asset = resolve_perp_asset(info, coin)
+                        if resolved_coin != coin or asset.get("isDelisted") is True:
+                            continue
+                        assets_by_coin[coin] = asset
+                    except Exception as exc:
+                        print(f"trail_worker: P9 open-order metadata deferred for {coin}: {type(exc).__name__}")
+                        continue
+
+                # An order submission can time out after the exchange accepted
+                # it.  Reconcile an exact local pending/P3 match first so P9
+                # preserves that order's existing economic chain.
+                if row is not None:
+                    matched_entry = None
+                    for candidate in row.get("levels") or []:
+                        if not isinstance(candidate, dict) or candidate.get("oid") is not None:
+                            continue
+                        if str(candidate.get("status") or "") not in {
+                            "pending", GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS,
+                        }:
+                            continue
+                        if str(candidate.get("side") or "") != ("buy" if is_buy else "sell"):
+                            continue
+                        if decimal_or_none(candidate.get("price", candidate.get("limit_px"))) != price:
+                            continue
+                        if decimal_or_none(candidate.get("size")) != size:
+                            continue
+                        if bool(candidate.get("reduce_only")) != bool(open_order.get("reduceOnly")):
+                            continue
+                        matched_entry = candidate
+                        break
+                    if matched_entry is not None:
+                        timestamp = decimal_or_none(open_order.get("timestamp"))
+                        submitted_ms = int(timestamp) if timestamp is not None and timestamp.is_finite() else 0
+                        submitted_at = submitted_ms // 1000 if submitted_ms > 10**12 else submitted_ms
+                        submitted_at = submitted_at if submitted_at > 0 else now
+                        matched_entry.update({
+                            "status": "active", "oid": oid,
+                            "submitted_at": submitted_at,
+                            "adopted_open_order_at": now,
+                            "adopted_by_p9": True,
+                            "last_submit_status": {
+                                "resting": {"oid": oid},
+                                "adopted_open_order": {"oid": oid, "limitPx": str(open_order.get("limitPx")),
+                                                        "sz": str(open_order.get("sz")), "side": side},
+                            },
+                        })
+                        chain_id = economic_chain_id(row, matched_entry)
+                        tracked_oids.add(oid)
+                        adopted += 1
+                        audit_grid_action(
+                            "grid_p9_open_order_reconciled",
+                            network=network, account=account, dex=dex, coin=coin,
+                            grid_id=row.get("id"), oid=oid, side=matched_entry.get("side"),
+                            price=matched_entry.get("price"), size=matched_entry.get("size"),
+                            economic_chain_id=chain_id,
+                        )
+                        continue
+
+                if row is None:
+                    try:
+                        if dex not in mids_by_dex:
+                            mids_by_dex[dex] = info.all_mids(dex)
+                        mid = decimal_or_none(mids_by_dex[dex].get(coin))
+                        if mid is None or not mid.is_finite() or mid <= 0:
+                            continue
+                        gap_fields = fixed_grid_gap_fields(info, account, asset, dex, mid)
+                        sz_decimals = int(asset["szDecimals"])
+                        base_size = grid_size_for_min_notional(
+                            Decimal("0"), mid, sz_decimals, MIN_NOTIONAL * Decimal("1.1")
+                        )
+                    except Exception as exc:
+                        print(f"trail_worker: P9 grid bootstrap deferred for {coin}: {type(exc).__name__}")
+                        continue
+                    base_size_text = decimal_to_plain(base_size)
+                    row = {
+                        "id": f"{now}-grid-{network}-{uuid.uuid4().hex[:8]}",
+                        "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+                        "network": network, "account": account, "coin": coin,
+                        "raw_coin": coin, "dex": dex, "side": "grid",
+                        "target_position_value": "0", "position_limit_mode": "limit",
+                        "min_position_value": "-50", "max_position_value": "50",
+                        **gap_fields,
+                        "min_order_value": decimal_to_plain(MIN_NOTIONAL),
+                        "base_buy_size": base_size_text, "base_sell_size": base_size_text,
+                        "buy_size": base_size_text, "sell_size": base_size_text,
+                        "grid_tif": "Alo", "slippage": DEFAULT_SLIPPAGE,
+                        "sz_decimals": sz_decimals,
+                        "created_at": now, "updated_at": now, "levels": [],
+                        "grid_creation_source": "p9_open_order_discovery",
+                    }
+                    created_rows.append(row)
+                    rows_by_coin[row_key] = row
+
+                try:
+                    entry = grid_order_entry(
+                        row, coin, asset, is_buy, price,
+                        bool(open_order.get("reduceOnly")), size=size, preserve_size=True,
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    print(f"trail_worker: P9 open-order adoption deferred for {coin} oid={oid}: {type(exc).__name__}")
+                    continue
+                timestamp = decimal_or_none(open_order.get("timestamp"))
+                submitted_ms = int(timestamp) if timestamp is not None and timestamp.is_finite() else 0
+                submitted_at = submitted_ms // 1000 if submitted_ms > 10**12 else submitted_ms
+                submitted_at = submitted_at if submitted_at > 0 else now
+                entry.update({
+                    "status": "active",
+                    "oid": oid,
+                    "submitted_at": submitted_at,
+                    "adopted_open_order_at": now,
+                    "adopted_by_p9": True,
+                    "birth_source": "p9_untracked_open_order",
+                    "origin_action": "p9_untracked_open_order",
+                    "grid_id": row.get("id"),
+                    "grid_leg": 0,
+                    "iteration": 0,
+                    "last_submit_status": {
+                        "resting": {"oid": oid},
+                        "adopted_open_order": {
+                            "oid": oid,
+                            "limitPx": str(open_order.get("limitPx")),
+                            "sz": str(open_order.get("sz")),
+                            "side": side,
+                            "reduceOnly": bool(open_order.get("reduceOnly")),
+                        },
+                    },
+                })
+                # Include the OID in the lineage key so two manual orders at
+                # identical prices still receive distinct economic chains.
+                chain_id = economic_chain_id(row, entry)
+                entry["economic_chain_id"] = chain_id
+                row.setdefault("levels", []).append(entry)
+                row["status"] = "active"
+                tracked_oids.add(oid)
+                adopted += 1
+                audit_grid_action(
+                    "grid_p9_untracked_open_order_adopted",
+                    network=network, account=account, dex=dex, coin=coin,
+                    grid_id=row.get("id"), oid=oid, side=entry.get("side"),
+                    price=entry.get("price"), size=entry.get("size"),
+                    reduce_only=bool(entry.get("reduce_only")),
+                    economic_chain_id=chain_id,
+                    new_grid_row=row in created_rows,
+                )
+
+    return created_rows, adopted
+
+
 def run_once(*, discover_positions: bool = False) -> None:
     rows = load_server_batch()
     rows, cancelled_grids_pruned = prune_cancelled_grid_rows(rows)
     cancelled_levels_pruned = prune_grid_level_history(rows)
     if cancelled_grids_pruned or cancelled_levels_pruned:
         save_server_batch(rows)
+    discovery_clients: dict[str, tuple[Any, str, list[str]]] = {}
     if discover_positions:
-        created = discover_position_grids(rows)
+        created = discover_position_grids(rows, discovery_clients)
         rows.extend(created)
         normalized = False
         for row in rows:
@@ -9865,7 +10118,7 @@ def run_once(*, discover_positions: bool = False) -> None:
         if grid_row_recoverable_from_error(row)
     ]
     random.shuffle(active_grid_indexes)
-    if not active_trail_indexes and not active_grid_indexes:
+    if not active_trail_indexes and not active_grid_indexes and not discover_positions:
         print("trail_worker: no active trail/grid orders")
         return
 
@@ -10007,6 +10260,19 @@ def run_once(*, discover_positions: bool = False) -> None:
             grid_cache.pop(cache_name, None)
         # Keep our own open-order delta so a just-submitted child is not lost
         # before the exchange view catches up.
+
+    # P9 runs after P8: account-wide discovery only records orphan resting
+    # orders. Newly adopted orders enter the normal lifecycle next round.
+    if discover_positions:
+        p9_created_rows, p9_adopted = discover_untracked_open_order_grids(rows, discovery_clients)
+        if p9_created_rows:
+            rows.extend(p9_created_rows)
+        if p9_created_rows or p9_adopted:
+            changed = True
+            print(
+                f"trail_worker: p9 adopted={p9_adopted} "
+                f"new_grids={len(p9_created_rows)}"
+            )
     grid_cache.pop("grid_action_phase", None)
 
     rows, pruned = prune_done_rows(rows)

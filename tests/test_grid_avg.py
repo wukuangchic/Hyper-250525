@@ -391,18 +391,29 @@ class GridAvgTests(unittest.TestCase):
             (None, Decimal("0.4")),
         )
 
-    def test_finite_chain_only_unfinished_leg_defers_on_submit_failure(self) -> None:
+    def test_chain_exit_requires_confirmed_flat_nonnegative_pnl(self) -> None:
         unfinished = {"grid_leg": 1}
-        completed = {"grid_leg": 0}
+        unknown_completed = {"grid_leg": 0}
 
         self.assertEqual(lifecycle_mark_deferred_or_discarded(unfinished, 123, "Insufficient margin"), "margin")
         self.assertEqual(unfinished["status"], "margin")
-        self.assertEqual(lifecycle_mark_deferred_or_discarded(completed, 123, "Insufficient margin"), "discarded")
-        self.assertEqual(completed["status"], "discarded")
+        self.assertEqual(lifecycle_mark_deferred_or_discarded(unknown_completed, 123, "Insufficient margin"), "margin")
+        self.assertEqual(unknown_completed["status"], "margin")
+
+        confirmed_completed = {"grid_leg": 0, "economic_chain_id": "CHAIN-FLAT"}
+        with (
+            patch("trail_worker.lifecycle_chain_net_size", return_value=Decimal("0")),
+            patch("trail_worker.lifecycle_chain_profit_for_exit", return_value=Decimal("0")),
+        ):
+            result = lifecycle_mark_deferred_or_discarded(
+                confirmed_completed, 124, "Insufficient margin", {}, current_mid=Decimal("100")
+            )
+        self.assertEqual(result, "discarded")
+        self.assertEqual(confirmed_completed["status"], "discarded")
 
         non_margin_debt = {"grid_leg": 1}
         self.assertEqual(
-            lifecycle_mark_deferred_or_discarded(non_margin_debt, 124, "temporary network failure"),
+            lifecycle_mark_deferred_or_discarded(non_margin_debt, 125, "temporary network failure"),
             GRID_CHAIN_DEBT_STATUS,
         )
         self.assertEqual(non_margin_debt["status"], GRID_CHAIN_DEBT_STATUS)
@@ -418,7 +429,11 @@ class GridAvgTests(unittest.TestCase):
             ],
         }]
 
-        candidate = lifecycle_terminal_candidate(rows, "mainnet", "0xabc")
+        def chain_net_size(entry: dict, _cache: dict) -> Decimal:
+            return Decimal("1") if entry.get("grid_leg") == 1 else Decimal("0")
+
+        with patch("trail_worker.lifecycle_chain_net_size", side_effect=chain_net_size):
+            candidate = lifecycle_terminal_candidate(rows, "mainnet", "0xabc")
 
         self.assertIsNotNone(candidate)
         self.assertEqual(candidate[1]["oid"], 2)
@@ -488,7 +503,7 @@ class GridAvgTests(unittest.TestCase):
             lifecycle_row_account_key(xyz, "mainnet", "fallback"),
         )
 
-    def test_terminal_candidate_selects_across_dexes(self) -> None:
+    def test_terminal_candidate_requires_chain_accounting_then_selects_across_dexes(self) -> None:
         default = {
             "type": "grid", "status": "active", "network": "mainnet", "account": "0xabc", "dex": "",
             "levels": [{"status": "active", "side": "buy", "oid": 2, "grid_leg": 0, "reduce_only": False, "submitted_at": 3}],
@@ -498,7 +513,10 @@ class GridAvgTests(unittest.TestCase):
             "levels": [{"status": "active", "side": "sell", "oid": 4, "grid_leg": 0, "reduce_only": False, "submitted_at": 1}],
         }
 
-        candidate = lifecycle_terminal_candidate([default, xyz], "mainnet", "0xabc")
+        rows = [default, xyz]
+        self.assertIsNone(lifecycle_terminal_candidate(rows, "mainnet", "0xabc"))
+        with patch("trail_worker.lifecycle_chain_net_size", return_value=Decimal("0")):
+            candidate = lifecycle_terminal_candidate(rows, "mainnet", "0xabc")
 
         self.assertIs(candidate[0], xyz)
         self.assertEqual(candidate[1]["oid"], 4)
@@ -549,7 +567,10 @@ class GridAvgTests(unittest.TestCase):
                 "fills_by_oid": {},
             }
 
-        with patch("trail_worker.lifecycle_context", side_effect=context_for):
+        with (
+            patch("trail_worker.lifecycle_chain_net_size", return_value=Decimal("0")),
+            patch("trail_worker.lifecycle_context", side_effect=context_for),
+        ):
             maintain_grid(ustech, cache)
             self.assertEqual(mkts_exchange.requests, [])
             self.assertEqual(cache["lifecycle_p1_accounts"], set())
@@ -3178,7 +3199,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(order["p3_reduce_only_capacity_reserved_size"], "0.25")
         self.assertEqual(order["p3_reduce_only_capacity_available_size"], "0.25")
 
-    def test_p7_restructures_farthest_leg1_pair_into_next_round_p3_debt(self) -> None:
+    def test_p5_queue_only_leaves_active_farthest_pair_untouched(self) -> None:
         row = {
             "gap_rate": "0.01",
             "sz_decimals": 2,
@@ -3201,49 +3222,35 @@ class GridAvgTests(unittest.TestCase):
         )
 
         class FakeExchange:
+            def __init__(self) -> None:
+                self.calls = 0
+
             def bulk_cancel(self, requests):
+                self.calls += 1
                 return {"status": "ok", "response": {"data": {"statuses": [
                     "success",
                     "success",
                 ]}}}
 
+        exchange = FakeExchange()
         pair = lifecycle_p7_farthest_pair(row)
         self.assertEqual((pair[0]["oid"], pair[1]["oid"]), (1, 3))
         ctx = {
             "network": "mainnet", "account": "0xabc", "coin": "BTC", "dex": "",
             "now": 100, "withdrawable": Decimal("4"), "current_mid": Decimal("100"),
-            "open_oids": {1, 3}, "exchange": FakeExchange(),
+            "open_oids": {1, 3}, "exchange": exchange,
             "asset": {"szDecimals": 2},
         }
         cache = {"action_limit_raw_deficit": -101, "grid_action_phase": "p5"}
         changed, created = lifecycle_process_p5_restructure(row, ctx, cache)
 
-        self.assertTrue(changed)
-        self.assertEqual(created, 2)
+        self.assertFalse(changed)
+        self.assertEqual(created, 0)
+        self.assertEqual(exchange.calls, 0)
         self.assertNotIn("p7_restructure_intent", row)
-        rebuilt = [entry for entry in row["levels"] if entry.get("p7_restructure")]
-        self.assertEqual([(entry["side"], entry["price"]) for entry in rebuilt], [("buy", "75"), ("sell", "125")])
-        self.assertEqual({entry["status"] for entry in rebuilt}, {GRID_CHAIN_DEBT_STATUS})
-        self.assertEqual({entry["size"] for entry in rebuilt}, {"0.2"})
-        self.assertEqual(
-            {entry["side"]: entry["economic_chain_id"] for entry in rebuilt},
-            {"buy": "BUYCHAIN01", "sell": "SELLCHAIN1"},
-        )
-        self.assertEqual({entry.get("oid") for entry in rebuilt}, {None})
-        self.assertNotIn(1, {entry.get("oid") for entry in row["levels"]})
-        self.assertNotIn(3, {entry.get("oid") for entry in row["levels"]})
-        self.assertEqual(row["p7_restructure"]["size"], "0.2")
-        self.assertEqual(row["p7_restructure"]["buy_residual_size"], "0")
-        self.assertEqual(row["p7_restructure"]["sell_residual_size"], "0.05")
-        self.assertEqual(row["p8_partial_debt_count"], 1)
-        residual = row["p8_partial_debts"][0]
-        self.assertEqual(residual["side"], "sell")
-        self.assertEqual(residual["size"], "0.05")
-        self.assertEqual(residual["weighted_avg_price"], "110")
-        self.assertEqual(residual["weighted_notional"], "5.5")
-        self.assertEqual(residual["source_oids"], [3])
+        self.assertEqual([(entry["oid"], entry["status"]) for entry in row["levels"] if entry.get("oid") in {1, 3}], [(1, "active"), (3, "active")])
 
-    def test_p7_partial_cancel_puts_cancelled_source_back_in_p3(self) -> None:
+    def test_p5_queue_only_does_not_attempt_partial_cancel_of_active_pair(self) -> None:
         row = {
             "gap_rate": "0.01", "levels": [
                 {"side": "buy", "is_buy": True, "status": "active", "grid_leg": 1, "oid": 1, "price": "60", "size": "2", "reduce_only": False},
@@ -3262,26 +3269,29 @@ class GridAvgTests(unittest.TestCase):
         )
 
         class FakeExchange:
+            def __init__(self) -> None:
+                self.calls = 0
+
             def bulk_cancel(self, requests):
+                self.calls += 1
                 return {"status": "ok", "response": {"data": {"statuses": [
                     "success",
                     {"error": "temporary network failure"},
                 ]}}}
 
+        exchange = FakeExchange()
         ctx = {
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
             "now": 100, "withdrawable": Decimal("4"), "current_mid": Decimal("100"),
-            "open_oids": {1, 2}, "exchange": FakeExchange(),
+            "open_oids": {1, 2}, "exchange": exchange,
             "asset": {"szDecimals": 2},
         }
         changed, created = lifecycle_process_p5_restructure(row, ctx, {"action_limit_raw_deficit": -101})
 
-        self.assertTrue(changed)
-        self.assertEqual(created, 1)
-        self.assertEqual(sum(entry["status"] == GRID_CHAIN_DEBT_STATUS for entry in row["levels"]), 1)
-        restored = next(entry for entry in row["levels"] if entry.get("p7_restore"))
-        self.assertEqual(restored["price"], "60")
-        self.assertTrue(restored["p7_restore"])
+        self.assertFalse(changed)
+        self.assertEqual(created, 0)
+        self.assertEqual(exchange.calls, 0)
+        self.assertEqual([entry["status"] for entry in row["levels"]], ["active"] * len(row["levels"]))
 
     def test_p7_requires_more_than_five_active_orders_per_side(self) -> None:
         row = {
@@ -3382,49 +3392,55 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(lifecycle_p7_debt_value(eth), Decimal("12"))
         self.assertEqual(lifecycle_p5_restructure_priority_indexes([btc, eth], [0, 1]), [1, 0])
 
-    def test_p5_active_restructure_claim_is_account_wide_across_dex_and_coins(self) -> None:
-        def make_row() -> dict:
+    def test_p5_queue_claim_is_per_coin_not_account_wide(self) -> None:
+        def make_row(coin: str) -> dict:
             return {
-                "gap_rate": "0.01",
-                "sz_decimals": 2,
+                "coin": coin,
                 "levels": [
-                    {"side": "buy", "status": "active", "grid_leg": 1, "oid": 1, "price": "60", "size": "1"},
-                    *[
-                        {"side": "buy", "status": "active", "grid_leg": 0, "oid": 10 + index, "price": str(70 + index), "size": "1"}
-                        for index in range(10)
-                    ],
-                    {"side": "sell", "status": "active", "grid_leg": 1, "oid": 2, "price": "110", "size": "1"},
-                    *[
-                        {"side": "sell", "status": "active", "grid_leg": 0, "oid": 30 + index, "price": str(100 + index), "size": "1"}
-                        for index in range(10)
-                    ],
+                    {
+                        "side": "buy", "status": GRID_CHAIN_DEBT_STATUS,
+                        "grid_leg": 1, "p3_queue_seq": 8, "price": "90", "size": "0.2",
+                        "economic_chain_id": f"{coin}-buy-chain",
+                    },
+                    {
+                        "side": "sell", "status": GRID_CHAIN_DEBT_STATUS,
+                        "grid_leg": 1, "p3_queue_seq": 7, "price": "110", "size": "0.2",
+                        "economic_chain_id": f"{coin}-sell-chain",
+                    },
                 ],
             }
 
-        class FakeExchange:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            def bulk_cancel(self, requests):
-                self.calls += 1
-                return {"status": "ok", "response": {"data": {"statuses": ["success", "success"]}}}
-
-        exchange = FakeExchange()
-        cache = {"action_limit_raw_deficit": -101}
-        base_ctx = {
-            "network": "mainnet", "account": "0xabc", "now": 100,
-            "withdrawable": Decimal("4"), "current_mid": Decimal("100"),
-            "open_oids": {1, 2}, "exchange": exchange, "asset": {"szDecimals": 2},
+        accounting = {}
+        for coin in ("BTC", "ETH"):
+            for side in ("buy", "sell"):
+                accounting[f"{coin}-{side}-chain"] = {
+                    "net_size": Decimal("0"), "cash_flow": Decimal("0"),
+                    "fees": Decimal("0"), "debt_transfer_net": Decimal("0"),
+                    "last_fill_ms": 0,
+                }
+        cache = {
+            "action_limit_raw_deficit": -101,
+            "lifecycle_economic_chain_accounting": accounting,
         }
-        first_ctx = {**base_ctx, "coin": "BTC"}
-        second_ctx = {**base_ctx, "coin": "ETH"}
 
-        first_changed, _ = lifecycle_process_p5_restructure(make_row(), first_ctx, cache)
-        second_changed, _ = lifecycle_process_p5_restructure(make_row(), second_ctx, cache)
+        def run(coin: str) -> tuple[bool, int, dict]:
+            row = make_row(coin)
+            ctx = {
+                "network": "mainnet", "account": "0xabc", "coin": coin,
+                "withdrawable": Decimal("4"), "current_mid": Decimal("105"),
+                "asset": {"szDecimals": 2}, "now": 100,
+            }
+            changed, count = lifecycle_process_p5_restructure(row, ctx, cache)
+            return changed, count, row
+
+        first_changed, first_count, first_row = run("BTC")
+        second_changed, second_count, second_row = run("ETH")
 
         self.assertTrue(first_changed)
-        self.assertFalse(second_changed)
-        self.assertEqual(exchange.calls, 1)
+        self.assertTrue(second_changed)
+        self.assertEqual((first_count, second_count), (2, 2))
+        self.assertEqual([entry["price"] for entry in first_row["levels"]], ["95", "115"])
+        self.assertEqual([entry["price"] for entry in second_row["levels"]], ["95", "115"])
 
     def test_p5_reprices_one_queued_pair_per_coin_and_preserves_metadata(self) -> None:
         def make_row(coin: str) -> dict:
@@ -3438,13 +3454,24 @@ class GridAvgTests(unittest.TestCase):
                     },
                     {
                         "side": "sell", "status": GRID_CHAIN_DEBT_STATUS,
-                        "grid_leg": 1, "p3_queue_seq": 7, "price": "110", "size": "0.3",
+                        "grid_leg": 1, "p3_queue_seq": 7, "price": "110", "size": "0.2",
                         "economic_chain_id": f"{coin}-sell-chain",
                     },
                 ],
             }
 
-        cache = {"action_limit_raw_deficit": -101}
+        accounting = {}
+        for coin in ("BTC", "ETH"):
+            for side in ("buy", "sell"):
+                accounting[f"{coin}-{side}-chain"] = {
+                    "net_size": Decimal("0"), "cash_flow": Decimal("0"),
+                    "fees": Decimal("0"), "debt_transfer_net": Decimal("0"),
+                    "last_fill_ms": 0,
+                }
+        cache = {
+            "action_limit_raw_deficit": -101,
+            "lifecycle_economic_chain_accounting": accounting,
+        }
         snapshots = []
         for coin in ("BTC", "ETH"):
             row = make_row(coin)
@@ -4752,13 +4779,23 @@ class GridAvgTests(unittest.TestCase):
         }
 
         rows = format_grid_detail_rows(
-            row, {1}, chain_profits={"CHAIN00001": "0.00533"}
+            row,
+            {1},
+            current_mid=Decimal("100"),
+            chain_metrics={
+                "CHAIN00001": {
+                    "net_size": Decimal("0"),
+                    "cash_flow": Decimal("0.00533"),
+                    "fees": Decimal("0"),
+                    "debt_transfer_net": Decimal("0"),
+                }
+            },
         )
 
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["source"], "历史来源 P0；最近入队原因未记录")
-        self.assertEqual(rows[0]["economic_chain_id"], "CHAIN00001")
-        self.assertEqual(rows[0]["chainPnl"], "+0.00533")
+        detail_rows = [item for item in rows if item.get("economic_chain_id") == "CHAIN00001"]
+        self.assertEqual(len(detail_rows), 1)
+        self.assertEqual(detail_rows[0]["source"], "历史来源 P0；最近入队原因未记录")
+        self.assertEqual(detail_rows[0]["chainPnl"], "+0.00533")
 
     def test_grid_detail_rows_insert_mid_marker_by_price(self) -> None:
         row = {

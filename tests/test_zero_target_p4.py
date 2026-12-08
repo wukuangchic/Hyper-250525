@@ -92,7 +92,7 @@ class ZeroTargetP4Tests(unittest.TestCase):
 
         with (
             patch("trail_worker.audit_grid_action"),
-            patch("trail_worker.grid_panic_ratio", return_value=Decimal("99.99")),
+            patch("trail_worker.grid_panic_ratio", return_value=Decimal("9.99")),
         ):
             self.assertEqual(lifecycle_p4_zero_target_reduce(self.row, self.ctx, self.cache),
                              ("enqueued", True))
@@ -255,6 +255,7 @@ class AutomaticGridTests(unittest.TestCase):
         with (
             patch("trail_worker.load_server_batch", return_value=[]),
             patch("trail_worker.discover_position_grids", return_value=[new]),
+            patch("trail_worker.discover_untracked_open_order_grids", return_value=([], 0)),
             patch("trail_worker.save_server_batch") as save,
             patch("trail_worker.audit_grid_action") as audit,
             patch("trail_worker.maintain_grid", side_effect=maintain),
