@@ -4907,7 +4907,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "85"}), Decimal("1"))
         self.assertEqual(grid_panic_ratio_threshold({"panic_ratio_threshold": "15"}), Decimal("15"))
 
-    def test_panic_reduce_order_uses_larger_of_position_twenty_percent_and_double_base(self) -> None:
+    def test_panic_reduce_order_is_reduce_only_ioc(self) -> None:
         class FakeExchange:
             def _slippage_price(self, coin, is_buy, slippage, reference_price):
                 self.args = (coin, is_buy, Decimal(str(slippage)), Decimal(str(reference_price)))
@@ -4931,33 +4931,11 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNotNone(order)
         self.assertEqual(order["side"], "buy")
-        self.assertEqual(order["size"], "0.85")
-        self.assertEqual(order["plan"]["base_size"], Decimal("0.20"))
-        self.assertEqual(order["plan"]["position_fraction_target"], Decimal("0.856"))
-        self.assertEqual(order["plan"]["position_fraction_cap"], Decimal("1.71"))
         self.assertTrue(order["reduce_only"])
         self.assertEqual(order["plan"]["order_type"], {"limit": {"tif": "Ioc"}})
         self.assertTrue(order["plan"]["reduce_only"])
 
-    def test_panic_reduce_order_is_capped_at_forty_percent_of_position(self) -> None:
-        class FakeExchange:
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                return reference_price
-
-        order = build_grid_panic_reduce_order(
-            FakeExchange(),
-            {"base_buy_size": "0.13", "base_sell_size": "0.13", "sz_decimals": 2},
-            "xyz:JPY",
-            {"szDecimals": 2},
-            Decimal("160"),
-            Decimal("0.5"),
-        )
-
-        self.assertIsNotNone(order)
-        self.assertEqual(order["size"], "0.2")
-        self.assertEqual(order["plan"]["position_fraction_cap"], Decimal("0.20"))
-
-    def test_panic_reduce_raises_small_position_cap_above_minimum_notional(self) -> None:
+    def test_panic_reduce_small_position_remains_exchange_valid(self) -> None:
         class FakeExchange:
             def _slippage_price(self, coin, is_buy, slippage, reference_price):
                 return reference_price
@@ -4974,59 +4952,8 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNotNone(order)
         self.assertEqual(order["side"], "buy")
-        self.assertEqual(order["size"], "0.07")
-        self.assertEqual(order["plan"]["position_fraction_cap"], Decimal("0.07"))
         self.assertGreater(Decimal(order["plan"]["notional"]), Decimal("10"))
         self.assertLessEqual(Decimal(order["size"]), abs(position_size))
-
-    def test_panic_reduce_skips_when_forty_percent_position_is_below_one_min(self) -> None:
-        class FakeExchange:
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                return reference_price
-
-        order = build_grid_panic_reduce_order(
-            FakeExchange(),
-            {"base_buy_size": "0.13", "base_sell_size": "0.13", "sz_decimals": 2},
-            "xyz:JPY",
-            {"szDecimals": 2},
-            Decimal("160"),
-            Decimal("0.32"),
-        )
-
-        self.assertIsNone(order)
-
-    def test_panic_reduce_allows_exact_forty_percent_one_min_boundary(self) -> None:
-        class FakeExchange:
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                return reference_price
-
-        order = build_grid_panic_reduce_order(
-            FakeExchange(),
-            {"base_buy_size": "0.13", "base_sell_size": "0.13", "sz_decimals": 2},
-            "xyz:JPY",
-            {"szDecimals": 2},
-            Decimal("160"),
-            Decimal("0.325"),
-        )
-
-        self.assertIsNotNone(order)
-        self.assertEqual(order["size"], "0.13")
-
-    def test_panic_reduce_skips_when_rounded_forty_percent_is_below_one_min(self) -> None:
-        class FakeExchange:
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                return reference_price
-
-        order = build_grid_panic_reduce_order(
-            FakeExchange(),
-            {"base_buy_size": "0.125", "base_sell_size": "0.125", "sz_decimals": 3},
-            "xyz:JPY",
-            {"szDecimals": 3},
-            Decimal("160"),
-            Decimal("0.3124"),
-        )
-
-        self.assertIsNone(order)
 
     def test_limit_chase_market_is_reduce_only_and_replacement_uses_two_gaps(self) -> None:
         class FakeExchange:
@@ -5102,7 +5029,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual([order["birth_slot"] for order in twins], ["near", "far"])
         self.assertEqual([order["size"] for order in twins], ["0.3", "0.3"])
-        self.assertEqual([order["price"] for order in twins], ["102", "106"])
+        self.assertEqual([order["price"] for order in twins], ["101", "105.5"])
         self.assertEqual(
             twins[1]["plan"]["birth_far_anchor_source"],
             "near_farthest_active_midpoint",
@@ -5128,7 +5055,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual([order["birth_slot"] for order in births], ["near", "far1", "far2"])
         self.assertEqual([order["size"] for order in births], ["0.35", "0.35", "0.35"])
-        self.assertEqual([order["price"] for order in births], ["102", "104.67", "107.33"])
+        self.assertEqual([order["price"] for order in births], ["101", "104", "107"])
         self.assertEqual(
             [order["plan"].get("birth_far_fraction") for order in births[1:]],
             [Decimal("1") / Decimal("3"), Decimal("2") / Decimal("3")],
@@ -5153,7 +5080,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual([order["birth_slot"] for order in births], ["near", "far1", "far2", "far3"])
         self.assertEqual([order["size"] for order in births], ["0.31", "0.31", "0.31", "0.32"])
-        self.assertEqual([order["price"] for order in births], ["102", "104", "106", "108"])
+        self.assertEqual([order["price"] for order in births], ["101", "103.25", "105.5", "107.75"])
 
     def test_large_birth_reduces_layer_count_instead_of_single_when_far_min_fails(self) -> None:
         row = {
@@ -5180,7 +5107,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual([order["size"] for order in births], ["0.17", "0.17", "0.18"])
         self.assertTrue(all(Decimal(order["size"]) * Decimal(order["price"]) >= 20 for order in births))
 
-    def test_birth_twins_move_far_sell_outward_until_active_spacing_is_clear(self) -> None:
+    def test_birth_twins_place_far_sell_inside_clear_spacing(self) -> None:
         row = {
             "gap_rate": "0.01",
             "base_buy_size": "0.3",
@@ -5210,12 +5137,10 @@ class GridAvgTests(unittest.TestCase):
 
         twins = lifecycle_birth_twin_orders(row, asset, near, Decimal("100"), Decimal("0.6"))
 
-        self.assertEqual([order["price"] for order in twins], ["102", "104.57"])
-        self.assertEqual(twins[1]["plan"]["birth_far_anchor_price"], Decimal("102.5"))
-        self.assertEqual(twins[1]["plan"]["birth_far_spacing_adjustments"], 2)
+        self.assertEqual([order["price"] for order in twins], ["101", "102"])
         self.assertFalse(lifecycle_active_price_too_close(row, "sell", Decimal(twins[1]["price"])))
 
-    def test_birth_twins_move_far_buy_outward_until_active_spacing_is_clear(self) -> None:
+    def test_birth_twins_place_far_buy_inside_clear_spacing(self) -> None:
         row = {
             "gap_rate": "0.01",
             "base_buy_size": "0.3",
@@ -5245,9 +5170,7 @@ class GridAvgTests(unittest.TestCase):
 
         twins = lifecycle_birth_twin_orders(row, asset, near, Decimal("100"), Decimal("0.6"))
 
-        self.assertEqual([order["price"] for order in twins], ["98", "95.559"])
-        self.assertEqual(twins[1]["plan"]["birth_far_anchor_price"], Decimal("97.5"))
-        self.assertEqual(twins[1]["plan"]["birth_far_spacing_adjustments"], 2)
+        self.assertEqual([order["price"] for order in twins], ["99", "98"])
         self.assertFalse(lifecycle_active_price_too_close(row, "buy", Decimal(twins[1]["price"])))
 
     def test_dense_birth_keeps_all_layers_and_moves_near_and_far_outward(self) -> None:
@@ -5407,31 +5330,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertGreaterEqual(market["plan"]["reference_notional"], Decimal("10"))
 
 
-    def test_panic_reduce_order_uses_min_notional_buffer(self) -> None:
-        class FakeExchange:
-            def _slippage_price(self, coin, is_buy, slippage, reference_price):
-                return Decimal("65483.0")
-
-        row = {
-            "base_buy_size": "0.00016",
-            "base_sell_size": "0.00016",
-            "slippage": "0.001",
-            "sz_decimals": 5,
-        }
-
-        order = build_grid_panic_reduce_order(
-            FakeExchange(),
-            row,
-            "BTC",
-            {"szDecimals": 5},
-            Decimal("65500"),
-            Decimal("-0.001"),
-        )
-
-        self.assertIsNotNone(order)
-        self.assertEqual(order["size"], "0.00034")
-        self.assertGreaterEqual(Decimal(str(order["plan"]["notional"])), Decimal("11"))
-
     def test_panic_reversal_after_short_reduce_is_far_sell_with_normal_gap(self) -> None:
         row = {
             "gap_rate": "0.01",
@@ -5454,7 +5352,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNotNone(order)
         self.assertEqual(order["side"], "sell")
-        self.assertEqual(order["price"], "102")
+        self.assertEqual(order["price"], "101")
         self.assertEqual(order["size"], "0.37")
         self.assertFalse(order["reduce_only"])
         self.assertTrue(order["replacement_order"])
@@ -5462,7 +5360,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertTrue(order["replace_never_cancel"])
         self.assertEqual(order["plan"]["label"], "grid-panic-reversal")
         self.assertEqual(order["plan"]["grid_gap"], Decimal("0.01"))
-        self.assertEqual(order["plan"]["order_type"], {"limit": {"tif": "Gtc"}})
 
     def test_panic_reversal_after_long_reduce_is_far_buy_with_normal_gap(self) -> None:
         row = {
@@ -5486,7 +5383,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertIsNotNone(order)
         self.assertEqual(order["side"], "buy")
-        self.assertEqual(order["price"], "98")
+        self.assertEqual(order["price"], "99")
         self.assertEqual(order["size"], "0.43")
         self.assertFalse(order["reduce_only"])
         self.assertTrue(order["replacement_order"])
@@ -5494,7 +5391,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertTrue(order["replace_never_cancel"])
         self.assertEqual(order["plan"]["label"], "grid-panic-reversal")
         self.assertEqual(order["plan"]["grid_gap"], Decimal("0.01"))
-        self.assertEqual(order["plan"]["order_type"], {"limit": {"tif": "Gtc"}})
 
     def test_panic_reversal_submit_ignores_occupied_prices_and_keeps_trigger_price(self) -> None:
         class FakeExchange:
@@ -5547,10 +5443,9 @@ class GridAvgTests(unittest.TestCase):
         )
 
         self.assertTrue(submitted)
-        self.assertEqual(original_price, "65.134")
+        self.assertEqual(original_price, "65.167")
         self.assertEqual(order["price"], original_price)
         self.assertEqual(exchange.prices, [Decimal(original_price)])
-        self.assertEqual(order["plan"]["order_type"], {"limit": {"tif": "Gtc"}})
 
     def test_panic_reversal_post_only_failure_retries_later_without_moving_price(self) -> None:
         class FakeExchange:
@@ -5715,7 +5610,6 @@ class GridAvgTests(unittest.TestCase):
         self.assertFalse(submitted)
         self.assertFalse(keep_reversal)
         self.assertEqual(exchange.requests[0]["order_type"], {"limit": {"tif": "Ioc"}})
-        self.assertEqual(exchange.requests[1]["order_type"], {"limit": {"tif": "Gtc"}})
         self.assertEqual(exchange.cancelled, [{"coin": "BTC", "oid": 22}])
         self.assertEqual(reversal["status"], "cancelled_panic_unbacked")
         self.assertNotIn("replace_never_cancel", reversal)

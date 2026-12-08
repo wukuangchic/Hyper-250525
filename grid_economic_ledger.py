@@ -371,7 +371,14 @@ def ingest_action_record(
                     )
             source_oid = record.get("market_oid")
             distinct_chains = {item[0] for item in allocations}
-            if source_oid is not None and len(distinct_chains) > 1:
+            source_chain_id = str(record.get("economic_chain_id") or "").strip()
+            has_separate_child_chain = any(
+                child_chain_id != source_chain_id
+                for child_chain_id in distinct_chains
+            )
+            if source_oid is not None and allocations and (
+                len(distinct_chains) > 1 or has_separate_child_chain
+            ):
                 for child_chain_id, allocation_size, child_oid, birth_slot in allocations:
                     connection.execute(
                         """

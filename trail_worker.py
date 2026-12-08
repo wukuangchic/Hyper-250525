@@ -93,7 +93,7 @@ GRID_NEAR_REGRID_TARGET_GAP_MULTIPLE = Decimal("15")
 GRID_PANIC_RATIO_THRESHOLD = Decimal("1")
 GRID_PANIC_REVERSAL_GAP_MULTIPLIER = Decimal("2")
 GRID_EMERGENCY_ACTION_LIMIT_WAIT_SECONDS = 10
-GRID_PANIC_REDUCE_MIN_NOTIONAL = MIN_NOTIONAL * Decimal("1.10")
+GRID_PANIC_REDUCE_TARGET_NOTIONAL = Decimal("20")
 GRID_LIMIT_CHASE_MIN_NOTIONAL_MULTIPLIER = Decimal("1.10")
 GRID_P4_ZERO_TARGET_MIN_NOTIONAL = Decimal("10")
 GRID_P4_ACTIVE_ORDER_GAP_MULTIPLE = Decimal("10")
@@ -3080,9 +3080,7 @@ def set_grid_order_tif(order: dict[str, Any], tif: str) -> None:
 
 
 def refresh_grid_order_tif(order: dict[str, Any]) -> None:
-    permanent_replacement = bool(order.get("panic_reversal_order")) or bool(
-        order.get("limit_chase_replacement")
-    )
+    permanent_replacement = bool(order.get("limit_chase_replacement"))
     set_grid_order_tif(order, "Gtc" if permanent_replacement else "Alo")
 
 
@@ -3440,23 +3438,36 @@ def panic_reversal_order_from_reduce(
     reduce_fill_price: Decimal,
     reduced_is_buy: bool,
     reduced_size: Decimal,
-    position_size: Decimal,
+    position_size_after: Decimal,
     policy: str,
     anchor_source: str = "market_fill",
+    *,
+    position_value_after: Decimal | None = None,
 ) -> dict[str, Any] | None:
-    gap = Decimal(str(row["gap_rate"]))
-    if reduce_fill_price <= 0 or gap <= 0:
+    """Build the first opposite ALO one dynamic gap from the panic fill."""
+    base_gap = Decimal(str(row["gap_rate"]))
+    if reduce_fill_price <= 0 or base_gap <= 0 or reduced_size <= 0:
         return None
     next_is_buy = not reduced_is_buy
+    post_reduce_value = decimal_or_none(position_value_after)
+    if post_reduce_value is None:
+        post_reduce_value = Decimal("0")
+    post_reduce_value = abs(post_reduce_value)
+    gap_multiplier = Decimal("1")
+    if (
+        post_reduce_value > Decimal("10")
+        and grid_order_would_add_risk(position_size_after, next_is_buy)
+    ):
+        gap_multiplier = Decimal(str(math.log(float(post_reduce_value))))
+    gap = base_gap * gap_multiplier
+    if gap <= 0 or (next_is_buy and gap >= Decimal("1")):
+        return None
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
-    panic_gap = gap * GRID_PANIC_REVERSAL_GAP_MULTIPLIER
-    multiplier = Decimal("1") - panic_gap if next_is_buy else Decimal("1") + panic_gap
+    multiplier = Decimal("1") - gap if next_is_buy else Decimal("1") + gap
     next_px = rounded_perp_price_outward(reduce_fill_price * multiplier, sz_decimals, is_buy=next_is_buy)
     if next_px <= 0:
         return None
-    reduce_only = grid_order_should_reduce_only(position_size, next_is_buy, policy)
-    if reduced_size <= 0:
-        return None
+    reduce_only = grid_order_should_reduce_only(position_size_after, next_is_buy, policy)
     order = grid_order_entry(
         row,
         coin,
@@ -3473,13 +3484,20 @@ def panic_reversal_order_from_reduce(
     order["replace_never_cancel"] = True
     order["grid_leg"] = 1
     order["birth_source"] = "panic"
+    order["p2_replacement_base_gap_rate"] = decimal_to_plain(base_gap)
+    order["p2_replacement_effective_gap_rate"] = decimal_to_plain(gap)
+    order["p2_replacement_gap_multiplier"] = decimal_to_plain(gap_multiplier)
+    order["p2_replacement_position_value_at_creation"] = decimal_to_plain(post_reduce_value)
     plan = order.get("plan")
     if isinstance(plan, dict):
         plan["label"] = "grid-panic-reversal"
-        plan["panic_reversal_gap_multiplier"] = GRID_PANIC_REVERSAL_GAP_MULTIPLIER
+        plan["panic_reversal_base_gap_rate"] = base_gap
+        plan["panic_reversal_effective_gap_rate"] = gap
+        plan["panic_reversal_gap_multiplier"] = gap_multiplier
+        plan["panic_reversal_position_value_after_reduce"] = post_reduce_value
         plan["panic_reversal_anchor_price"] = reduce_fill_price
         plan["panic_reversal_anchor_source"] = anchor_source
-        plan["order_type"] = {"limit": {"tif": "Gtc"}}
+        plan["order_type"] = {"limit": {"tif": "Alo"}}
     return order
 
 
@@ -5214,72 +5232,37 @@ def build_grid_panic_reduce_order(
     current_mid: Decimal,
     position_size: Decimal,
 ) -> dict[str, Any] | None:
+    """Build a reduce-only IOC for max(50% of position, $20 at mid), capped at full size."""
     if position_size == 0 or current_mid <= 0:
         return None
     is_buy = position_size < 0
     side = "buy" if is_buy else "sell"
-    size_key = "base_buy_size" if is_buy else "base_sell_size"
-    size = decimal_or_none(row.get(size_key))
-    if size is None or size <= 0:
-        return None
     max_size = abs(position_size)
     if max_size <= 0:
         return None
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
     step = Decimal(1).scaleb(-sz_decimals)
-    base_size = (size / step).to_integral_value(rounding=ROUND_FLOOR) * step
-    if base_size <= 0:
+    full_position_size = (max_size / step).to_integral_value(rounding=ROUND_FLOOR) * step
+    if full_position_size <= 0:
         return None
     slippage = Decimal(str(row.get("slippage") or DEFAULT_SLIPPAGE))
     limit_px = Decimal(str(exchange._slippage_price(coin, is_buy, float(slippage), float(current_mid))))
     limit_px = rounded_perp_price(limit_px, sz_decimals)
     if limit_px <= 0:
         return None
-    if base_size * limit_px < GRID_PANIC_REDUCE_MIN_NOTIONAL:
-        base_size = grid_size_for_min_notional(
-            base_size,
-            limit_px,
-            sz_decimals,
-            GRID_PANIC_REDUCE_MIN_NOTIONAL,
-        )
-    position_fraction_cap = (
-        (max_size * Decimal("0.4") / step).to_integral_value(rounding=ROUND_FLOOR) * step
+    half_position_size = (
+        (max_size * Decimal("0.5") / step).to_integral_value(rounding=ROUND_CEILING) * step
     )
-    if position_fraction_cap * limit_px < GRID_PANIC_REDUCE_MIN_NOTIONAL:
-        # Keep the normal 40% cap when it can meet the buffered exchange
-        # minimum. For small positions, raise it to the smallest valid size
-        # above the minimum notional, while never exceeding the live position.
-        minimum_order_size = grid_size_for_min_notional(
-            position_fraction_cap,
-            limit_px,
-            sz_decimals,
-            GRID_PANIC_REDUCE_MIN_NOTIONAL,
-        )
-        position_fraction_cap = min(max_size, minimum_order_size)
-    if position_fraction_cap < base_size:
-        return None
-    position_fraction_target = max_size * Decimal("0.2")
-    size = min(
-        max(base_size * Decimal("2"), position_fraction_target),
-        position_fraction_cap,
-        max_size,
+    twenty_usdc_size = (
+        (GRID_PANIC_REDUCE_TARGET_NOTIONAL / current_mid / step)
+        .to_integral_value(rounding=ROUND_CEILING)
+        * step
     )
-    size = (size / step).to_integral_value(rounding=ROUND_FLOOR) * step
-    if size < base_size:
+    position_fraction_target = max(half_position_size, twenty_usdc_size)
+    position_fraction_cap = full_position_size
+    size = min(position_fraction_cap, position_fraction_target)
+    if size <= 0 or size * limit_px < MIN_NOTIONAL:
         return None
-    if size * limit_px < GRID_PANIC_REDUCE_MIN_NOTIONAL:
-        size = grid_size_for_min_notional(
-            size,
-            limit_px,
-            sz_decimals,
-            GRID_PANIC_REDUCE_MIN_NOTIONAL,
-        )
-        size = min(size, position_fraction_cap, max_size)
-        size = (size / step).to_integral_value(rounding=ROUND_FLOOR) * step
-        if size < base_size:
-            return None
-        if size * limit_px < GRID_PANIC_REDUCE_MIN_NOTIONAL:
-            return None
     notional = size * limit_px
     return {
         "side": side,
@@ -5302,7 +5285,8 @@ def build_grid_panic_reduce_order(
             "worst_notional": notional,
             "reference_price": current_mid,
             "price_source": f"mid with {slippage} slippage protection",
-            "base_size": base_size,
+            "minimum_notional_target": GRID_PANIC_REDUCE_TARGET_NOTIONAL,
+            "size_for_twenty_usdc_at_mid": twenty_usdc_size,
             "position_fraction_target": position_fraction_target,
             "position_fraction_cap": position_fraction_cap,
         },
@@ -8831,6 +8815,8 @@ def lifecycle_create_birth_intent(
     source: str,
     now: int,
     cache: dict[str, Any],
+    *,
+    position_size_before: Decimal | None = None,
 ) -> dict[str, Any]:
     plan = market.get("plan") if isinstance(market.get("plan"), dict) else {}
     chain_id = new_economic_chain_id()
@@ -8845,6 +8831,8 @@ def lifecycle_create_birth_intent(
         "market_size": decimal_to_plain(Decimal(str(plan.get("size", market.get("size", "0"))))),
         "market_limit_px": decimal_to_plain(Decimal(str(plan.get("limit_px", market.get("price", "0"))))),
     }
+    if position_size_before is not None:
+        intent["position_size_before"] = decimal_to_plain(position_size_before)
     market["economic_chain_id"] = chain_id
     lifecycle_birth_intents(row).append(intent)
     persist_lifecycle_intent(cache)
@@ -8864,10 +8852,17 @@ def lifecycle_birth_intent_economic_chain_id(intent: dict[str, Any]) -> str:
 def lifecycle_birth_branch_chain_ids(
     intent: dict[str, Any],
     child_count: int,
+    *,
+    force_child_branch: bool = False,
 ) -> list[str]:
     """Return stable per-child IDs for newly created split P0/P4 chains."""
     root_chain_id = lifecycle_birth_intent_economic_chain_id(intent)
-    if child_count <= 1 or int(intent.get("economic_chain_branch_version") or 0) < 1:
+    if child_count <= 0:
+        return []
+    if (
+        (child_count <= 1 and not force_child_branch)
+        or int(intent.get("economic_chain_branch_version") or 0) < 1
+    ):
         return [root_chain_id for _ in range(child_count)]
     return [f"{root_chain_id}_{index}" for index in range(1, child_count + 1)]
 
@@ -8895,9 +8890,11 @@ def lifecycle_birth_twin_orders(
     fill_price: Decimal,
     fill_size: Decimal,
     _max_child_count: int | None = None,
+    *,
+    near_gap_multiple: Decimal = Decimal("2"),
 ) -> list[dict[str, Any]]:
     """Split a P0/P4 fill into size-aware near/far children."""
-    gap = Decimal(str(row["gap_rate"]))
+    gap = grid_entry_gap_rate(row, near_birth)
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
     step = Decimal(1).scaleb(-sz_decimals)
     near_price = decimal_or_none(near_birth.get("price", near_birth.get("limit_px")))
@@ -8921,6 +8918,7 @@ def lifecycle_birth_twin_orders(
                 fill_price,
                 fill_size,
                 child_count - 1,
+                near_gap_multiple=near_gap_multiple,
             )
         near_birth["birth_slot"] = "single"
         return [near_birth]
@@ -8989,7 +8987,9 @@ def lifecycle_birth_twin_orders(
             has_farther_active = True
             far_boundary = farthest_active
         else:
-            far_boundary = fill_price * (Decimal("1") - gap * Decimal(child_count + 2))
+            far_boundary = fill_price * (
+                Decimal("1") - gap * (Decimal(child_count) + near_gap_multiple)
+            )
             if far_boundary >= near_price:
                 far_boundary = near_price * (Decimal("1") - gap * Decimal(child_count))
     elif side == "sell":
@@ -8998,7 +8998,9 @@ def lifecycle_birth_twin_orders(
             has_farther_active = True
             far_boundary = farthest_active
         else:
-            far_boundary = fill_price * (Decimal("1") + gap * Decimal(child_count + 2))
+            far_boundary = fill_price * (
+                Decimal("1") + gap * (Decimal(child_count) + near_gap_multiple)
+            )
             if far_boundary <= near_price:
                 far_boundary = near_price * (Decimal("1") + gap * Decimal(child_count))
 
@@ -9105,6 +9107,19 @@ def lifecycle_materialize_birth_intent(
     source = str(intent.get("source") or "")
     market_is_buy = bool(intent.get("market_is_buy"))
     if source == "panic":
+        position_before = decimal_or_none(intent.get("position_size_before"))
+        if position_before is None:
+            # Legacy intents lack a pre-submit snapshot; use the reconciled
+            # live position, which may already include this market fill.
+            position_after = decimal_or_none(ctx.get("position_size")) or Decimal("0")
+        else:
+            position_after = position_before
+            if position_before > 0 and not market_is_buy:
+                position_after = max(Decimal("0"), position_before - fill_size)
+            elif position_before < 0 and market_is_buy:
+                position_after = min(Decimal("0"), position_before + fill_size)
+        current_mid = decimal_or_none(ctx.get("current_mid")) or fill_price
+        position_value_after = abs(position_after * current_mid)
         near_birth = panic_reversal_order_from_reduce(
             row,
             ctx["coin"],
@@ -9112,9 +9127,10 @@ def lifecycle_materialize_birth_intent(
             fill_price,
             market_is_buy,
             fill_size,
-            ctx["position_size"],
+            position_after,
             grid_limit_policy_from_row(row),
             "market_fill",
+            position_value_after=position_value_after,
         )
     elif source == "limit_chase":
         near_birth = limit_chase_replacement_order_from_market(
@@ -9140,6 +9156,7 @@ def lifecycle_materialize_birth_intent(
         near_birth,
         fill_price,
         fill_size,
+        near_gap_multiple=Decimal("1") if source == "panic" else Decimal("2"),
     )
     if not births:
         intent["status"] = "filled_waiting_for_birth"
@@ -9147,13 +9164,17 @@ def lifecycle_materialize_birth_intent(
         persist_lifecycle_intent(cache)
         return False
 
-    branch_chain_ids = lifecycle_birth_branch_chain_ids(intent, len(births))
+    branch_chain_ids = lifecycle_birth_branch_chain_ids(
+        intent,
+        len(births),
+        force_child_branch=source == "panic",
+    )
     branch_by_slot = {
         str(birth.get("birth_slot") or "single"): (index, branch_chain_ids[index - 1])
         for index, birth in enumerate(births, start=1)
     }
     branching_enabled = (
-        len(births) > 1
+        (len(births) > 1 or source == "panic")
         and int(intent.get("economic_chain_branch_version") or 0) >= 1
     )
     for entry in existing_entries:
@@ -9214,7 +9235,7 @@ def lifecycle_materialize_birth_intent(
             ctx["open_orders"],
             cache,
             search_outward=False,
-            force_gtc=True,
+            force_gtc=source != "panic",
         )
         results[str(birth.get("birth_slot") or "single")] = result
         if result == GRID_P8_REACCUMULATE_STATUS and lifecycle_accumulate_p8_partial_debt(
@@ -9255,6 +9276,9 @@ def lifecycle_materialize_birth_intent(
             for birth in births
         ],
         submit_results=results or "already_materialized",
+        root_debt_inheritance=(
+            "by_child_size_weight" if source == "panic" else None
+        ),
     )
     lifecycle_remove_birth_intent(row, intent, cache)
     return True
@@ -9479,7 +9503,14 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 ctx["exchange"], row, ctx["coin"], ctx["asset"], ctx["current_mid"], ctx["position_size"]
             )
             if market is not None:
-                intent = lifecycle_create_birth_intent(row, market, "panic", ctx["now"], cache)
+                intent = lifecycle_create_birth_intent(
+                    row,
+                    market,
+                    "panic",
+                    ctx["now"],
+                    cache,
+                    position_size_before=ctx["position_size"],
+                )
                 account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
                 p0_attempt_key = (*account_key, ctx["coin"])
                 # Creating the persisted intent commits this worker round to P0
