@@ -78,7 +78,7 @@ class ManualP3InboxTests(unittest.TestCase):
                     stack.enter_context(patch.object(p3_queue_add, "make_read_only_info", return_value=FakeInfo()))
                     stack.enter_context(patch.object(p3_queue_add, "resolve_perp_asset", return_value=("xyz:ANT", {"szDecimals": 2})))
                     stack.enter_context(patch.object(p3_queue_add, "load_server_batch", return_value=[row]))
-                    stack.enter_context(patch.object(p3_queue_add, "confirm_twice", return_value=True))
+                    stack.enter_context(patch.object(p3_queue_add, "confirm_once", return_value=True))
                     stack.enter_context(patch.object(p3_queue_add, "SERVER_BATCH_PATH", root / "server_batch.json"))
                     stack.enter_context(patch.object(p3_queue_add, "MANUAL_P3_INBOX_PATH", root / "manual_p3_inbox.json"))
                     stack.enter_context(patch.object(p3_queue_add, "MANUAL_P3_INBOX_LOCK_PATH", root / "manual_p3_inbox.lock"))

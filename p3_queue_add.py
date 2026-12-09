@@ -131,31 +131,43 @@ def parse_args(argv: list[str]) -> tuple[dict[str, str], bool, bool]:
     return fields, dry_run, allow_duplicates
 
 
-def confirm_twice(
+def print_order_plan(
     coin: str,
     side: str,
     prices: list[Decimal],
     size: Decimal,
-    ladder: Decimal,
     dry_run: bool,
-) -> bool:
-    """Require two deliberate terminal confirmations for every queue command."""
-    if not sys.stdin.isatty():
-        raise RuntimeError("Two interactive confirmations are required; run this command from a terminal")
-    mode = "dry-run preview only" if dry_run else "write P3 queue state"
+    seqs: list[int],
+    duplicate_prices: set[Decimal],
+) -> None:
+    """Print every proposed P3 order before the one confirmation prompt."""
+    mode = "dry-run preview only" if dry_run else "append request to P3 inbox"
     print(
         f"Plan: {mode}; coin={coin}; direction={side}; entries={len(prices)}; "
-        f"price={decimal_to_plain(prices[0])}..{decimal_to_plain(prices[-1])}; "
-        f"ladder={decimal_to_plain(ladder)}; size={decimal_to_plain(size)}"
+        f"price={decimal_to_plain(prices[0])}..{decimal_to_plain(prices[-1])}"
     )
+    print("拟加入 P3 的挂单明细：")
+    print("  #  direction  limit_price  size  value_USDC  estimated_seq  note")
+    for index, (price, seq) in enumerate(zip(prices, seqs), start=1):
+        duplicate = "DUPLICATE" if price in duplicate_prices else ""
+        print(
+            f"{index:3d}  {side:<9}  {decimal_to_plain(price):>11}  "
+            f"{decimal_to_plain(size):>8}  {decimal_to_plain(price * size):>10}  "
+            f"{seq:13d}  {duplicate}"
+        )
+    print("estimated_seq is based on the current snapshot; Worker assigns seq again at import time.")
+    print("reduce-only is decided by Worker from the position at submission time.")
+    print("The command only queues this plan; it sends or cancels no exchange orders.")
+
+
+def confirm_once() -> bool:
+    """Require one deliberate terminal confirmation for every queue command."""
+    if not sys.stdin.isatty():
+        raise RuntimeError("One interactive confirmation is required; run this command from a terminal")
     try:
-        first = input("确认 1/2：继续请输入 YES：").strip()
-        if first.casefold() != "yes":
+        answer = input("确认以上全部挂单：输入 YES 后继续：").strip()
+        if answer.casefold() != "yes":
             print("Cancelled; no changes made.")
-            return False
-        second = input(f"确认 2/2：再次输入币种 {coin}：").strip()
-        if second.casefold() != coin.casefold():
-            print("Cancelled; coin confirmation did not match. No changes made.")
             return False
     except (EOFError, KeyboardInterrupt):
         print("\nCancelled; no changes made.")
@@ -389,13 +401,6 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         raise RuntimeError(f"Could not read existing exchange orders ({type(exc).__name__}); refusing to enqueue") from exc
 
-    if not confirm_twice(coin, side, prices, size, ladder, dry_run):
-        return 0
-
-    now_dt = datetime.now(timezone.utc)
-    now = int(now_dt.timestamp())
-    batch_id = f"manual-p3-{now}-{uuid.uuid4().hex[:10]}"
-
     if dry_run:
         candidates = snapshot_grids
         active = [row for row in candidates if row.get("status") == "active"]
@@ -413,10 +418,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Stored Grid sz_decimals differs from exchange metadata; reconcile before enqueue")
         base_seq = next_global_p3_seq(snapshot)
         seqs = list(range(base_seq + len(prices) - 1, base_seq - 1, -1))
-        print(f"DRY RUN: no state written; no orders sent or canceled")
-        print(f"coin={coin} side={side} mid={decimal_to_plain(mid)} grid_id={row['id']} new_grid={not bool(active)}")
-        print(f"entries={len(prices)} size={decimal_to_plain(size)} seq={seqs[0]}..{seqs[-1]} (P3 processes high seq first)")
-        for seq, price in zip(seqs, prices):
+        duplicate_prices: set[Decimal] = set()
+        for price in prices:
             duplicate_state = any(
                 order_matches(entry, side, price, size)
                 for grid in snapshot_grids
@@ -424,21 +427,15 @@ def main(argv: list[str] | None = None) -> int:
                 if isinstance(entry, dict)
             )
             duplicate_exchange = has_exact_exchange_order(exchange_orders, coin, dex, side, price, size)
-            suffix = " DUPLICATE" if duplicate_state or duplicate_exchange else ""
-            print(f"  seq={seq} price={decimal_to_plain(price)} size={decimal_to_plain(size)}{suffix}")
-        if not allow_duplicates and any(
-            order_matches(entry, side, price, size)
-            for grid in snapshot_grids
-            for entry in grid.get("levels") or []
-            for price in prices
-            if isinstance(entry, dict)
-        ):
-            print("Warning: an exact local duplicate exists; apply mode will refuse unless --allow-duplicates is supplied.")
-        if not allow_duplicates and any(
-            has_exact_exchange_order(exchange_orders, coin, dex, side, price, size)
-            for price in prices
-        ):
-            print("Warning: an exact exchange-order duplicate exists; apply mode will refuse unless --allow-duplicates is supplied.")
+            if duplicate_state or duplicate_exchange:
+                duplicate_prices.add(price)
+        print_order_plan(coin, side, prices, size, True, seqs, duplicate_prices)
+        print(f"mid={decimal_to_plain(mid)} grid_id={row['id']} new_grid={not bool(active)}")
+        if duplicate_prices and not allow_duplicates:
+            print("Warning: apply mode will refuse these duplicates unless --allow-duplicates is supplied.")
+        if not confirm_once():
+            return 0
+        print("DRY RUN: no state written; no orders sent or canceled.")
         return 0
 
     candidates = matching_grids(snapshot, coin, dex, account)
@@ -459,7 +456,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         raise ValueError("Active Grid has no valid gap_rate; no request queued")
 
-    duplicates = []
+    duplicates: set[Decimal] = set()
     for price in prices:
         local_duplicate = any(
             order_matches(entry, side, price, size)
@@ -470,13 +467,22 @@ def main(argv: list[str] | None = None) -> int:
             exchange_orders, coin, dex, side, price, size
         )
         if local_duplicate or exchange_duplicate:
-            duplicates.append(price)
+            duplicates.add(price)
+    base_seq = next_global_p3_seq(snapshot)
+    seqs = list(range(base_seq + len(prices) - 1, base_seq - 1, -1))
+    print_order_plan(coin, side, prices, size, False, seqs, duplicates)
     if duplicates and not allow_duplicates:
-        rendered = ", ".join(decimal_to_plain(price) for price in duplicates)
+        rendered = ", ".join(decimal_to_plain(price) for price in prices if price in duplicates)
         raise ValueError(
             f"Exact same-side price/size already exists at: {rendered}; "
             "nothing was queued. Review with --dry-run or pass --allow-duplicates intentionally."
         )
+    if not confirm_once():
+        return 0
+
+    now_dt = datetime.now(timezone.utc)
+    now = int(now_dt.timestamp())
+    batch_id = f"manual-p3-{now}-{uuid.uuid4().hex[:10]}"
 
     request = {
         "request_id": batch_id,
