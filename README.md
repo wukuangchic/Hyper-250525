@@ -205,14 +205,16 @@ Worker 每轮读取已配置交易账户在原生和 HIP-3 DEX 的永续持仓�
 
 服务器另有独立的一次性命令 `p3_queue_add.py`，用于从终端把一组指定价格的限价单加入 P3。它只写入 `server_batch.json`，不会直接向交易所下单或撤单；之后仍由常规 Worker 按现有 P3 门槛恢复。每个价格生成一条独立经济链，价格区间包含起点和终点，`Ladder` 是相邻价格的绝对差。新链按最大 P3 seq 开始编号；P3 按 seq 降序处理，因此起始价那一档优先处理。输入价格和 size 必须符合交易所精度，且每档名义金额至少 10 USDC；程序不会悄悄改价或扩量。新币种没有 Grid 时，命令会创建使用零目标的默认 Grid；已有 Grid 的参数不改。写入前会检查重复单，备份状态并在写后回读核验。Worker 提交时仍遵循现有资金门槛、ALO 和同侧拥挤外移规则，实际挂单价可能从输入价向外调整。
 
+币种和方向可以直接作为前两个位置参数；参数名大小写不敏感，旧的 `coin=... Direction=...` 写法仍兼容。每次实际运行都要两次交互确认，包括 `--dry-run`：第一次输入 `YES`，第二次输入币种；非交互终端会拒绝执行。
+
 在 Ubuntu 服务器上先预演，再去掉 `--dry-run` 执行：
 
 ```bash
 sudo -u simplehyper /opt/simple-hyper/p3_queue_add.py \
-  coin=xyz:ANT Direction=Sell Start_Price=115.25 Size=0.14 Ladder=0.05 End_Price=115.75 --dry-run
+  xyz:ANT Sell Start_Price=115.25 Size=0.14 Ladder=0.05 End_Price=115.75 --dry-run
 
 sudo -u simplehyper /opt/simple-hyper/p3_queue_add.py \
-  coin=xyz:ANT Direction=Sell Start_Price=115.25 Size=0.14 Ladder=0.05 End_Price=115.75
+  xyz:ANT Sell Start_Price=115.25 Size=0.14 Ladder=0.05 End_Price=115.75
 ```
 
 以上参数会产生 11 条 `Sell` 经济链。若明确需要与现存同侧订单完全相同的价位和数量，可额外传 `--allow-duplicates`；默认会拒绝重复项。命令不属于定时任务。

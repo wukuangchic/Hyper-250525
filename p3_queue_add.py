@@ -2,7 +2,7 @@
 """Manually enqueue one P3 economic chain per price in an inclusive ladder.
 
 Example:
-  ./p3_queue_add.py coin=xyz:ANT Direction=Sell Start_Price=115.25 \
+  ./p3_queue_add.py xyz:ANT Sell Start_Price=115.25 \
       Size=0.14 Ladder=0.05 End_Price=115.75 --dry-run
 
 This command only changes server_batch.json. It never submits or cancels an
@@ -88,11 +88,12 @@ TERMINAL_LEVEL_STATUSES = {
 
 def usage() -> str:
     return (
-        "Usage: p3_queue_add.py coin=COIN Direction=Buy|Sell "
+        "Usage: p3_queue_add.py COIN Buy|Sell "
         "Start_Price=PRICE Size=SIZE Ladder=STEP End_Price=PRICE "
         "[--dry-run] [--allow-duplicates]\n"
-        "Example: p3_queue_add.py coin=xyz:ANT Direction=Sell "
-        "Start_Price=115.25 Size=0.14 Ladder=0.05 End_Price=115.75"
+        "Example: p3_queue_add.py xyz:ANT Sell Start_Price=115.25 "
+        "Size=0.14 Ladder=0.05 End_Price=115.75\n"
+        "For compatibility, coin=... Direction=... is also accepted."
     )
 
 
@@ -104,11 +105,13 @@ def parse_args(argv: list[str]) -> tuple[dict[str, str], bool, bool]:
     dry_run = "--dry-run" in argv
     allow_duplicates = "--allow-duplicates" in argv
     fields: dict[str, str] = {}
+    positional: list[str] = []
     for token in argv:
         if token in {"--dry-run", "--allow-duplicates"}:
             continue
         if "=" not in token:
-            raise ValueError(f"Expected key=value argument, got: {token!r}\n{usage()}")
+            positional.append(token)
+            continue
         key, value = token.split("=", 1)
         normalized_key = key.strip().lower().replace("-", "_")
         if normalized_key not in REQUIRED_FIELDS:
@@ -119,10 +122,50 @@ def parse_args(argv: list[str]) -> tuple[dict[str, str], bool, bool]:
             raise ValueError(f"Empty value for {key!r}")
         fields[normalized_key] = value.strip()
 
+    if positional:
+        if len(positional) != 2:
+            raise ValueError(f"Provide exactly COIN and Direction as the first two positional arguments\n{usage()}")
+        for key, value in zip(("coin", "direction"), positional):
+            if key in fields:
+                raise ValueError(f"{key} was provided both positionally and as key=value")
+            fields[key] = value
+
     missing = REQUIRED_FIELDS - fields.keys()
     if missing:
         raise ValueError(f"Missing fields: {', '.join(sorted(missing))}\n{usage()}")
     return fields, dry_run, allow_duplicates
+
+
+def confirm_twice(
+    coin: str,
+    side: str,
+    prices: list[Decimal],
+    size: Decimal,
+    ladder: Decimal,
+    dry_run: bool,
+) -> bool:
+    """Require two deliberate terminal confirmations for every queue command."""
+    if not sys.stdin.isatty():
+        raise RuntimeError("Two interactive confirmations are required; run this command from a terminal")
+    mode = "dry-run preview only" if dry_run else "write P3 queue state"
+    print(
+        f"Plan: {mode}; coin={coin}; direction={side}; entries={len(prices)}; "
+        f"price={decimal_to_plain(prices[0])}..{decimal_to_plain(prices[-1])}; "
+        f"ladder={decimal_to_plain(ladder)}; size={decimal_to_plain(size)}"
+    )
+    try:
+        first = input("确认 1/2：继续请输入 YES：").strip()
+        if first.casefold() != "yes":
+            print("Cancelled; no changes made.")
+            return False
+        second = input(f"确认 2/2：再次输入币种 {coin}：").strip()
+        if second.casefold() != coin.casefold():
+            print("Cancelled; coin confirmation did not match. No changes made.")
+            return False
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled; no changes made.")
+        return False
+    return True
 
 
 def parse_decimal(fields: dict[str, str], key: str) -> Decimal:
@@ -401,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
         exchange_orders = info.open_orders(account, dex=dex)
     except Exception as exc:
         raise RuntimeError(f"Could not read existing exchange orders ({type(exc).__name__}); refusing to enqueue") from exc
+
+    if not confirm_twice(coin, side, prices, size, ladder, dry_run):
+        return 0
 
     now_dt = datetime.now(timezone.utc)
     now = int(now_dt.timestamp())
