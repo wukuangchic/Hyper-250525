@@ -28,6 +28,8 @@ from hl_order import (  # noqa: E402
     DEFAULT_SLIPPAGE,
     ECONOMIC_LEDGER_DB_PATH,
     GRID_TARGET_ORDERS_PER_SIDE,
+    MANUAL_P3_INBOX_LOCK_PATH,
+    MANUAL_P3_INBOX_PATH,
     SERVER_BATCH_PATH,
     all_dex_names,
     asset_requires_isolated_margin,
@@ -68,7 +70,12 @@ from hl_order import (  # noqa: E402
     trail_stop_price,
     update_isolated_opening_leverage,
 )
-from simple_hyper.order_specs import MIN_NOTIONAL, rounded_perp_price_outward
+from simple_hyper.manual_p3_inbox import (
+    has_pending_requests,
+    pending_requests,
+    settle_requests,
+)
+from simple_hyper.order_specs import MIN_NOTIONAL, canonical_coin_input, rounded_perp_price_outward
 from reconcile_historical_fills import is_reconciled_history
 from hyperliquid.utils.types import Cloid
 
@@ -121,6 +128,7 @@ GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("1")
 GRID_P3_P7_DEFERRED_STATUS = "p3_p7_deferred"
 GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT = "zero_target_capacity_deferred"
 GRID_P3_MAX_RESTORES_PER_RUN = 10
+GRID_MANUAL_P3_MAX_REQUESTS_PER_RUN = 10
 GRID_PANIC_RATIO_LEGACY_DEFAULT_THRESHOLDS = {
     Decimal("100"),
     Decimal("10"),
@@ -10150,8 +10158,394 @@ def discover_untracked_open_order_grids(
     return created_rows, adopted
 
 
+class ManualP3RequestRejected(ValueError):
+    """A terminal P3 request is permanently invalid against current state."""
+
+
+def lifecycle_manual_p3_canonical_coin(value: Any, dex: str) -> str:
+    coin = canonical_coin_input(str(value or ""))
+    if dex and ":" not in coin:
+        coin = f"{dex.lower()}:{coin.upper()}"
+    return coin.upper()
+
+
+def lifecycle_manual_p3_request_ids_in_state(rows: list[dict[str, Any]]) -> set[str]:
+    request_ids: set[str] = set()
+    for row in rows:
+        for entry in row.get("levels") or []:
+            if not isinstance(entry, dict):
+                continue
+            request_id = str(entry.get("manual_p3_batch_id") or entry.get("manual_p3_request_id") or "").strip()
+            if request_id:
+                request_ids.add(request_id)
+    return request_ids
+
+
+def lifecycle_reconcile_manual_p3_inbox(rows: list[dict[str, Any]]) -> int:
+    """Acknowledge a request saved in server_batch before a prior worker crash."""
+    persisted_ids = lifecycle_manual_p3_request_ids_in_state(rows)
+    if not persisted_ids:
+        return 0
+    try:
+        return settle_requests(
+            MANUAL_P3_INBOX_PATH,
+            MANUAL_P3_INBOX_LOCK_PATH,
+            applied_ids=persisted_ids,
+        )
+    except Exception as exc:
+        print(f"trail_worker: manual P3 inbox recovery deferred: {type(exc).__name__}")
+        return 0
+
+
+def lifecycle_manual_p3_inbox_has_pending() -> bool:
+    try:
+        return has_pending_requests(MANUAL_P3_INBOX_PATH, MANUAL_P3_INBOX_LOCK_PATH)
+    except Exception as exc:
+        print(f"trail_worker: manual P3 inbox status unavailable: {type(exc).__name__}")
+        return False
+
+
+def lifecycle_manual_p3_next_seq(rows: list[dict[str, Any]]) -> int:
+    maximum = -1
+    for row in rows:
+        if row.get("type") != "grid":
+            continue
+        for entry in row.get("levels") or []:
+            if not isinstance(entry, dict) or str(entry.get("status") or "") not in {
+                GRID_MARGIN_STATUS,
+                GRID_CHAIN_DEBT_STATUS,
+            }:
+                continue
+            try:
+                maximum = max(maximum, int(entry.get("p3_queue_seq")))
+            except (TypeError, ValueError):
+                continue
+    return maximum + 1
+
+
+def lifecycle_manual_p3_new_grid_row(
+    coin: str,
+    dex: str,
+    account: str,
+    asset: dict[str, Any],
+    mid: Decimal,
+    gap_fields: dict[str, Any],
+    now: int,
+) -> dict[str, Any]:
+    sz_decimals = int(asset["szDecimals"])
+    base_size = grid_size_for_min_notional(
+        Decimal("0"), mid, sz_decimals, MIN_NOTIONAL * Decimal("1.1")
+    )
+    size_text = decimal_to_plain(base_size)
+    return {
+        "id": f"{now}-grid-mainnet-{uuid.uuid4().hex[:8]}",
+        "type": "grid",
+        "status": "active",
+        "grid_lifecycle_version": 2,
+        "network": "mainnet",
+        "account": account,
+        "coin": coin,
+        "raw_coin": coin,
+        "dex": dex,
+        "side": "grid",
+        "target_position_value": "0",
+        "position_limit_mode": "limit",
+        "min_position_value": "-50",
+        "max_position_value": "50",
+        **gap_fields,
+        "min_order_value": decimal_to_plain(MIN_NOTIONAL),
+        "base_buy_size": size_text,
+        "base_sell_size": size_text,
+        "buy_size": size_text,
+        "sell_size": size_text,
+        "grid_tif": "Alo",
+        "slippage": DEFAULT_SLIPPAGE,
+        "sz_decimals": sz_decimals,
+        "created_at": now,
+        "updated_at": now,
+        "levels": [],
+        "grid_creation_source": "manual_p3_seed",
+    }
+
+
+def lifecycle_manual_p3_match_grid(
+    rows: list[dict[str, Any]], coin: str, dex: str, account: str, network: str
+) -> list[dict[str, Any]]:
+    target = lifecycle_manual_p3_canonical_coin(coin, dex)
+    matches = []
+    for row in rows:
+        if row.get("type") != "grid" or str(row.get("network") or "mainnet") != network:
+            continue
+        row_coin = row.get("raw_coin") or row.get("coin") or ""
+        row_dex = str(row.get("dex") or coin_dex(str(row_coin)) or dex).lower()
+        if row_dex != dex:
+            continue
+        row_account = str(row.get("account") or "").strip().lower()
+        if row_account and row_account != account.lower():
+            continue
+        row_coin = row.get("coin") or row.get("raw_coin")
+        if lifecycle_manual_p3_canonical_coin(row_coin, dex) == target:
+            matches.append(row)
+    return matches
+
+
+def lifecycle_manual_p3_exact_exchange_order(
+    orders: list[dict[str, Any]], coin: str, dex: str,
+    side: str, price: Decimal, size: Decimal,
+) -> bool:
+    target = lifecycle_manual_p3_canonical_coin(coin, dex)
+    for order in orders:
+        order_coin = lifecycle_manual_p3_canonical_coin(order.get("coin"), dex)
+        order_side = "buy" if str(order.get("side") or "").lower() in {"b", "buy"} else "sell"
+        order_price = decimal_or_none(order.get("limitPx", order.get("limit_px")))
+        order_size = decimal_or_none(order.get("sz", order.get("size")))
+        if (order_coin, order_side, order_price, order_size) == (target, side, price, size):
+            return True
+    return False
+
+
+def lifecycle_manual_p3_clients(
+    request: dict[str, Any], rows: list[dict[str, Any]], cache: dict[str, Any]
+) -> tuple[Any, str, str, str]:
+    network = str(request.get("network") or "mainnet")
+    timeout = float(request.get("timeout") or 20)
+    raw_coin = str(request.get("raw_coin") or request.get("coin") or "")
+    dex = str(request.get("dex") or "")
+    key = (network, timeout, dex)
+    clients = cache.setdefault("manual_p3_clients", {})
+    if key not in clients:
+        original_rows = cache.get("grid_rows")
+        cache["grid_rows"] = [
+            *(original_rows if isinstance(original_rows, list) else rows),
+            {"type": "grid", "status": "active", "network": network, "dex": dex},
+        ]
+        try:
+            info, _exchange, account, _signer, _role = build_worker_clients(
+                cache, network, timeout, raw_coin, need_exchange=False
+            )
+        finally:
+            if original_rows is not None:
+                cache["grid_rows"] = original_rows
+            else:
+                cache.pop("grid_rows", None)
+        clients[key] = (info, account)
+    info, account = clients[key]
+    return info, account, network, dex
+
+
+def lifecycle_manual_p3_ingest_request(
+    rows: list[dict[str, Any]], request: dict[str, Any], cache: dict[str, Any]
+) -> dict[str, Any]:
+    request_id = str(request.get("request_id") or "").strip()
+    if not request_id:
+        raise ManualP3RequestRejected("request is missing request_id")
+    if request_id in lifecycle_manual_p3_request_ids_in_state(rows):
+        return {"already_applied": True, "request_id": request_id}
+
+    network = str(request.get("network") or "mainnet")
+    if network != "mainnet":
+        raise ManualP3RequestRejected(f"unsupported network {network!r}")
+    raw_coin = str(request.get("raw_coin") or request.get("coin") or "").strip()
+    if not raw_coin:
+        raise ManualP3RequestRejected("coin is missing")
+    dex = str(request.get("dex") or "")
+    if coin_dex(raw_coin) != dex:
+        raise ManualP3RequestRejected("coin DEX does not match the request DEX")
+    side = str(request.get("direction") or "").lower()
+    if side not in {"buy", "sell"}:
+        raise ManualP3RequestRejected("direction must be Buy or Sell")
+    try:
+        size = Decimal(str(request.get("size")))
+        prices_raw = request.get("prices")
+        if not isinstance(prices_raw, list):
+            raise ManualP3RequestRejected("prices must be a list")
+        prices = [Decimal(str(value)) for value in prices_raw]
+    except ManualP3RequestRejected:
+        raise
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        raise ManualP3RequestRejected(f"invalid price/size data: {exc}") from exc
+    if not size.is_finite() or size <= 0:
+        raise ManualP3RequestRejected("size must be finite and positive")
+    if not prices or len(prices) > 500:
+        raise ManualP3RequestRejected("price list must contain between 1 and 500 entries")
+    if any(not price.is_finite() or price <= 0 for price in prices):
+        raise ManualP3RequestRejected("all prices must be finite and positive")
+
+    info, account, network, dex = lifecycle_manual_p3_clients(request, rows, cache)
+    requested_account = str(request.get("account") or "").strip().lower()
+    if requested_account and requested_account != account.lower():
+        raise ManualP3RequestRejected("worker account differs from the account confirmed at command time")
+    coin, asset = resolve_perp_asset(info, raw_coin)
+    requested_coin = str(request.get("coin") or raw_coin)
+    if lifecycle_manual_p3_canonical_coin(requested_coin, dex) != lifecycle_manual_p3_canonical_coin(coin, dex):
+        raise ManualP3RequestRejected("resolved coin differs from the coin confirmed at command time")
+    if asset.get("isDelisted") is True:
+        raise ManualP3RequestRejected(f"{coin} is delisted in current exchange metadata")
+    try:
+        sz_decimals = int(asset["szDecimals"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ManualP3RequestRejected("current exchange metadata has no valid szDecimals") from exc
+    size_step = Decimal(1).scaleb(-sz_decimals)
+    if size % size_step != 0:
+        raise ManualP3RequestRejected(
+            f"size {decimal_to_plain(size)} exceeds current szDecimals={sz_decimals}"
+        )
+    for index, price in enumerate(prices, start=1):
+        if rounded_perp_price(price, sz_decimals) != price:
+            raise ManualP3RequestRejected(f"price #{index} is no longer valid at current exchange precision")
+        if price * size < MIN_NOTIONAL:
+            raise ManualP3RequestRejected(f"price #{index} notional is below {decimal_to_plain(MIN_NOTIONAL)} USDC")
+
+    mids = info.all_mids(dex)
+    mid = decimal_or_none(mids.get(coin)) or decimal_or_none(mids.get(raw_coin))
+    if mid is None or not mid.is_finite() or mid <= 0:
+        raise RuntimeError(f"no valid current mid is available for {coin}")
+    grids = lifecycle_manual_p3_match_grid(rows, coin, dex, account, network)
+    active = [row for row in grids if row.get("status") == "active"]
+    if len(active) > 1:
+        raise ManualP3RequestRejected("multiple active Grid rows match; manual reconciliation is required")
+    if grids and not active:
+        statuses = ", ".join(str(row.get("status") or "unknown") for row in grids)
+        raise ManualP3RequestRejected(f"matching Grid is not active (status: {statuses})")
+    new_grid = not bool(active)
+    if active:
+        row = active[0]
+        try:
+            stored_sz_decimals = int(row.get("sz_decimals") or sz_decimals)
+        except (TypeError, ValueError) as exc:
+            raise ManualP3RequestRejected("stored Grid sz_decimals is invalid") from exc
+        if stored_sz_decimals != sz_decimals:
+            raise ManualP3RequestRejected("stored Grid sz_decimals differs from current exchange metadata")
+        gap_rate = decimal_or_none(row.get("gap_rate"))
+        if gap_rate is None or gap_rate <= 0:
+            raise ManualP3RequestRejected("active Grid has no valid gap_rate")
+        gap_fields = None
+    else:
+        gap_fields = fixed_grid_gap_fields(info, account, asset, dex, mid)
+        row = lifecycle_manual_p3_new_grid_row(coin, dex, account, asset, mid, gap_fields, int(time.time()))
+
+    local_statuses = {"active", "pending", "pending_cancel", GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+    duplicate_prices = []
+    for price in prices:
+        local_duplicate = any(
+            isinstance(entry, dict)
+            and str(entry.get("status") or "").lower() in local_statuses
+            and str(entry.get("side") or "").lower() == side
+            and decimal_or_none(entry.get("price", entry.get("limit_px"))) == price
+            and decimal_or_none(entry.get("size")) == size
+            for entry in row.get("levels") or []
+        )
+        duplicate_prices.append((price, local_duplicate))
+    try:
+        exchange_orders = info.open_orders(account, dex=dex)
+    except Exception as exc:
+        raise RuntimeError(f"could not refresh open orders ({type(exc).__name__})") from exc
+    if request.get("allow_duplicates") is not True:
+        duplicates = [
+            price for price, local_duplicate in duplicate_prices
+            if local_duplicate or lifecycle_manual_p3_exact_exchange_order(
+                exchange_orders, coin, dex, side, price, size
+            )
+        ]
+        if duplicates:
+            rendered = ", ".join(decimal_to_plain(price) for price in duplicates)
+            raise ManualP3RequestRejected(f"exact local or exchange duplicate at {rendered}")
+
+    base_seq = lifecycle_manual_p3_next_seq(rows)
+    seqs = list(range(base_seq + len(prices) - 1, base_seq - 1, -1))
+    created_at = int(request.get("created_at") or time.time())
+    batch_id = request_id
+    entries = []
+    for seq, price in zip(seqs, prices):
+        is_buy = side == "buy"
+        plan = build_grid_limit_order_plan(
+            coin, is_buy, size, price, asset, False, "manual-p3-seed"
+        )
+        plan["grid_gap"] = Decimal(str(row["gap_rate"]))
+        entry = {
+            "side": side,
+            "status": GRID_CHAIN_DEBT_STATUS,
+            "oid": None,
+            "is_buy": is_buy,
+            "limit_px": decimal_to_plain(price),
+            "price": decimal_to_plain(price),
+            "size": decimal_to_plain(size),
+            "mode": "grid-limit",
+            "reduce_only": False,
+            "plan": plan,
+            "grid_leg": 0,
+            "iteration": 0,
+            "grid_id": row["id"],
+            "preserve_fill_size": True,
+            "birth_source": "manual_p3_seed",
+            "origin_action": "manual_p3_seed",
+            "manual_p3_batch_id": batch_id,
+            "manual_p3_request_id": batch_id,
+            "manual_p3_created_at": created_at,
+            "created_at": created_at,
+            "chain_debt_at": created_at,
+            "p3_queue_seq": seq,
+            "p3_queue_reason": "终端手动新增 P3 经济链",
+        }
+        economic_chain_id(row, entry)
+        entries.append(entry)
+    chain_ids = [str(entry.get("economic_chain_id") or "") for entry in entries]
+    if any(not chain_id for chain_id in chain_ids) or len(set(chain_ids)) != len(entries):
+        raise RuntimeError("could not assign one unique economic chain ID per requested price")
+
+    if new_grid:
+        rows.append(row)
+    row.setdefault("levels", []).extend(entries)
+    row["updated_at"] = int(time.time())
+    return {
+        "already_applied": False,
+        "request_id": request_id,
+        "coin": coin,
+        "grid_id": row["id"],
+        "new_grid": new_grid,
+        "count": len(entries),
+        "seq_start": seqs[0],
+        "seq_end": seqs[-1],
+        "economic_chain_ids": chain_ids,
+    }
+
+
+def lifecycle_ingest_manual_p3_inbox(
+    rows: list[dict[str, Any]], cache: dict[str, Any]
+) -> tuple[bool, set[str], dict[str, str], dict[str, str], list[dict[str, Any]]]:
+    """Import a bounded snapshot after P9; entries wait for the next P3 phase."""
+    try:
+        requests = pending_requests(MANUAL_P3_INBOX_PATH, MANUAL_P3_INBOX_LOCK_PATH)
+    except Exception as exc:
+        print(f"trail_worker: p9 manual_p3_inbox unavailable: {type(exc).__name__}")
+        return False, set(), {}, {}, []
+    changed = False
+    imported: set[str] = set()
+    rejected: dict[str, str] = {}
+    retry_errors: dict[str, str] = {}
+    details: list[dict[str, Any]] = []
+    for request in requests[:GRID_MANUAL_P3_MAX_REQUESTS_PER_RUN]:
+        request_id = str(request.get("request_id") or "")
+        try:
+            detail = lifecycle_manual_p3_ingest_request(rows, request, cache)
+            imported.add(request_id)
+            if not detail.get("already_applied"):
+                changed = True
+                details.append(detail)
+        except ManualP3RequestRejected as exc:
+            rejected[request_id] = str(exc)
+            print(f"trail_worker: p9 manual_p3_inbox rejected request={request_id}: {exc}")
+        except Exception as exc:
+            retry_errors[request_id] = f"{type(exc).__name__}: {exc}"
+            print(f"trail_worker: p9 manual_p3_inbox deferred request={request_id}: {type(exc).__name__}")
+    return changed, imported, rejected, retry_errors, details
+
+
 def run_once(*, discover_positions: bool = False) -> None:
     rows = load_server_batch()
+    recovered_manual_p3 = lifecycle_reconcile_manual_p3_inbox(rows)
+    if recovered_manual_p3:
+        print(f"trail_worker: recovered manual P3 inbox acknowledgements={recovered_manual_p3}")
     rows, cancelled_grids_pruned = prune_cancelled_grid_rows(rows)
     cancelled_levels_pruned = prune_grid_level_history(rows)
     if cancelled_grids_pruned or cancelled_levels_pruned:
@@ -10184,7 +10578,12 @@ def run_once(*, discover_positions: bool = False) -> None:
         if grid_row_recoverable_from_error(row)
     ]
     random.shuffle(active_grid_indexes)
-    if not active_trail_indexes and not active_grid_indexes and not discover_positions:
+    if (
+        not active_trail_indexes
+        and not active_grid_indexes
+        and not discover_positions
+        and not lifecycle_manual_p3_inbox_has_pending()
+    ):
         print("trail_worker: no active trail/grid orders")
         return
 
@@ -10339,12 +10738,53 @@ def run_once(*, discover_positions: bool = False) -> None:
                 f"trail_worker: p9 adopted={p9_adopted} "
                 f"new_grids={len(p9_created_rows)}"
             )
-    grid_cache.pop("grid_action_phase", None)
+    # Terminal requests are only materialized after every normal lifecycle
+    # phase. P3 will see them on the next worker round, with no shared-state
+    # write competing with a running worker.
+    grid_cache["grid_action_phase"] = "p9"
+    grid_cache["api_stat_context"] = "manual_p3_inbox"
+    inbox_changed, inbox_applied, inbox_rejected, inbox_retries, inbox_details = (
+        lifecycle_ingest_manual_p3_inbox(rows, grid_cache)
+    )
+    changed = changed or inbox_changed
 
     rows, pruned = prune_done_rows(rows)
     grid_history_pruned = prune_grid_level_history(rows)
     if changed or pruned or grid_history_pruned:
         save_server_batch(rows)
+    try:
+        inbox_settled = settle_requests(
+            MANUAL_P3_INBOX_PATH,
+            MANUAL_P3_INBOX_LOCK_PATH,
+            applied_ids=inbox_applied,
+            rejected=inbox_rejected,
+            retry_errors=inbox_retries,
+            now=int(time.time()),
+        )
+    except Exception as exc:
+        inbox_settled = 0
+        print(f"trail_worker: manual P3 inbox acknowledgement deferred: {type(exc).__name__}")
+    for detail in inbox_details:
+        try:
+            audit_grid_action(
+                "grid_manual_p3_inbox_imported",
+                request_id=detail["request_id"],
+                coin=detail["coin"],
+                grid_id=detail["grid_id"],
+                new_grid=detail["new_grid"],
+                count=detail["count"],
+                p3_queue_seq_start=detail["seq_start"],
+                p3_queue_seq_end=detail["seq_end"],
+                economic_chain_ids=detail["economic_chain_ids"],
+            )
+        except Exception as exc:
+            print(f"trail_worker: manual P3 import audit write failed: {type(exc).__name__}")
+    if inbox_applied or inbox_rejected or inbox_retries:
+        print(
+            "trail_worker: p9 manual_p3_inbox "
+            f"imported={len(inbox_details)} recovered={len(inbox_applied) - len(inbox_details)} "
+            f"rejected={len(inbox_rejected)} deferred={len(inbox_retries)} settled={inbox_settled}"
+        )
     emit_worker_api_stats(grid_cache)
 
 

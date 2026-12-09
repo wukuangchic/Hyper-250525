@@ -203,7 +203,7 @@ Worker 每轮读取已配置交易账户在原生和 HIP-3 DEX 的永续持仓�
 
 ### 手动添加 P3 经济链
 
-服务器另有独立的一次性命令 `p3_queue_add.py`，用于从终端把一组指定价格的限价单加入 P3。它只写入 `server_batch.json`，不会直接向交易所下单或撤单；之后仍由常规 Worker 按现有 P3 门槛恢复。每个价格生成一条独立经济链，价格区间包含起点和终点，`Ladder` 是相邻价格的绝对差。新链按最大 P3 seq 开始编号；P3 按 seq 降序处理，因此起始价那一档优先处理。输入价格和 size 必须符合交易所精度，且每档名义金额至少 10 USDC；程序不会悄悄改价或扩量。新币种没有 Grid 时，命令会创建使用零目标的默认 Grid；已有 Grid 的参数不改。写入前会检查重复单，备份状态并在写后回读核验。Worker 提交时仍遵循现有资金门槛、ALO 和同侧拥挤外移规则，实际挂单价可能从输入价向外调整。
+服务器另有独立的一次性命令 `p3_queue_add.py`，用于从终端请求把一组指定价格的限价单加入 P3。命令只追加到 `/var/lib/simple-hyper/manual_p3_inbox.json` 临时收件账本，不直接改写正在由 Worker 维护的 `server_batch.json`，也不会直接向交易所下单或撤单。Worker 在 P8/P9 等正常阶段结束后导入收件项，每轮最多导入 10 个请求；导入后的 P3 单从下一轮开始处理。若 Worker 在主账本落盘后中断，下轮会按请求 ID 对账后确认收件，避免重复入队。每个价格生成一条独立经济链，价格区间包含起点和终点，`Ladder` 是相邻价格的绝对差。新链按最大 P3 seq 开始编号；P3 按 seq 降序处理，因此起始价那一档优先处理。输入价格和 size 必须符合交易所精度，且每档名义金额至少 10 USDC；程序不会悄悄改价或扩量。新币种没有 Grid 时，Worker 会创建使用零目标的默认 Grid；已有 Grid 的参数不改。命令和 Worker 都会检查重复单，Worker 导入时以当前状态和交易所挂单为准。Worker 提交时仍遵循现有资金门槛、ALO 和同侧拥挤外移规则，实际挂单价可能从输入价向外调整。
 
 币种和方向可以直接作为前两个位置参数；参数名大小写不敏感，旧的 `coin=... Direction=...` 写法仍兼容。每次实际运行都要两次交互确认，包括 `--dry-run`：第一次输入 `YES`，第二次输入币种；非交互终端会拒绝执行。
 
@@ -217,7 +217,7 @@ sudo -u simplehyper /opt/simple-hyper/p3_queue_add.py \
   xyz:ANT Sell Start_Price=115.25 Size=0.14 Ladder=0.05 End_Price=115.75
 ```
 
-以上参数会产生 11 条 `Sell` 经济链。若明确需要与现存同侧订单完全相同的价位和数量，可额外传 `--allow-duplicates`；默认会拒绝重复项。命令不属于定时任务。
+以上参数会请求产生 11 条 `Sell` 经济链。命令返回 `request_id` 后，条目仍处于收件账本等待 Worker 收尾阶段导入；实际 P3 seq 由 Worker 根据届时主账本分配。若明确需要与现存同侧订单完全相同的价位和数量，可额外传 `--allow-duplicates`；默认会拒绝重复项，Worker 导入时也会再次检查。命令不属于定时任务。导入验证失败的请求会保留在收件账本并标记为 `rejected`，可查看 `/var/lib/simple-hyper/manual_p3_inbox.json`；临时 API 错误会保留为 `pending` 并在后续轮次重试。
 
 ### Worker 阶段
 
@@ -256,13 +256,13 @@ BTC grid --query
 - 每次提交前都根据最新仓位和订单方向重新判断增仓/减仓。减仓单使用 reduce-only，增仓单不使用 reduce-only；P2 异常恢复只入队，最终由 P3 按最新仓位和可减容量决定 reduce-only。
 - 接续单若未能挂出，会按真实失败原因保留为 `margin` 或 `chain_debt` 等待 P3；经济链仅在净成交数量为 0 且按中间价计算的链盈亏 `>= 0` 时才能终结，未闭合或估值盈亏为负/未确认时保留为 P3 债务。有效 `leg` 由净成交数量计算；账本无法确认时不会把链当成已闭合。
 - P1 撤单按账户计配额，跨 DEX 合并；P5 只重排 P3 队列单，按币种计数，每个币种每轮最多一对，不调用交易所撤单接口。P3 本身按债务队列逐项处理，不额外占用 P1/P5 配额。
-- grid/trail 创建、修改和取消与 Worker 共用 `server_batch.lock`；命令执行期间 Worker 会跳过该轮，避免旧任务快照覆盖刚完成的修改。
+- 直接修改 Grid/trail 主账本的命令与 Worker 共用 `server_batch.lock`。终端 `p3_queue_add.py` 只使用独立的 `manual_p3_inbox.lock` 写收件账本，因此不需要 Worker 让出主账本，也不会覆盖 Worker 的在途状态；Worker 收尾阶段持主锁导入请求并落盘。
 - 旧任务第一次进入 v2 Worker 时自动迁移：active 的 `grid_leg` 初始标记为 0，paused 会留作 legacy pause/leg 1 兼容记录；账本可核验后按经济链净成交数量刷新。P6 恢复阶段已取消；当前部署状态应保持无 legacy pause 待处理项。
 
 ### 接续和边界
 
 - worker 每次至少回看最近 24 小时成交记录；如果 `last_fill_check_ms` 更早，会从更早的断点继续查。
-- worker 只维护 `server_batch.json` 里记录的 oid；手动下的新单不会被自动接管。
+- worker 只维护 `server_batch.json` 里记录的 oid；直接在交易所手动下的新单不会被自动接管。终端 `p3_queue_add.py` 生成的链则由 Worker 导入主账本，再按 P3 流程处理。
 - OID 从 open orders 消失时，P2 结合同 OID 的最近成交和订单状态判定：确认全部成交走成交续单；确认同 OID 部分成交才处理 P2/P6；只有没有同 OID 成交记录的取消才按整单恢复。仅有 `origSz` 与 `sz` 的差异不作为成交证据，避免把原地缩量改单误判为 partial fill。异常恢复只在 raw deficit `< -100` 时扫描，未闭合链或按中间价估值盈亏为负/未确认的订单进入 P3；链净成交数量为 0 且估值盈亏 `>= 0` 才终结。
 - 服务器断电或 worker 重启后，只要 `server_batch.json` 还在，active、margin 和 chain debt 都会从保存状态继续处理。
 
@@ -614,6 +614,7 @@ trail_worker.py          # server_batch.json 的 trail 任务维护器
 simple_hyper/            # 可复用 Python 业务代码
 simple_hyper_server.py   # 手机网页控制台
 server_batch.json        # 本地/服务器运行时 batch 状态，不提交 Git
+manual_p3_inbox.json     # 终端手动 P3 请求收件账本，不提交 Git
 command_history.json     # 旧命令控制台兼容数据，不提交 Git
 scripts/                 # 运维脚本
 systemd/                 # systemd 单元

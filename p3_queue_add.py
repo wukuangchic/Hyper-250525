@@ -5,18 +5,17 @@ Example:
   ./p3_queue_add.py xyz:ANT Sell Start_Price=115.25 \
       Size=0.14 Ladder=0.05 End_Price=115.75 --dry-run
 
-This command only changes server_batch.json. It never submits or cancels an
-exchange order; the normal worker later handles the queued P3 entries.
+This command appends a request to the manual P3 inbox. The worker imports it
+into server_batch.json after its final lifecycle phase; it never submits or
+cancels an exchange order directly.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
 import uuid
-from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -36,16 +35,15 @@ ensure_local_venv(__file__)
 
 from hl_order import (  # noqa: E402
     DEFAULT_SLIPPAGE,
-    SERVER_BATCH_LOCK_PATH,
+    MANUAL_P3_INBOX_LOCK_PATH,
+    MANUAL_P3_INBOX_PATH,
     SERVER_BATCH_PATH,
-    build_grid_limit_order_plan,
     decimal_or_none,
     decimal_to_plain,
     grid_size_for_min_notional,
     load_server_batch,
-    save_server_batch,
-    server_batch_lock,
 )
+from simple_hyper.manual_p3_inbox import append_request  # noqa: E402
 from simple_hyper.order_specs import (  # noqa: E402
     MIN_NOTIONAL,
     canonical_coin_input,
@@ -54,10 +52,7 @@ from simple_hyper.order_specs import (  # noqa: E402
     rounded_perp_price,
 )
 from trail_worker import (  # noqa: E402
-    economic_chain_id,
     fixed_grid_gap_fields,
-    lifecycle_prepare_economic_chain_ids,
-    audit_grid_action,
 )
 
 
@@ -332,57 +327,6 @@ def has_exact_exchange_order(
     return False
 
 
-def make_entry(
-    row: dict[str, Any], coin: str, side: str, price: Decimal, size: Decimal,
-    seq: int, created_at: int, batch_id: str,
-) -> dict[str, Any]:
-    is_buy = side == "buy"
-    plan = build_grid_limit_order_plan(
-        coin, is_buy, size, price, {"szDecimals": int(row["sz_decimals"])},
-        False, "manual-p3-seed",
-    )
-    plan["grid_gap"] = Decimal(str(row["gap_rate"]))
-    entry = {
-        "side": side,
-        "status": "chain_debt",
-        "oid": None,
-        "is_buy": is_buy,
-        "limit_px": decimal_to_plain(price),
-        "price": decimal_to_plain(price),
-        "size": decimal_to_plain(size),
-        "mode": "grid-limit",
-        "reduce_only": False,
-        "plan": plan,
-        "grid_leg": 0,
-        "iteration": 0,
-        "grid_id": row["id"],
-        "preserve_fill_size": True,
-        "birth_source": "manual_p3_seed",
-        "origin_action": "manual_p3_seed",
-        "manual_p3_batch_id": batch_id,
-        "manual_p3_created_at": created_at,
-        "created_at": created_at,
-        "chain_debt_at": created_at,
-        "p3_queue_seq": seq,
-        "p3_queue_reason": "终端手动新增 P3 经济链",
-    }
-    economic_chain_id(row, entry)
-    return entry
-
-
-def backup_state(path: Path, now: datetime) -> Path | None:
-    if not path.exists():
-        return None
-    backup_dir = path.parent / "backups" / "manual-p3"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(backup_dir, 0o750)
-    stamp = now.strftime("%Y%m%dT%H%M%S.%fZ")
-    target = backup_dir / f"server_batch.{stamp}.json"
-    shutil.copy2(path, target)
-    os.chmod(target, 0o640)
-    return target
-
-
 def main(argv: list[str] | None = None) -> int:
     fields, dry_run, allow_duplicates = parse_args(list(sys.argv[1:] if argv is None else argv))
     raw_coin = canonical_coin_input(fields["coin"])
@@ -497,126 +441,70 @@ def main(argv: list[str] | None = None) -> int:
             print("Warning: an exact exchange-order duplicate exists; apply mode will refuse unless --allow-duplicates is supplied.")
         return 0
 
-    if os.geteuid() == 0 and SERVER_BATCH_PATH.parent == Path("/var/lib/simple-hyper"):
-        raise PermissionError("Run this command as simplehyper, not root, to preserve runtime file ownership")
+    candidates = matching_grids(snapshot, coin, dex, account)
+    active = [row for row in candidates if row.get("status") == "active"]
+    if len(active) > 1:
+        raise ValueError("Multiple active Grid rows match; refusing to queue")
+    if candidates and not active:
+        statuses = ", ".join(str(row.get("status") or "unknown") for row in candidates)
+        raise ValueError(f"Matching Grid row is not active (status: {statuses}); no request queued")
+    row = active[0] if active else new_grid_row(
+        coin, dex, account, asset, mid, gap_fields or {}, now
+    )
+    if active and int(row.get("sz_decimals") or sz_decimals) != sz_decimals:
+        raise ValueError("Stored Grid sz_decimals differs from exchange metadata; no request queued")
+    if active and (
+        decimal_or_none(row.get("gap_rate")) is None
+        or decimal_or_none(row.get("gap_rate")) <= 0
+    ):
+        raise ValueError("Active Grid has no valid gap_rate; no request queued")
 
-    with server_batch_lock(SERVER_BATCH_LOCK_PATH, blocking=False) as acquired:
-        if not acquired:
-            raise RuntimeError("Grid worker currently holds server_batch.lock; retry after this round finishes")
-        rows_before = load_server_batch(SERVER_BATCH_PATH)
-        rows = deepcopy(rows_before)
-        candidates = matching_grids(rows, coin, dex, account)
-        active = [row for row in candidates if row.get("status") == "active"]
-        if len(active) > 1:
-            raise ValueError("Multiple active Grid rows match; refusing to choose one")
-        if candidates and not active:
-            statuses = ", ".join(str(row.get("status") or "unknown") for row in candidates)
-            raise ValueError(f"Matching Grid row is not active (status: {statuses}); no state changed")
-        if active:
-            row = active[0]
-            if int(row.get("sz_decimals") or sz_decimals) != sz_decimals:
-                raise ValueError("Stored Grid sz_decimals differs from exchange metadata; no state changed")
-            if decimal_or_none(row.get("gap_rate")) is None or decimal_or_none(row.get("gap_rate")) <= 0:
-                raise ValueError("Active Grid has no valid gap_rate; no state changed")
-        else:
-            if gap_fields is None:
-                raise RuntimeError("Grid state changed during preflight; retry the command")
-            row = new_grid_row(coin, dex, account, asset, mid, gap_fields, now)
-            rows.append(row)
-
-        duplicates = []
-        for price in prices:
-            local_duplicate = any(
-                order_matches(entry, side, price, size)
-                for entry in row.get("levels") or []
-                if isinstance(entry, dict)
-            )
-            exchange_duplicate = has_exact_exchange_order(
-                exchange_orders, coin, dex, side, price, size
-            )
-            if local_duplicate or exchange_duplicate:
-                duplicates.append(price)
-        if duplicates and not allow_duplicates:
-            rendered = ", ".join(decimal_to_plain(price) for price in duplicates)
-            raise ValueError(
-                f"Exact same-side price/size already exists at: {rendered}; "
-                "nothing was written. Review with --dry-run or pass --allow-duplicates intentionally."
-            )
-
-        lifecycle_prepare_economic_chain_ids(rows)
-        base_seq = next_global_p3_seq(rows)
-        seqs = list(range(base_seq + len(prices) - 1, base_seq - 1, -1))
-        for seq, price in zip(seqs, prices):
-            row.setdefault("levels", []).append(
-                make_entry(row, coin, side, price, size, seq, now, batch_id)
-            )
-        new_chain_ids = [
-            entry.get("economic_chain_id")
+    duplicates = []
+    for price in prices:
+        local_duplicate = any(
+            order_matches(entry, side, price, size)
             for entry in row.get("levels") or []
-            if isinstance(entry, dict) and entry.get("manual_p3_batch_id") == batch_id
-        ]
-        if len(set(new_chain_ids)) != len(prices) or any(not chain_id for chain_id in new_chain_ids):
-            raise RuntimeError("Could not assign a unique economic chain to every ladder entry")
-        row["updated_at"] = now
-
-        backup = backup_state(SERVER_BATCH_PATH, now_dt)
-        save_server_batch(rows, SERVER_BATCH_PATH)
-        saved = load_server_batch(SERVER_BATCH_PATH)
-        saved_grids = matching_grids(saved, coin, dex, account)
-        saved_row = next((item for item in saved_grids if item.get("id") == row.get("id")), None)
-        saved_entries = [
-            entry for entry in (saved_row or {}).get("levels") or []
-            if isinstance(entry, dict) and entry.get("manual_p3_batch_id") == batch_id
-        ]
-        expected = {
-            (seq, side, decimal_to_plain(price), decimal_to_plain(size))
-            for seq, price in zip(seqs, prices)
-        }
-        try:
-            actual = {
-                (
-                    int(entry.get("p3_queue_seq")),
-                    str(entry.get("side") or ""),
-                    decimal_to_plain(decimal_or_none(entry.get("price")) or Decimal("0")),
-                    decimal_to_plain(decimal_or_none(entry.get("size")) or Decimal("0")),
-                )
-                for entry in saved_entries
-            }
-        except (TypeError, ValueError):
-            actual = set()
-        if len(saved_entries) != len(prices) or actual != expected or len({entry.get("economic_chain_id") for entry in saved_entries}) != len(prices):
-            save_server_batch(rows_before, SERVER_BATCH_PATH)
-            raise RuntimeError(
-                f"Write readback mismatch: expected {len(prices)} matching entries, found {len(saved_entries)}; prior state restored"
-            )
-
-    audit_error: str | None = None
-    try:
-        audit_grid_action(
-            "grid_manual_p3_seed_created",
-            batch_id=batch_id,
-            coin=coin,
-            grid_id=row.get("id"),
-            direction=side,
-            count=len(prices),
-            start_price=decimal_to_plain(prices[0]),
-            end_price=decimal_to_plain(prices[-1]),
-            ladder=decimal_to_plain(ladder),
-            size=decimal_to_plain(size),
-            p3_queue_seq_start=seqs[0],
-            p3_queue_seq_end=seqs[-1],
-            economic_chain_ids=[entry.get("economic_chain_id") for entry in saved_entries],
+            if isinstance(entry, dict)
         )
-    except Exception as exc:
-        audit_error = type(exc).__name__
+        exchange_duplicate = has_exact_exchange_order(
+            exchange_orders, coin, dex, side, price, size
+        )
+        if local_duplicate or exchange_duplicate:
+            duplicates.append(price)
+    if duplicates and not allow_duplicates:
+        rendered = ", ".join(decimal_to_plain(price) for price in duplicates)
+        raise ValueError(
+            f"Exact same-side price/size already exists at: {rendered}; "
+            "nothing was queued. Review with --dry-run or pass --allow-duplicates intentionally."
+        )
 
-    print(f"Queued {len(saved_entries)} P3 economic chains for {coin} {side}.")
+    request = {
+        "request_id": batch_id,
+        "status": "pending",
+        "created_at": now,
+        "network": "mainnet",
+        "account": account,
+        "coin": coin,
+        "raw_coin": raw_coin,
+        "dex": dex,
+        "direction": side,
+        "size": decimal_to_plain(size),
+        "ladder": decimal_to_plain(ladder),
+        "prices": [decimal_to_plain(price) for price in prices],
+        "allow_duplicates": allow_duplicates,
+    }
+    if os.geteuid() == 0 and MANUAL_P3_INBOX_PATH.parent == Path("/var/lib/simple-hyper"):
+        raise PermissionError("Run this command as simplehyper, not root, to preserve runtime file ownership")
+    append_request(MANUAL_P3_INBOX_PATH, MANUAL_P3_INBOX_LOCK_PATH, request)
+
+    print(f"Queued one manual P3 batch with {len(prices)} entries for worker import: {coin} {side}.")
     print(f"price={decimal_to_plain(prices[0])}..{decimal_to_plain(prices[-1])} step={decimal_to_plain(ladder)} size={decimal_to_plain(size)}")
-    print(f"p3_seq={seqs[0]}..{seqs[-1]} (highest seq is processed first)")
-    print(f"grid_id={row['id']} created_new_grid={not bool(active)} backup={backup or 'no previous state file'}")
-    if audit_error:
-        print(f"Warning: queue was saved and read back, but audit append failed ({audit_error}).")
-    print("No exchange orders were submitted or canceled; the normal worker will process these P3 entries.")
+    print(f"request_id={batch_id}; final worker phase imports it to P3; P3 processing begins next round")
+    if active:
+        print(f"existing_grid_id={row['id']} (worker revalidates current state before import)")
+    else:
+        print("worker will create a default zero-target Grid if none exists at import time")
+    print("No exchange orders were submitted or canceled by this command.")
     return 0
 
 

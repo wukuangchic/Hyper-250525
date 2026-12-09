@@ -114,6 +114,8 @@ RUNTIME_DIR = Path(
 )
 SERVER_BATCH_PATH = RUNTIME_DIR / "server_batch.json"
 SERVER_BATCH_LOCK_PATH = RUNTIME_DIR / "server_batch.lock"
+MANUAL_P3_INBOX_PATH = RUNTIME_DIR / "manual_p3_inbox.json"
+MANUAL_P3_INBOX_LOCK_PATH = RUNTIME_DIR / "manual_p3_inbox.lock"
 TRAIL_ACTION_AUDIT_PATH = RUNTIME_DIR / "logs" / "trail-action-audit.jsonl"
 ECONOMIC_LEDGER_DB_PATH = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
 SYMMETRIC_SIDE_ALIASES = {"both"}
