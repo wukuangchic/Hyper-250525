@@ -94,6 +94,7 @@ GRID_ADD_RISK_BRAKE_PAIR_RETENTION_SECONDS = 24 * 60 * 60
 GRID_ADD_RISK_BRAKE_HISTORY_RETENTION_SECONDS = 7 * 24 * 60 * 60
 GRID_UNKNOWN_OID_RECOVERY_MAX_AGE_SECONDS = 30 * 60
 GRID_ALO_PRICE_ATTEMPT_LIMIT = 20
+GRID_P2_REPLACEMENT_ALO_OUTWARD_MOVE_LIMIT = 100
 GRID_ALO_SPACING_MULTIPLIER = Decimal("0.95")
 GRID_NEAR_REGRID_STALE_GAP_MULTIPLE = Decimal("30")
 GRID_NEAR_REGRID_TARGET_GAP_MULTIPLE = Decimal("15")
@@ -7344,7 +7345,19 @@ def lifecycle_submit_order(
                 increment_iteration=False,
             )
 
-    for attempt in range(GRID_ALO_PRICE_ATTEMPT_LIMIT):
+    is_p2_replacement_search = (
+        search_outward
+        and not force_gtc
+        and cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P2
+        and bool(order.get("replacement_order"))
+    )
+    p2_outward_moves = 0
+    max_submit_attempts = (
+        GRID_P2_REPLACEMENT_ALO_OUTWARD_MOVE_LIMIT + 1
+        if is_p2_replacement_search
+        else GRID_ALO_PRICE_ATTEMPT_LIMIT
+    )
+    for attempt in range(max_submit_attempts):
         price = decimal_or_none(order.get("price", order.get("limit_px")))
         side = str(order.get("side") or "")
         if price is None or price <= 0 or side not in {"buy", "sell"}:
@@ -7354,11 +7367,18 @@ def lifecycle_submit_order(
                 grid_price_would_cross_market(side, price, current_mid, best_bid, best_ask)
                 or lifecycle_active_price_too_close(row, side, price, exclude=order)
             ):
+                if (
+                    is_p2_replacement_search
+                    and p2_outward_moves >= GRID_P2_REPLACEMENT_ALO_OUTWARD_MOVE_LIMIT
+                ):
+                    return defer("P2 replacement ALO outward move limit reached")
                 next_price = next_outward_grid_price(row, asset, order)
                 if next_price is None or next_price <= 0 or next_price == price:
                     return defer("unable to move lifecycle order outward")
                 set_grid_order_price(order, next_price)
                 price = next_price
+                if is_p2_replacement_search:
+                    p2_outward_moves += 1
         if str(order.get("birth_source") or "") == "p8_partial_debt":
             size = decimal_or_none(order.get("size")) or Decimal("0")
             if size <= 0 or size * price <= MIN_NOTIONAL:
@@ -7438,10 +7458,17 @@ def lifecycle_submit_order(
         except GridPostOnlyRejected as exc:
             if force_gtc or not search_outward:
                 return defer(str(exc))
+            if (
+                is_p2_replacement_search
+                and p2_outward_moves >= GRID_P2_REPLACEMENT_ALO_OUTWARD_MOVE_LIMIT
+            ):
+                return defer(str(exc))
             next_price = next_outward_grid_price(row, asset, order)
             if next_price is None or next_price <= 0 or next_price == price:
                 return defer(str(exc))
             set_grid_order_price(order, next_price)
+            if is_p2_replacement_search:
+                p2_outward_moves += 1
             order["alo_rejects"] = int(order.get("alo_rejects") or 0) + 1
             continue
         except GridActionBudgetUnavailable as exc:

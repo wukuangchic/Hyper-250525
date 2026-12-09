@@ -232,7 +232,7 @@ sudo -u simplehyper /opt/simple-hyper/p3_queue_add.py \
 - P8 `per-side order-value cap`：按账户、币种和方向分别统计活跃的非 reduce-only 挂单名义价值；每边上限为 `max(100 USDC, withdrawable × 100)`。某边超限时，选择离中间价最远的一张非 reduce-only 单；每轮每个币种每边最多撤一张。仅在交易所确认撤单后，才将该单按原价、数量和经济链信息写回 P3 队尾；队列 seq 小于当前队尾，按 P3 降序恢复时排在后面。
 - P10 晋级和 legacy-pause 自动恢复逻辑已取消；当前运行阶段连续编号为 P0–P8。历史 P10 标记只保留保护作用，避免 P1/P7/P8 撤销已有受保护订单；不再执行 P10 晋级或意图恢复。原 P7/P8/P9 的持久化字段前缀保留，兼容服务器历史记录。
 - 每轮严格按 `P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8` 执行。P0/P1/P2 必须扫描；P3 仅在 raw deficit `< 0` 时执行；P4 更新本地队列；P2 的异常 OID 扫描仅在 raw deficit `< -100` 时执行；P5 只受自己的债务重组条件控制；P6 无余额和 action-limit 门槛，只做本地累计与入队；P7 在重新读取的 withdrawable 严格 `< 1` 时执行；P8 检查每个币种每边的非 reduce-only 挂单名义价值。
-- P2/P3 的限价单使用 ALO。若价格已经穿盘、ALO 被 post-only 拒绝，或与同侧已有 active 单距离不足，会沿远离盘口方向每次外移 `1 * gap` 后继续尝试；距离检查只看真实 active 单，不把旧 paused 记录当占位。P3 每次只处理当前队列目标，下一项等待后续队列处理。
+- P2/P3 的限价单使用 ALO。若价格已经穿盘、ALO 被 post-only 拒绝，或与同侧已有 active 单距离不足，会沿远离盘口方向每次外移 `1 * gap` 后继续尝试；P2 replacement 每次下单最多累计外移 100 次，其他阶段沿用原重试上限。距离检查只看真实 active 单，不把旧 paused 记录当占位。P3 每次只处理当前队列目标，下一项等待后续队列处理。
 - 旧 P0/P4 市价意图用 cloid 对账，确保已成交数量及已生成的 near/far 子单得到完整衔接。
 - v2 生命周期不再执行 top-up、每侧固定数量 16 张的 active 单上限、dense regrid、ROE/risk-density 暂停、普通 pause/recovery 或保活单逻辑；P8 的每侧名义价值上限仍生效。
 - Worker 继续输出 Info/Exchange/API 初始化调用的耗时统计，并把完整明细追加到 `logs/trail-api-timing.jsonl`。
