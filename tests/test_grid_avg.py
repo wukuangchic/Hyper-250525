@@ -9419,17 +9419,16 @@ class GridAvgTests(unittest.TestCase):
                 Decimal("100"), Decimal("6.76")
             )
             expected_gap = Decimal("0.01") * expected_multiplier
-            self.assertEqual(child["price"], "97.921")
+            self.assertEqual(child["price"], "107.38")
             self.assertEqual(child["plan"]["grid_gap"], expected_gap)
             self.assertEqual(child["p2_replacement_base_gap_rate"], "0.01")
             self.assertEqual(Decimal(child["p2_replacement_effective_gap_rate"]), expected_gap)
             self.assertEqual(Decimal(child["p2_replacement_gap_multiplier"]), expected_multiplier)
             self.assertEqual(child["p2_replacement_position_value_at_creation"], "100")
             self.assertEqual(child["p2_replacement_unified_leverage"], "6.76")
-            self.assertAlmostEqual(
-                float(child["p2_replacement_account_leverage_multiplier"]),
-                max(1.0, math.log(6.76)),
-                places=12,
+            self.assertEqual(
+                Decimal(child["p2_replacement_account_leverage_multiplier"]),
+                Decimal("0.62") * Decimal("6.76"),
             )
             self.assertEqual(row["gap_rate"], "0.01")
 
@@ -9483,13 +9482,15 @@ class GridAvgTests(unittest.TestCase):
             "fallback_unavailable",
         )
 
-    def test_p2_account_leverage_multiplier_is_clamped_to_one(self) -> None:
+    def test_p2_account_leverage_multiplier_uses_point_six_two_times_leverage(self) -> None:
         position_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("1"))
-        low_leverage_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("2"))
+        low_leverage_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("1.5"))
+        leveraged_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("2"))
         high_leverage_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("6.76"))
         self.assertAlmostEqual(float(position_factor), 4.605170185988092, places=12)
         self.assertEqual(low_leverage_factor, position_factor)
-        self.assertGreater(high_leverage_factor, position_factor)
+        self.assertEqual(leveraged_factor, position_factor * Decimal("1.24"))
+        self.assertEqual(high_leverage_factor, position_factor * Decimal("4.1912"))
 
     def test_unified_account_leverage_uses_all_unique_dex_collateral_tokens(self) -> None:
         spot_state = {

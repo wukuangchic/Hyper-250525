@@ -598,7 +598,7 @@ def p2_dynamic_gap_multiplier(
     position_value: Decimal,
     unified_leverage: Decimal,
 ) -> Decimal:
-    """Return ln(position value) × max(1, ln(account leverage)) for P2 adds."""
+    """Return ln(position value) × max(1, 0.62 × account leverage) for P2 adds."""
     position_value = Decimal(position_value)
     unified_leverage = Decimal(unified_leverage)
     if not position_value.is_finite() or position_value <= Decimal("10"):
@@ -606,11 +606,7 @@ def p2_dynamic_gap_multiplier(
     if not unified_leverage.is_finite() or unified_leverage < 0:
         raise ValueError("unified account leverage must be finite and non-negative")
     position_factor = Decimal(str(math.log(float(position_value))))
-    account_factor = Decimal("1")
-    if unified_leverage > Decimal("1"):
-        account_factor = max(
-            Decimal("1"), Decimal(str(math.log(float(unified_leverage))))
-        )
+    account_factor = max(Decimal("1"), Decimal("0.62") * unified_leverage)
     return position_factor * account_factor
 
 

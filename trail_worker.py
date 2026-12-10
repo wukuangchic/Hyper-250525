@@ -3473,10 +3473,8 @@ def replacement_order_from_fill(
         gap_multiplier = p2_dynamic_gap_multiplier(
             position_value_abs, unified_leverage or Decimal("1")
         )
-        if unified_leverage is not None and unified_leverage > Decimal("1"):
-            account_factor = max(
-                Decimal("1"), Decimal(str(math.log(float(unified_leverage))))
-            )
+        if unified_leverage is not None:
+            account_factor = max(Decimal("1"), Decimal("0.62") * unified_leverage)
     gap = base_gap * gap_multiplier
     if gap <= 0 or (next_is_buy and gap >= Decimal("1")):
         return None
@@ -6842,10 +6840,8 @@ def lifecycle_replacement_from_fill(
         and grid_order_would_add_risk(position_size, is_buy)
     )
     if dynamic_gap_applied:
-        if unified_leverage is not None and unified_leverage > Decimal("1"):
-            account_factor = max(
-                Decimal("1"), Decimal(str(math.log(float(unified_leverage))))
-            )
+        if unified_leverage is not None:
+            account_factor = max(Decimal("1"), Decimal("0.62") * unified_leverage)
         gap_multiplier = p2_dynamic_gap_multiplier(
             position_value_abs, unified_leverage or Decimal("1")
         )
