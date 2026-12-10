@@ -401,6 +401,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         raise RuntimeError(f"Could not read existing exchange orders ({type(exc).__name__}); refusing to enqueue") from exc
 
+    # The preview Grid needs timestamps before the user confirms the request.
+    preflight_now = int(datetime.now(timezone.utc).timestamp())
+
     if dry_run:
         candidates = snapshot_grids
         active = [row for row in candidates if row.get("status") == "active"]
@@ -412,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
                 "refusing to create another row"
             )
         row = active[0] if active else new_grid_row(
-            coin, dex, account, asset, mid, gap_fields or {}, now
+            coin, dex, account, asset, mid, gap_fields or {}, preflight_now
         )
         if int(row.get("sz_decimals") or sz_decimals) != sz_decimals:
             raise ValueError("Stored Grid sz_decimals differs from exchange metadata; reconcile before enqueue")
@@ -446,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         statuses = ", ".join(str(row.get("status") or "unknown") for row in candidates)
         raise ValueError(f"Matching Grid row is not active (status: {statuses}); no request queued")
     row = active[0] if active else new_grid_row(
-        coin, dex, account, asset, mid, gap_fields or {}, now
+        coin, dex, account, asset, mid, gap_fields or {}, preflight_now
     )
     if active and int(row.get("sz_decimals") or sz_decimals) != sz_decimals:
         raise ValueError("Stored Grid sz_decimals differs from exchange metadata; no request queued")
