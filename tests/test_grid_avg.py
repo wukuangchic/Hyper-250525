@@ -1,4 +1,5 @@
 import json
+import math
 import tempfile
 import time
 import unittest
@@ -33,6 +34,7 @@ from hl_order import (
     modify_grid_batch_order,
     print_account_metrics,
     order_result_is_retryable_action_limit,
+    p2_dynamic_gap_multiplier,
     refresh_grid_row_strategy_params,
     reversed_grid_strategy_values,
     resolve_grid_spacing,
@@ -40,6 +42,7 @@ from hl_order import (
     submit_with_action_limit_retry,
     spot_usdc_withdrawable,
     successful_cancel_oids,
+    unified_account_leverage_from_snapshots,
     update_order_leverage,
     user_action_rate_limit_metrics,
 )
@@ -133,6 +136,7 @@ from trail_worker import (
     lifecycle_submit_order,
     lifecycle_terminal_candidate,
     lifecycle_fill_price_size,
+    lifecycle_unified_account_leverage,
     new_economic_chain_id,
     lifecycle_context,
     migrate_grid_lifecycle,
@@ -9329,6 +9333,21 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(add_to_short["p2_replacement_gap_multiplier"], "4.605170185988092")
         self.assertEqual(add_to_short["price"], "94.145")
 
+        leveraged_add = replacement_order_from_fill(
+            row, "BTC", asset, Decimal("90"), True,
+            Decimal("-1"), Decimal("100"), Decimal("250"), "abs",
+            Decimal("6.76"),
+        )
+        self.assertIsNotNone(leveraged_add)
+        expected_multiplier = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("6.76"))
+        self.assertAlmostEqual(
+            float(leveraged_add["p2_replacement_gap_multiplier"]),
+            float(expected_multiplier),
+            places=12,
+        )
+        self.assertEqual(leveraged_add["p2_replacement_unified_leverage"], "6.76")
+        self.assertEqual(leveraged_add["p2_replacement_account_leverage_source"], "account_snapshot")
+
         reduce_short = replacement_order_from_fill(
             row, "BTC", asset, Decimal("90"), False,
             Decimal("-1"), Decimal("100"), Decimal("250"), "abs",
@@ -9371,6 +9390,7 @@ class GridAvgTests(unittest.TestCase):
             "now": 123,
             "position_size": Decimal("-1"),
             "position_value": Decimal("100"),
+            "unified_account_leverage": Decimal("6.76"),
             "current_mid": Decimal("90"),
             "best_bid": Decimal("89.99"),
             "best_ask": Decimal("90.01"),
@@ -9395,12 +9415,22 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(len(row["levels"]), 1)
             child = row["levels"][0]
             self.assertEqual(child["side"], "sell")
-            self.assertEqual(child["price"], "94.145")
-            self.assertEqual(child["plan"]["grid_gap"], Decimal("0.04605170185988092"))
+            expected_multiplier = p2_dynamic_gap_multiplier(
+                Decimal("100"), Decimal("6.76")
+            )
+            expected_gap = Decimal("0.01") * expected_multiplier
+            self.assertEqual(child["price"], "97.921")
+            self.assertEqual(child["plan"]["grid_gap"], expected_gap)
             self.assertEqual(child["p2_replacement_base_gap_rate"], "0.01")
-            self.assertEqual(child["p2_replacement_effective_gap_rate"], "0.04605170185988092")
-            self.assertEqual(child["p2_replacement_gap_multiplier"], "4.605170185988092")
+            self.assertEqual(Decimal(child["p2_replacement_effective_gap_rate"]), expected_gap)
+            self.assertEqual(Decimal(child["p2_replacement_gap_multiplier"]), expected_multiplier)
             self.assertEqual(child["p2_replacement_position_value_at_creation"], "100")
+            self.assertEqual(child["p2_replacement_unified_leverage"], "6.76")
+            self.assertAlmostEqual(
+                float(child["p2_replacement_account_leverage_multiplier"]),
+                max(1.0, math.log(6.76)),
+                places=12,
+            )
             self.assertEqual(row["gap_rate"], "0.01")
 
             ctx["open_oids"] = {456}
@@ -9436,6 +9466,84 @@ class GridAvgTests(unittest.TestCase):
         self.assertIsNotNone(boundary_child)
         self.assertEqual(boundary_child["plan"]["grid_gap"], Decimal("0.01"))
         self.assertEqual(boundary_child["p2_replacement_gap_multiplier"], "1")
+
+        fallback_child = lifecycle_replacement_from_fill(
+            row, "BTC", asset, add_short, Decimal("-1"), Decimal("100")
+        )
+        self.assertIsNotNone(fallback_child)
+        self.assertEqual(
+            fallback_child["plan"]["grid_gap"],
+            Decimal("0.01") * p2_dynamic_gap_multiplier(Decimal("100"), Decimal("1")),
+        )
+        self.assertEqual(
+            fallback_child["p2_replacement_account_leverage_multiplier"], "1"
+        )
+        self.assertEqual(
+            fallback_child["p2_replacement_account_leverage_source"],
+            "fallback_unavailable",
+        )
+
+    def test_p2_account_leverage_multiplier_is_clamped_to_one(self) -> None:
+        position_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("1"))
+        low_leverage_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("2"))
+        high_leverage_factor = p2_dynamic_gap_multiplier(Decimal("100"), Decimal("6.76"))
+        self.assertAlmostEqual(float(position_factor), 4.605170185988092, places=12)
+        self.assertEqual(low_leverage_factor, position_factor)
+        self.assertGreater(high_leverage_factor, position_factor)
+
+    def test_unified_account_leverage_uses_all_unique_dex_collateral_tokens(self) -> None:
+        spot_state = {
+            "balances": [
+                {"token": 0, "coin": "USDC", "total": "100"},
+                {"token": 1, "coin": "USDT", "total": "200"},
+                {"token": 2, "coin": "USD", "total": "300"},
+            ]
+        }
+        states = {
+            "": {"crossMarginSummary": {"totalNtlPos": "200"}},
+            "xyz": {"crossMarginSummary": {"totalNtlPos": "100"}},
+            "other": {"crossMarginSummary": {"totalNtlPos": "0"}},
+        }
+        leverage = unified_account_leverage_from_snapshots(
+            spot_state, states, {0, 1, 2, 2}
+        )
+        self.assertEqual(leverage, Decimal("0.5"))
+
+    def test_lifecycle_unified_account_leverage_is_cached_per_account(self) -> None:
+        class FakeInfo:
+            def __init__(self):
+                self.calls = []
+
+            def perp_dexs(self):
+                self.calls.append(("perp_dexs",))
+                return [{}, {"name": "xyz"}]
+
+            def user_state(self, account, dex=""):
+                self.calls.append(("user_state", dex))
+                notional = "100" if dex == "xyz" else "200"
+                return {"crossMarginSummary": {"totalNtlPos": notional}}
+
+            def meta(self, dex=""):
+                self.calls.append(("meta", dex))
+                return {"collateralToken": 1 if dex == "xyz" else 0}
+
+            def spot_user_state(self, account):
+                self.calls.append(("spot_user_state",))
+                return {"balances": [
+                    {"token": 0, "total": "100"},
+                    {"token": 1, "total": "200"},
+                ]}
+
+        info = FakeInfo()
+        ctx = {"network": "mainnet", "account": "0xAbC", "info": info}
+        cache = {}
+        first = lifecycle_unified_account_leverage(ctx, cache)
+        second = lifecycle_unified_account_leverage(ctx, cache)
+        self.assertEqual(first, Decimal("1"))
+        self.assertEqual(second, first)
+        self.assertEqual(sum(call[0] == "user_state" for call in info.calls), 2)
+        self.assertEqual(sum(call[0] == "meta" for call in info.calls), 2)
+        self.assertEqual(sum(call[0] == "spot_user_state" for call in info.calls), 1)
 
     def test_p2_dynamic_gap_controls_outward_retry_and_alo_spacing(self) -> None:
         dynamic = {

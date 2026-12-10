@@ -60,6 +60,7 @@ from hl_order import (  # noqa: E402
     minimum_grid_gap,
     order_plan_request,
     position_matches_coin,
+    p2_dynamic_gap_multiplier,
     signed_position_value,
     successful_cancel_oids,
     resolve_perp_asset,
@@ -68,6 +69,7 @@ from hl_order import (  # noqa: E402
     save_server_batch,
     server_batch_lock,
     trail_stop_price,
+    unified_account_leverage_from_snapshots,
     update_isolated_opening_leverage,
 )
 from simple_hyper.manual_p3_inbox import (
@@ -2901,6 +2903,9 @@ def submit_grid_child_order(
                 "p2_replacement_effective_gap_rate",
                 "p2_replacement_gap_multiplier",
                 "p2_replacement_position_value_at_creation",
+                "p2_replacement_unified_leverage",
+                "p2_replacement_account_leverage_multiplier",
+                "p2_replacement_account_leverage_source",
             )
             if key in order
         },
@@ -3450,6 +3455,7 @@ def replacement_order_from_fill(
     position_value: Decimal,
     max_position_value: Decimal,
     policy: str,
+    unified_leverage: Decimal | None = None,
 ) -> dict[str, Any] | None:
     base_gap = Decimal(str(row["gap_rate"]))
     sz_decimals = int(row.get("sz_decimals") or asset["szDecimals"])
@@ -3458,8 +3464,19 @@ def replacement_order_from_fill(
     next_is_buy = not filled_is_buy
     position_value_abs = abs(position_value)
     gap_multiplier = Decimal("1")
-    if position_value_abs > Decimal("10") and grid_order_would_add_risk(position_size, next_is_buy):
-        gap_multiplier = Decimal(str(math.log(float(position_value_abs))))
+    account_factor = Decimal("1")
+    dynamic_gap_applied = (
+        position_value_abs > Decimal("10")
+        and grid_order_would_add_risk(position_size, next_is_buy)
+    )
+    if dynamic_gap_applied:
+        gap_multiplier = p2_dynamic_gap_multiplier(
+            position_value_abs, unified_leverage or Decimal("1")
+        )
+        if unified_leverage is not None and unified_leverage > Decimal("1"):
+            account_factor = max(
+                Decimal("1"), Decimal(str(math.log(float(unified_leverage))))
+            )
     gap = base_gap * gap_multiplier
     if gap <= 0 or (next_is_buy and gap >= Decimal("1")):
         return None
@@ -3472,6 +3489,13 @@ def replacement_order_from_fill(
     order["p2_replacement_effective_gap_rate"] = decimal_to_plain(gap)
     order["p2_replacement_gap_multiplier"] = decimal_to_plain(gap_multiplier)
     order["p2_replacement_position_value_at_creation"] = decimal_to_plain(position_value_abs)
+    if dynamic_gap_applied:
+        order["p2_replacement_account_leverage_multiplier"] = decimal_to_plain(account_factor)
+        order["p2_replacement_account_leverage_source"] = (
+            "account_snapshot" if unified_leverage is not None else "fallback_unavailable"
+        )
+        if unified_leverage is not None:
+            order["p2_replacement_unified_leverage"] = decimal_to_plain(unified_leverage)
     return order
 
 
@@ -6798,16 +6822,33 @@ def lifecycle_replacement_from_fill(
     position_size: Decimal,
     position_value: Decimal,
     net_size_after_fill: Decimal | None = None,
+    unified_leverage: Decimal | None = None,
 ) -> dict[str, Any] | None:
     fill_price, fill_size = lifecycle_fill_price_size(source)
     base_gap = Decimal(str(row["gap_rate"]))
     if fill_price is None or fill_price <= 0 or fill_size is None or fill_size <= 0 or base_gap <= 0:
         return None
-    is_buy = not bool(source.get("is_buy"))
+    source_is_buy = (
+        bool(source.get("is_buy"))
+        if source.get("is_buy") is not None
+        else str(source.get("side") or "").lower() == "buy"
+    )
+    is_buy = not source_is_buy
     position_value_abs = abs(position_value)
     gap_multiplier = Decimal("1")
-    if position_value_abs > Decimal("10") and grid_order_would_add_risk(position_size, is_buy):
-        gap_multiplier = Decimal(str(math.log(float(position_value_abs))))
+    account_factor = Decimal("1")
+    dynamic_gap_applied = (
+        position_value_abs > Decimal("10")
+        and grid_order_would_add_risk(position_size, is_buy)
+    )
+    if dynamic_gap_applied:
+        if unified_leverage is not None and unified_leverage > Decimal("1"):
+            account_factor = max(
+                Decimal("1"), Decimal(str(math.log(float(unified_leverage))))
+            )
+        gap_multiplier = p2_dynamic_gap_multiplier(
+            position_value_abs, unified_leverage or Decimal("1")
+        )
     gap = base_gap * gap_multiplier
     if gap <= 0 or (is_buy and gap >= Decimal("1")):
         return None
@@ -6856,6 +6897,13 @@ def lifecycle_replacement_from_fill(
     order["p2_replacement_effective_gap_rate"] = decimal_to_plain(gap)
     order["p2_replacement_gap_multiplier"] = decimal_to_plain(gap_multiplier)
     order["p2_replacement_position_value_at_creation"] = decimal_to_plain(position_value_abs)
+    if dynamic_gap_applied:
+        order["p2_replacement_account_leverage_multiplier"] = decimal_to_plain(account_factor)
+        order["p2_replacement_account_leverage_source"] = (
+            "account_snapshot" if unified_leverage is not None else "fallback_unavailable"
+        )
+        if unified_leverage is not None:
+            order["p2_replacement_unified_leverage"] = decimal_to_plain(unified_leverage)
     original_notional = fill_size * price
     if original_notional < MIN_NOTIONAL:
         expanded_size = grid_size_for_min_notional(
@@ -6878,6 +6926,65 @@ def lifecycle_replacement_from_fill(
         order["replacement_expanded_min_notional_at"] = decimal_to_plain(original_notional)
         order["replacement_min_notional"] = decimal_to_plain(MIN_NOTIONAL)
     return order
+
+
+def lifecycle_unified_account_leverage(
+    ctx: dict[str, Any], cache: dict[str, Any]
+) -> Decimal | None:
+    """Read account-wide leverage once per account for this worker run."""
+    network = str(ctx.get("network") or "mainnet")
+    account = str(ctx.get("account") or "")
+    cache_key = (network, account.lower())
+    values = cache.setdefault("p2_unified_account_leverage", {})
+    if cache_key in values:
+        return decimal_or_none(values[cache_key])
+
+    info = ctx.get("info")
+    if info is None or not account:
+        values[cache_key] = None
+        return None
+
+    try:
+        collateral_tokens: set[int] = set()
+        dex_names = all_dex_names(info)
+        states = cache.setdefault("user_states", {})
+        user_states_by_dex: dict[str, dict[str, Any]] = {}
+        for dex in dex_names:
+            state_key = (network, account, dex)
+            state = states.get(state_key)
+            if state is None:
+                state = info.user_state(ctx["account"], dex=dex)
+                states[state_key] = state
+            if not isinstance(state, dict):
+                values[cache_key] = None
+                return None
+            user_states_by_dex[dex] = state
+            meta = info.meta(dex=dex)
+            collateral_tokens.add(int(meta.get("collateralToken", 0)))
+
+        spot_states = cache.setdefault("spot_user_states", {})
+        spot_key = (network, account)
+        if spot_key in spot_states:
+            spot_state = spot_states[spot_key]
+        else:
+            spot_state = info.spot_user_state(ctx["account"])
+            spot_states[spot_key] = spot_state
+        if not isinstance(spot_state, dict):
+            values[cache_key] = None
+            return None
+        leverage = unified_account_leverage_from_snapshots(
+            spot_state, user_states_by_dex, collateral_tokens
+        )
+        values[cache_key] = decimal_to_plain(leverage) if leverage is not None else None
+        return leverage
+    except Exception as exc:
+        values[cache_key] = None
+        audit_grid_action(
+            "grid_p2_unified_leverage_unavailable",
+            network=network,
+            error_type=type(exc).__name__,
+        )
+        return None
 
 
 def lifecycle_limit_return_force_non_reduce_only(
@@ -8662,6 +8769,29 @@ def lifecycle_process_fills(
             net_size_after_fill = net_size_before + (
                 source_fill_size if source_fill_is_buy else -source_fill_size
             )
+        source_is_buy = (
+            bool(source.get("is_buy"))
+            if source.get("is_buy") is not None
+            else str(source.get("side") or "").lower() == "buy"
+        )
+        replacement_is_buy = not source_is_buy
+        replacement_adds_risk = grid_order_would_add_risk(
+            position_size, replacement_is_buy
+        )
+        unified_leverage: Decimal | None = None
+        if abs(position_value) > Decimal("10") and replacement_adds_risk:
+            unified_leverage = decimal_or_none(ctx.get("unified_account_leverage"))
+            if unified_leverage is None:
+                unified_leverage = lifecycle_unified_account_leverage(ctx, cache)
+            if unified_leverage is None:
+                audit_grid_action(
+                    "grid_p2_replacement_leverage_multiplier_fallback",
+                    coin=ctx.get("coin"),
+                    grid_id=row.get("id"),
+                    economic_chain_id=chain_id,
+                    oid=source.get("oid"),
+                    account_leverage_multiplier="1",
+                )
         child = lifecycle_replacement_from_fill(
             row,
             ctx["coin"],
@@ -8670,6 +8800,7 @@ def lifecycle_process_fills(
             position_size,
             position_value,
             net_size_after_fill,
+            unified_leverage,
         )
         if child is None:
             source["last_error"] = "filled lifecycle order could not build its replacement"

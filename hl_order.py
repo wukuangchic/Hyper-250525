@@ -537,6 +537,106 @@ def spot_usdc_withdrawable(spot_state: dict[str, Any]) -> Optional[Decimal]:
     return None
 
 
+def unified_account_leverage_from_snapshots(
+    spot_state: dict[str, Any],
+    user_states_by_dex: dict[str, dict[str, Any]],
+    collateral_tokens: set[int],
+) -> Optional[Decimal]:
+    """Calculate the unified-account leverage shown by the Hyperliquid UI.
+
+    The UI sums perp notional across DEXes, then divides by spot balances for
+    the unique collateral tokens declared by those DEXes. Stable collateral
+    balances are treated at face value (USDC/USDT/USD parity).
+    """
+    total_notional = Decimal("0")
+    for state in user_states_by_dex.values():
+        if not isinstance(state, dict):
+            return None
+        summary = state.get("crossMarginSummary")
+        if not isinstance(summary, dict):
+            return None
+        try:
+            notional = Decimal(str(summary.get("totalNtlPos", "0")))
+        except (TypeError, ValueError, InvalidOperation):
+            return None
+        if not notional.is_finite():
+            return None
+        total_notional += notional
+
+    spot_totals: dict[int, Decimal] = {}
+    for balance in spot_state.get("balances", []):
+        if not isinstance(balance, dict):
+            continue
+        token = balance.get("token")
+        if token is None:
+            coin = str(balance.get("coin") or "")
+            if coin.startswith("+") and coin[1:].isdigit():
+                token = coin[1:]
+        try:
+            if token is None:
+                continue
+            token_id = int(token)
+            total = Decimal(str(balance.get("total", "0")))
+        except (TypeError, ValueError, InvalidOperation):
+            return None
+        if not total.is_finite():
+            return None
+        spot_totals[token_id] = total
+
+    if not collateral_tokens:
+        return None
+    total_collateral = sum(
+        (spot_totals.get(token, Decimal("0")) for token in collateral_tokens),
+        Decimal("0"),
+    )
+    if total_collateral <= 0:
+        return Decimal("0") if total_notional == 0 else None
+    return max(Decimal("0"), total_notional) / total_collateral
+
+
+def p2_dynamic_gap_multiplier(
+    position_value: Decimal,
+    unified_leverage: Decimal,
+) -> Decimal:
+    """Return ln(position value) × max(1, ln(account leverage)) for P2 adds."""
+    position_value = Decimal(position_value)
+    unified_leverage = Decimal(unified_leverage)
+    if not position_value.is_finite() or position_value <= Decimal("10"):
+        return Decimal("1")
+    if not unified_leverage.is_finite() or unified_leverage < 0:
+        raise ValueError("unified account leverage must be finite and non-negative")
+    position_factor = Decimal(str(math.log(float(position_value))))
+    account_factor = Decimal("1")
+    if unified_leverage > Decimal("1"):
+        account_factor = max(
+            Decimal("1"), Decimal(str(math.log(float(unified_leverage))))
+        )
+    return position_factor * account_factor
+
+
+def unified_account_leverage(info: Info, account: str) -> Optional[Decimal]:
+    """Fetch the account-wide leverage using every perp DEX collateral token."""
+    dex_names = all_dex_names(info)
+    user_states: dict[str, dict[str, Any]] = {}
+    collateral_tokens: set[int] = set()
+    for dex in dex_names:
+        state = info.user_state(account, dex=dex)
+        if not isinstance(state, dict):
+            return None
+        user_states[dex] = state
+        meta = info.meta(dex=dex)
+        try:
+            collateral_tokens.add(int(meta.get("collateralToken", 0)))
+        except (AttributeError, TypeError, ValueError):
+            return None
+    spot_state = info.spot_user_state(account)
+    if not isinstance(spot_state, dict):
+        return None
+    return unified_account_leverage_from_snapshots(
+        spot_state, user_states, collateral_tokens
+    )
+
+
 def unified_account_metrics(
     info: Info,
     account: str,
@@ -560,14 +660,23 @@ def unified_account_metrics(
 
     maintenance_by_token: dict[int, Decimal] = {}
     notional_by_token: dict[int, Decimal] = {}
+    collateral_tokens: set[int] = set()
+    user_states_by_dex: dict[str, dict[str, Any]] = {}
     for dex in all_dex_names(info):
         state = info.user_state(account, dex=dex)
         log_event(f"user_state:{dex or 'default'}", state)
+        if not isinstance(state, dict):
+            continue
+        user_states_by_dex[dex] = state
+        try:
+            collateral_token = int(info.meta(dex=dex).get("collateralToken", 0))
+        except (AttributeError, TypeError, ValueError):
+            continue
+        collateral_tokens.add(collateral_token)
         maintenance = Decimal(str(state.get("crossMaintenanceMarginUsed", "0")))
         notional = Decimal(str(state.get("crossMarginSummary", {}).get("totalNtlPos", "0")))
         if maintenance == 0 and notional == 0:
             continue
-        collateral_token = int(info.meta(dex=dex).get("collateralToken", 0))
         maintenance_by_token[collateral_token] = maintenance_by_token.get(collateral_token, Decimal("0")) + maintenance
         notional_by_token[collateral_token] = notional_by_token.get(collateral_token, Decimal("0")) + notional
 
@@ -586,15 +695,9 @@ def unified_account_metrics(
     else:
         unified_ratio = max(ratios)
 
-    active_tokens = {token for token, notional in notional_by_token.items() if notional > 0}
-    total_notional = sum((notional_by_token[token] for token in active_tokens), Decimal("0"))
-    total_collateral = sum((spot_totals.get(token, Decimal("0")) for token in active_tokens), Decimal("0"))
-    if total_notional == 0:
-        unified_leverage = Decimal("0")
-    elif total_collateral > 0:
-        unified_leverage = total_notional / total_collateral
-    else:
-        unified_leverage = None
+    unified_leverage = unified_account_leverage_from_snapshots(
+        spot_state, user_states_by_dex, collateral_tokens
+    )
 
     metrics = {
         "maintenance_by_token": maintenance_by_token,
@@ -2631,6 +2734,14 @@ def query_console_view(args: argparse.Namespace) -> None:
     grid_entries_by_oid: dict[int, dict[str, Any]] = {}
     saved_gap_by_coin: dict[str, Decimal] = {}
     resolved_asset_by_coin: dict[str, tuple[str, dict[str, Any]]] = {}
+    try:
+        account_leverage = unified_account_leverage(info, account)
+    except Exception as exc:
+        account_leverage = None
+        log_event(
+            "console_p2_unified_leverage_error",
+            {"type": type(exc).__name__, "message": str(exc)},
+        )
     for row in batch_rows:
         if not isinstance(row, dict):
             continue
@@ -2716,7 +2827,13 @@ def query_console_view(args: argparse.Namespace) -> None:
         base_gap = base_gap_rate_for_coin(coin, dex, mid)
         dynamic_add_gap = base_gap
         if base_gap is not None and position_value_abs is not None and position_value_abs > Decimal("10"):
-            dynamic_add_gap = base_gap * Decimal(str(math.log(float(position_value_abs))))
+            dynamic_add_gap = (
+                base_gap
+                * p2_dynamic_gap_multiplier(
+                    position_value_abs,
+                    account_leverage if account_leverage is not None else Decimal("1"),
+                )
+            )
 
         base_gap_price = mid * base_gap if mid is not None and base_gap is not None else None
         dynamic_add_gap_price = (
