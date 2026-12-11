@@ -558,6 +558,18 @@ systemctl status simple-hyper-sync.timer
 journalctl -u simple-hyper-sync.service -n 80 --no-pager
 ```
 
+### Telegram read-only bot
+
+The optional `simple-hyper-telegram.service` returns console modules through Telegram commands. Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_CHAT_IDS` to `/opt/simple-hyper/simple-hyper.env`. Start the service once, send `/id` to the bot, add the returned numeric chat ID to the allowlist, then restart the service. Multiple IDs can be comma-separated. The bot only calls the local read-only console API.
+
+Available commands are `/p0`, `/p0history`, `/p1`, `/p2`, `/p3`, `/p4`, `/p4births`, `/p5`, and `/pnl`. `/help` lists them.
+
+```bash
+sudo systemctl enable --now simple-hyper-telegram.service
+sudo systemctl restart simple-hyper-telegram.service
+journalctl -u simple-hyper-telegram.service -n 50 --no-pager
+```
+
 ## 输出和日志
 
 前台输出只显示账户指标和订单核心字段。数字统一使用千分位并保留 2 位小数。
