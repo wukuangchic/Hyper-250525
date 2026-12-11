@@ -17,13 +17,16 @@ import time
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+from simple_hyper.order_specs import coin_dex
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -1573,7 +1576,7 @@ INDEX_HTML = r"""<!doctype html>
     .pnl-panel, .pnl-panel th, .pnl-panel td { text-align:center; }
     .pnl-filter { display:flex; flex-wrap:wrap; justify-content:center; align-items:end; gap:8px 12px; }
     .pnl-filter label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
-    .pnl-filter input { min-height:42px; max-width:100%; padding:7px; border:1px solid var(--line); border-radius:7px; font:inherit; text-align:center; }
+    .pnl-filter input, .pnl-filter select { min-height:42px; max-width:100%; padding:7px; border:1px solid var(--line); border-radius:7px; font:inherit; text-align:center; }
     .pnl-filter input::-webkit-date-and-time-value { text-align:center; }
     .side-badge { display:inline-block; min-width:72px; margin-right:8px; padding:3px 7px; border-radius:5px; font-size:11px; font-weight:700; text-align:center; }
     .side-badge.long { background:#e4f4e9; }
@@ -1596,10 +1599,11 @@ INDEX_HTML = r"""<!doctype html>
         <form id="pnl-filter" class="pnl-filter">
           <label>开始日期（UTC+8）<input id="pnl-start" type="date" required></label>
           <label>结束日期（UTC+8）<input id="pnl-end" type="date" required></label>
+          <label>估值价<select id="pnl-valuation"><option value="mid" selected>最新中间价</option><option value="last_fill">期间最后成交价</option></select></label>
           <button type="submit">查询</button>
           <button id="pnl-default" type="button">最近 7 天</button>
         </form>
-        <p class="metric-label">自定义查询包含起止日期的全天。按本地成交台账汇总，以期间最后一笔成交价估值。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。</p>
+        <p class="metric-label">自定义查询包含起止日期的全天。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。最新中间价取自刷新时的行情。</p>
         <div id="trade-pnl" class="empty" aria-live="polite">正在读取…</div>
       </section>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
@@ -1714,7 +1718,7 @@ INDEX_HTML = r"""<!doctype html>
         const response = await fetch("/api/trade-pnl", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(pnlRange),
+          body: JSON.stringify({ ...pnlRange, valuation: $("pnl-valuation").value }),
           cache: "no-store",
           signal: request.signal,
         });
@@ -1749,13 +1753,15 @@ INDEX_HTML = r"""<!doctype html>
       meta.className = "metric-label";
       meta.textContent = `台账成交范围：${pnlLocalDisplay(data.first_ms)} ~ ${pnlLocalDisplay(data.last_ms)} · ${data.fill_count.toLocaleString("en-US")} 笔 · 合计盈亏 ${formatTradeNumber(data.total_pnl)}`;
       if (data.skipped) meta.textContent += ` · 已跳过 ${data.skipped} 笔无法识别的成交`;
-      const columns = [["index", "序号"], ["coin", "币种"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净仓位"], ["fees", "手续费"], ["last_px", "最新成交价"], ["pnl", "合集 PnL"], ["days", "统计天数"]];
+      if (data.unpriced_coins.length) meta.textContent += ` · 缺少中间价：${data.unpriced_coins.join("、")}`;
+      const priceLabel = data.valuation === "mid" ? "最新中间价" : "期间最后成交价";
+      const columns = [["index", "序号"], ["coin", "币种"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净仓位"], ["fees", "手续费"], ["valuation_px", priceLabel], ["pnl", "合集 PnL"], ["days", "统计天数"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
         cell.textContent = key === "coin" || key === "index" ? item[key] : formatTradeNumber(item[key]);
-        if (key === "net_size" || key === "last_px") cell.title = item[key];
-        if (key === "pnl" && Number(item.pnl) !== 0) {
+        if ((key === "net_size" || key === "valuation_px") && item[key] != null) cell.title = item[key];
+        if (key === "pnl" && item.pnl != null && Number(item.pnl) !== 0) {
           cell.className = Number(item.pnl) > 0 ? "p5-buy" : "p5-sell";
         }
       }));
@@ -1966,6 +1972,7 @@ INDEX_HTML = r"""<!doctype html>
       pnlRange = {};
       refreshTradePnl();
     });
+    $("pnl-valuation").addEventListener("change", refreshTradePnl);
     $("refresh").addEventListener("click", () => {
       refreshTradePnl();
       refresh();
@@ -2444,11 +2451,6 @@ class TradePnlTotals:
     net_size: Decimal = Decimal("0")
     fees: Decimal = Decimal("0")
 
-    @property
-    def pnl(self) -> Decimal:
-        return self.net_size * self.last_px + self.cash_flow - self.fees
-
-
 def trade_pnl_window(payload: dict[str, Any], now_ms: int) -> tuple[int, int]:
     if "start" not in payload and "end" not in payload:
         return now_ms - 7 * 86_400_000, now_ms
@@ -2469,7 +2471,35 @@ def trade_pnl_window(payload: dict[str, Any], now_ms: int) -> tuple[int, int]:
     return start_ms, end_ms
 
 
-def load_trade_pnl(start_ms: int, end_ms: int) -> dict[str, Any]:
+def load_trade_mids(coins: set[str]) -> dict[str, Decimal]:
+    coins_by_dex: dict[str, list[str]] = {}
+    for coin in coins:
+        coins_by_dex.setdefault(coin_dex(coin), []).append(coin)
+    mids = {}
+    for dex, dex_coins in coins_by_dex.items():
+        request = Request(
+            "https://api.hyperliquid.xyz/info",
+            data=json.dumps({"type": "allMids", "dex": dex}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=4) as response:
+                quotes = json.load(response)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(quotes, dict):
+            continue
+        for coin in dex_coins:
+            try:
+                mid = Decimal(str(quotes.get(coin)))
+            except InvalidOperation:
+                continue
+            if mid.is_finite() and mid > 0:
+                mids[coin] = mid
+    return mids
+
+
+def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> dict[str, Any]:
     db_path = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
     totals: dict[str, TradePnlTotals] = {}
     fill_count = skipped = 0
@@ -2506,8 +2536,22 @@ def load_trade_pnl(start_ms: int, end_ms: int) -> dict[str, Any]:
     except (sqlite3.Error, ArithmeticError):
         return {"error": "暂时无法读取成交台账。"}
 
-    rows = [
-        {
+    mids = load_trade_mids(set(totals)) if valuation == "mid" else {}
+    rows = []
+    unpriced_coins = []
+    total_pnl = Decimal("0")
+    ordered = sorted(totals.items(), key=lambda pair: (pair[1].turnover, pair[0]))
+    for index, (coin, item) in enumerate(ordered, 1):
+        price = mids.get(coin) if valuation == "mid" else item.last_px
+        pnl = item.cash_flow - item.fees
+        if price is not None:
+            pnl += item.net_size * price
+        elif item.net_size != 0:
+            unpriced_coins.append(coin)
+            pnl = None
+        if pnl is not None:
+            total_pnl += pnl
+        rows.append({
             "index": index,
             "coin": coin,
             "turnover": format(item.turnover, "f"),
@@ -2515,21 +2559,19 @@ def load_trade_pnl(start_ms: int, end_ms: int) -> dict[str, Any]:
             "net_size": format(item.net_size.normalize(), "f"),
             "fees": format(item.fees, "f"),
             "last_px": format(item.last_px, "f"),
-            "pnl": format(item.pnl, "f"),
+            "valuation_px": format(price, "f") if price is not None else None,
+            "pnl": format(pnl, "f") if pnl is not None else None,
             "days": format(Decimal(item.last_ms - item.first_ms) / 86_400_000, ".2f"),
-        }
-        for index, (coin, item) in enumerate(
-            sorted(totals.items(), key=lambda pair: (pair[1].turnover, pair[0])),
-            1,
-        )
-    ]
+        })
     return {
         "rows": rows,
+        "valuation": valuation,
         "start_ms": start_ms,
         "end_ms": end_ms,
         "first_ms": min((item.first_ms for item in totals.values()), default=None),
         "last_ms": max((item.last_ms for item in totals.values()), default=None),
-        "total_pnl": format(sum((item.pnl for item in totals.values()), Decimal("0")), "f"),
+        "total_pnl": None if unpriced_coins else format(total_pnl, "f"),
+        "unpriced_coins": unpriced_coins,
         "fill_count": fill_count,
         "skipped": skipped,
     }
@@ -2622,8 +2664,12 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         try:
             if path == "/api/trade-pnl":
-                window = trade_pnl_window(parse_json_body(self), int(time.time() * 1000))
-                pnl = load_trade_pnl(*window)
+                payload = parse_json_body(self)
+                valuation = payload.get("valuation", "mid")
+                if valuation not in ("mid", "last_fill"):
+                    raise ValueError("请选择有效的估值价。")
+                window = trade_pnl_window(payload, int(time.time() * 1000))
+                pnl = load_trade_pnl(*window, valuation=valuation)
                 status = HTTPStatus.SERVICE_UNAVAILABLE if "error" in pnl else HTTPStatus.OK
                 self.send_json(pnl, status)
                 return
