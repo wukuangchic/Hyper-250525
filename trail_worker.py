@@ -15,7 +15,7 @@ import uuid
 from argparse import Namespace
 from contextlib import contextmanager
 from copy import deepcopy
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -10713,6 +10713,61 @@ def lifecycle_manual_p3_ingest_request(
     }
 
 
+def lifecycle_p9_exit_closed_p3_orders(
+    rows: list[dict[str, Any]], grid_indexes: list[int], cache: dict[str, Any]
+) -> int:
+    """Retire crossed, settled P3 entries using the current round's P8 mid."""
+    mids = cache.get("mids") or {}
+    exited = 0
+    for index in grid_indexes:
+        row = rows[index]
+        market = (str(row.get("network") or "mainnet"), str(row.get("dex") or ""))
+        raw_coin = batch_row_raw_coin(row)
+        resolved = (cache.get("perp_assets") or {}).get((*market, raw_coin))
+        coin = resolved[0] if resolved is not None else str(row.get("coin") or raw_coin)
+        try:
+            mid = decimal_or_none(mids.get(market, {}).get(coin))
+        except InvalidOperation:
+            continue
+        if mid is None or not mid.is_finite() or mid <= 0:
+            continue
+        for entry in row.get("levels") or []:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("status") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+                or entry.get("p3_queue_seq") is None
+                or entry.get("oid") is not None
+                or entry.get("grid_leg") not in (0, "0")
+            ):
+                continue
+            try:
+                price = decimal_or_none(entry.get("price", entry.get("limit_px")))
+            except InvalidOperation:
+                continue
+            if price is None or not price.is_finite() or price <= 0:
+                continue
+            side = entry.get("side")
+            if not ((side == "buy" and price > mid) or (side == "sell" and price < mid)):
+                continue
+            if lifecycle_chain_net_size(entry, cache) != 0:
+                continue
+            profit = lifecycle_chain_profit_for_exit(entry, cache, current_mid=mid)
+            if profit is None or not profit.is_finite() or profit < 0:
+                continue
+            entry["status"] = "discarded"
+            entry["discarded_at"] = int(cache["run_started_at"])
+            audit_grid_action(
+                "grid_p9_p3_chain_natural_exit",
+                network=market[0], coin=coin, grid_id=row.get("id"),
+                economic_chain_id=entry.get("economic_chain_id"),
+                p3_queue_seq=entry["p3_queue_seq"], side=side, size=entry.get("size"),
+                price=decimal_to_plain(price), mid=decimal_to_plain(mid),
+                grid_leg=0, net_filled_size="0", chain_profit=decimal_to_plain(profit),
+            )
+            exited += 1
+    return exited
+
+
 def lifecycle_ingest_manual_p3_inbox(
     rows: list[dict[str, Any]], cache: dict[str, Any]
 ) -> tuple[bool, set[str], dict[str, str], dict[str, str], list[dict[str, Any]]]:
@@ -10922,15 +10977,23 @@ def run_once(*, discover_positions: bool = False) -> None:
         # Recompute state before each following phase. P2 now owns P5's
         # anomaly scan, so keep the P4 midpoint snapshot only for P4 itself.
         cache_names = ["books", "user_states", "spot_user_states", "fills"]
-        if phase != GRID_LIFECYCLE_PHASE_P4:
+        if phase not in {GRID_LIFECYCLE_PHASE_P4, GRID_LIFECYCLE_PHASE_P8}:
             cache_names.append("mids")
         for cache_name in cache_names:
             grid_cache.pop(cache_name, None)
         # Keep our own open-order delta so a just-submitted child is not lost
         # before the exchange view catches up.
 
-    # P9 runs after P8: account-wide discovery only records orphan resting
-    # orders. Newly adopted orders enter the normal lifecycle next round.
+    # Refresh accounting lazily so exits include fills and P5 transfers from this run.
+    grid_cache["grid_action_phase"] = "p9"
+    grid_cache.pop("lifecycle_economic_chain_accounting", None)
+    grid_cache.pop("lifecycle_economic_chain_fill_oids", None)
+    p9_exited = lifecycle_p9_exit_closed_p3_orders(rows, active_grid_indexes, grid_cache)
+    if p9_exited:
+        changed = True
+        print(f"trail_worker: p9 p3_natural_exits={p9_exited}")
+
+    # Newly adopted orders enter the normal lifecycle next round.
     if discover_positions:
         p9_created_rows, p9_adopted = discover_untracked_open_order_grids(rows, discovery_clients)
         if p9_created_rows:
@@ -10944,7 +11007,6 @@ def run_once(*, discover_positions: bool = False) -> None:
     # Terminal requests are only materialized after every normal lifecycle
     # phase. P3 will see them on the next worker round, with no shared-state
     # write competing with a running worker.
-    grid_cache["grid_action_phase"] = "p9"
     grid_cache["api_stat_context"] = "manual_p3_inbox"
     inbox_changed, inbox_applied, inbox_rejected, inbox_retries, inbox_details = (
         lifecycle_ingest_manual_p3_inbox(rows, grid_cache)

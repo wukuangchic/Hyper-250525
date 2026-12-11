@@ -111,16 +111,26 @@ class P9OrphanOrderAdoptionTests(unittest.TestCase):
 
         def maintain(_row: dict, cache: dict) -> tuple[dict, bool]:
             phases.append(cache["grid_action_phase"])
+            if phases[-1] == "p8":
+                cache["mids"] = {("mainnet", "xyz"): {"xyz:NEW": "10"}}
+                cache["lifecycle_economic_chain_accounting"] = {"stale": {}}
             return _row, False
 
         def adopt(_rows: list[dict], _contexts: dict) -> tuple[list[dict], int]:
-            phases.append("p9")
+            phases.append("adopt")
             return [], 0
+
+        def exit_closed(_rows: list[dict], _indexes: list[int], cache: dict) -> int:
+            phases.append(cache["grid_action_phase"])
+            self.assertEqual(cache["mids"][("mainnet", "xyz")]["xyz:NEW"], "10")
+            self.assertNotIn("lifecycle_economic_chain_accounting", cache)
+            return 0
 
         with (
             patch("trail_worker.load_server_batch", return_value=[row]),
             patch("trail_worker.discover_position_grids", return_value=[]),
             patch("trail_worker.maintain_grid", side_effect=maintain),
+            patch("trail_worker.lifecycle_p9_exit_closed_p3_orders", side_effect=exit_closed),
             patch("trail_worker.discover_untracked_open_order_grids", side_effect=adopt),
             patch("trail_worker.lifecycle_p3_market_delisted", return_value=False),
             patch("trail_worker.lifecycle_p3_pending_pool", return_value=[]),
@@ -129,7 +139,68 @@ class P9OrphanOrderAdoptionTests(unittest.TestCase):
         ):
             trail_worker.run_once(discover_positions=True)
 
-        self.assertEqual(phases[-2:], ["p8", "p9"])
+        self.assertEqual(phases[-3:], ["p8", "p9", "adopt"])
+
+    def test_p9_retires_only_crossed_flat_nonnegative_queue_entries(self) -> None:
+        row = self.existing_grid("xyz:NEW", "xyz")
+        entries = []
+        accounting = {}
+
+        def add(side, price, *, net="0", pnl="1", **fields):
+            seq = len(entries)
+            entry = {
+                "status": "chain_debt", "grid_leg": 0, "side": side, "price": price,
+                "economic_chain_id": f"chain-{seq}", "p3_queue_seq": seq, **fields,
+            }
+            entries.append(entry)
+            if pnl is not None:
+                accounting[entry["economic_chain_id"]] = {
+                    "net_size": net, "cash_flow": pnl, "fees": "0.25",
+                    "debt_transfer_net": "0.25",
+                }
+            return entry
+
+        buy = add("buy", "11", pnl="0")
+        sell = add("sell", "9", status="margin")
+        add("buy", "10")
+        add("sell", "10")
+        add("buy", "9")
+        add("sell", "11")
+        add("sell", "9", grid_leg=1)
+        add("sell", "9", net="0.0001")
+        add("sell", "9", pnl="-1")
+        add("sell", "9", pnl=None)
+        add("sell", "9", source_oid=123)
+        add("sell", "9", status="active", oid=456)
+        add("sell", "9", oid=789)
+        add("sell", "NaN")
+        other_market = {**row, "network": "testnet", "levels": [dict(buy)]}
+        row["levels"] = entries
+        kept = [dict(entry) for entry in entries[2:]]
+        cache = {
+            "run_started_at": 100,
+            "mids": {("mainnet", "xyz"): {"xyz:NEW": "10"}},
+            "lifecycle_economic_chain_accounting": accounting,
+        }
+        with patch("trail_worker.audit_grid_action") as audit:
+            self.assertEqual(
+                trail_worker.lifecycle_p9_exit_closed_p3_orders([row, other_market], [0, 1], cache),
+                2,
+            )
+            self.assertEqual(
+                trail_worker.lifecycle_p9_exit_closed_p3_orders([row, other_market], [0, 1], cache),
+                0,
+            )
+
+        self.assertEqual(entries[2:], kept)
+        self.assertEqual(other_market["levels"][0]["status"], "chain_debt")
+        self.assertEqual([buy["status"], sell["status"]], ["discarded", "discarded"])
+        self.assertEqual([buy["p3_queue_seq"], sell["p3_queue_seq"]], [0, 1])
+        self.assertEqual(
+            [call.kwargs["chain_profit"] for call in audit.call_args_list], ["0", "1"]
+        )
+        queued = trail_worker.lifecycle_p3_pending_pool([row], [0])
+        self.assertTrue(all(entry is not buy and entry is not sell for _, entry in queued))
 
 
 if __name__ == "__main__":
