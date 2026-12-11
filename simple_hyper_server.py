@@ -1592,12 +1592,12 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel">
         <h2>盈亏统计</h2>
         <form id="pnl-filter" class="pnl-filter">
-          <label>开始时间（UTC+8）<input id="pnl-start" type="datetime-local" step="1" required></label>
-          <label>结束时间（UTC+8）<input id="pnl-end" type="datetime-local" step="1" required></label>
+          <label>开始日期（UTC+8）<input id="pnl-start" type="date" required></label>
+          <label>结束日期（UTC+8）<input id="pnl-end" type="date" required></label>
           <button type="submit">查询</button>
           <button id="pnl-default" type="button">最近 7 天</button>
         </form>
-        <p class="metric-label">按本地成交台账汇总，以期间最后一笔成交价估值。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。</p>
+        <p class="metric-label">自定义查询包含起止日期的全天。按本地成交台账汇总，以期间最后一笔成交价估值。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。</p>
         <div id="trade-pnl" class="empty" aria-live="polite">正在读取…</div>
       </section>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
@@ -1720,8 +1720,8 @@ INDEX_HTML = r"""<!doctype html>
         if (request.signal.aborted) return;
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
         if (!pnlRange.start) {
-          $("pnl-start").value = pnlLocalInput(data.start_ms);
-          $("pnl-end").value = pnlLocalInput(data.end_ms);
+          $("pnl-start").value = pnlLocalInput(data.start_ms).slice(0, 10);
+          $("pnl-end").value = pnlLocalInput(data.end_ms).slice(0, 10);
         }
         renderTradePnl(data);
       } catch (error) {
@@ -1954,7 +1954,10 @@ INDEX_HTML = r"""<!doctype html>
     }
     $("pnl-filter").addEventListener("submit", (event) => {
       event.preventDefault();
-      pnlRange = { start: $("pnl-start").value, end: $("pnl-end").value };
+      pnlRange = {
+        start: `${$("pnl-start").value}T00:00:00`,
+        end: `${$("pnl-end").value}T23:59:59`,
+      };
       refreshTradePnl();
     });
     $("pnl-default").addEventListener("click", () => {
