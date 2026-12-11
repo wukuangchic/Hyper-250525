@@ -1603,7 +1603,7 @@ INDEX_HTML = r"""<!doctype html>
           <button type="submit">查询</button>
           <button id="pnl-default" type="button">最近 7 天</button>
         </form>
-        <p class="metric-label">自定义查询包含起止日期的全天。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。最新中间价取自刷新时的行情。</p>
+        <p class="metric-label">自定义查询包含起止日期的全天。各币种以首笔成交前的仓位和首笔成交价作为期初估值。盈亏扣除成交手续费，未计资金费。最新中间价取自刷新时的行情。</p>
         <div id="trade-pnl" class="empty" aria-live="polite">正在读取…</div>
       </section>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
@@ -1753,14 +1753,15 @@ INDEX_HTML = r"""<!doctype html>
       meta.className = "metric-label";
       meta.textContent = `台账成交范围：${pnlLocalDisplay(data.first_ms)} ~ ${pnlLocalDisplay(data.last_ms)} · ${data.fill_count.toLocaleString("en-US")} 笔 · 合计盈亏 ${formatTradeNumber(data.total_pnl)}`;
       if (data.skipped) meta.textContent += ` · 已跳过 ${data.skipped} 笔无法识别的成交`;
+      if (data.unknown_opening_coins.length) meta.textContent += ` · 缺少期初仓位：${data.unknown_opening_coins.join("、")}`;
       if (data.unpriced_coins.length) meta.textContent += ` · 缺少中间价：${data.unpriced_coins.join("、")}`;
       const priceLabel = data.valuation === "mid" ? "最新中间价" : "期间最后成交价";
-      const columns = [["index", "序号"], ["coin", "币种"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净仓位"], ["fees", "手续费"], ["valuation_px", priceLabel], ["pnl", "合集 PnL"], ["days", "统计天数"]];
+      const columns = [["index", "序号"], ["coin", "币种"], ["opening_size", "期初仓位"], ["opening_px", "期初估值价"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净成交量"], ["fees", "手续费"], ["valuation_px", priceLabel], ["pnl", "合集 PnL"], ["days", "统计天数"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
         cell.textContent = key === "coin" || key === "index" ? item[key] : formatTradeNumber(item[key]);
-        if ((key === "net_size" || key === "valuation_px") && item[key] != null) cell.title = item[key];
+        if (["opening_size", "opening_px", "net_size", "valuation_px"].includes(key) && item[key] != null) cell.title = item[key];
         if (key === "pnl" && item.pnl != null && Number(item.pnl) !== 0) {
           cell.className = Number(item.pnl) > 0 ? "p5-buy" : "p5-sell";
         }
@@ -2446,10 +2447,13 @@ class TradePnlTotals:
     first_ms: int
     last_ms: int
     last_px: Decimal
+    opening_px: Decimal
+    opening_size: Decimal | None
     turnover: Decimal = Decimal("0")
     cash_flow: Decimal = Decimal("0")
     net_size: Decimal = Decimal("0")
     fees: Decimal = Decimal("0")
+
 
 def trade_pnl_window(payload: dict[str, Any], now_ms: int) -> tuple[int, int]:
     if "start" not in payload and "end" not in payload:
@@ -2505,16 +2509,18 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
     fill_count = skipped = 0
     try:
         with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)) as db:
+            # rowid preserves ingestion order for fills with the same exchange timestamp.
             fills = db.execute(
                 """
-                SELECT coin, time_ms, side, px, sz, fee
+                SELECT coin, time_ms, side, px, sz, fee,
+                       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.startPosition') END
                 FROM fills
                 WHERE time_ms BETWEEN ? AND ?
-                ORDER BY time_ms, fill_key
+                ORDER BY time_ms, rowid
                 """,
                 (start_ms, end_ms),
             )
-            for coin, time_ms, side, px, sz, fee in fills:
+            for coin, time_ms, side, px, sz, fee, start_position in fills:
                 if not coin or side not in {"A", "B"}:
                     skipped += 1
                     continue
@@ -2524,7 +2530,13 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
                     continue
                 item = totals.get(coin)
                 if item is None:
-                    item = totals[coin] = TradePnlTotals(time_ms, time_ms, price)
+                    try:
+                        opening_size = Decimal(str(start_position))
+                    except InvalidOperation:
+                        opening_size = None
+                    if opening_size is not None and not opening_size.is_finite():
+                        opening_size = None
+                    item = totals[coin] = TradePnlTotals(time_ms, time_ms, price, price, opening_size)
                 signed_size = size if side == "B" else -size
                 item.turnover += price * size
                 item.cash_flow -= price * signed_size
@@ -2539,16 +2551,23 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
     mids = load_trade_mids(set(totals)) if valuation == "mid" else {}
     rows = []
     unpriced_coins = []
+    unknown_opening_coins = []
     total_pnl = Decimal("0")
     ordered = sorted(totals.items(), key=lambda pair: (pair[1].turnover, pair[0]))
     for index, (coin, item) in enumerate(ordered, 1):
         price = mids.get(coin) if valuation == "mid" else item.last_px
-        pnl = item.cash_flow - item.fees
-        if price is not None:
-            pnl += item.net_size * price
-        elif item.net_size != 0:
-            unpriced_coins.append(coin)
-            pnl = None
+        pnl = None
+        closing_size = None
+        if item.opening_size is None:
+            unknown_opening_coins.append(coin)
+        else:
+            closing_size = item.opening_size + item.net_size
+            if price is None and closing_size != 0:
+                unpriced_coins.append(coin)
+            else:
+                pnl = item.cash_flow - item.fees - item.opening_size * item.opening_px
+                if price is not None:
+                    pnl += closing_size * price
         if pnl is not None:
             total_pnl += pnl
         rows.append({
@@ -2557,6 +2576,9 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
             "turnover": format(item.turnover, "f"),
             "cash_flow": format(item.cash_flow, "f"),
             "net_size": format(item.net_size.normalize(), "f"),
+            "opening_size": format(item.opening_size.normalize(), "f") if item.opening_size is not None else None,
+            "opening_px": format(item.opening_px, "f"),
+            "closing_size": format(closing_size.normalize(), "f") if closing_size is not None else None,
             "fees": format(item.fees, "f"),
             "last_px": format(item.last_px, "f"),
             "valuation_px": format(price, "f") if price is not None else None,
@@ -2570,8 +2592,9 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
         "end_ms": end_ms,
         "first_ms": min((item.first_ms for item in totals.values()), default=None),
         "last_ms": max((item.last_ms for item in totals.values()), default=None),
-        "total_pnl": None if unpriced_coins else format(total_pnl, "f"),
+        "total_pnl": None if unpriced_coins or unknown_opening_coins else format(total_pnl, "f"),
         "unpriced_coins": unpriced_coins,
+        "unknown_opening_coins": unknown_opening_coins,
         "fill_count": fill_count,
         "skipped": skipped,
     }
