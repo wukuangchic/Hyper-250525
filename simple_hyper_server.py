@@ -1570,9 +1570,11 @@ INDEX_HTML = r"""<!doctype html>
     .p1-metrics { display:flex; flex-wrap:wrap; gap:28px; }
     .metric-block { display:flex; flex-direction:column; gap:4px; }
     .metric-label { color:var(--muted); font-size:12px; }
-    .pnl-filter { display:flex; flex-wrap:wrap; align-items:end; gap:8px 12px; }
+    .pnl-panel, .pnl-panel th, .pnl-panel td { text-align:center; }
+    .pnl-filter { display:flex; flex-wrap:wrap; justify-content:center; align-items:end; gap:8px 12px; }
     .pnl-filter label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
-    .pnl-filter input { min-height:42px; max-width:100%; padding:7px; border:1px solid var(--line); border-radius:7px; font:inherit; }
+    .pnl-filter input { min-height:42px; max-width:100%; padding:7px; border:1px solid var(--line); border-radius:7px; font:inherit; text-align:center; }
+    .pnl-filter input::-webkit-date-and-time-value { text-align:center; }
     .side-badge { display:inline-block; min-width:72px; margin-right:8px; padding:3px 7px; border-radius:5px; font-size:11px; font-weight:700; text-align:center; }
     .side-badge.long { background:#e4f4e9; }
     .side-badge.short { background:#fae8e6; }
@@ -1589,7 +1591,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
     </header>
     <div class="panels">
-      <section class="panel">
+      <section class="panel pnl-panel">
         <h2>盈亏统计</h2>
         <form id="pnl-filter" class="pnl-filter">
           <label>开始日期（UTC+8）<input id="pnl-start" type="date" required></label>
