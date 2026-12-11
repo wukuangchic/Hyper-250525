@@ -99,6 +99,39 @@ class P8OrderCapTests(unittest.TestCase):
         self.assertEqual((0, False), (count, changed))
         self.exchange.bulk_cancel.assert_not_called()
 
+    def test_isolated_cap_uses_leverage_times_withdrawable(self):
+        self.ctx.update({
+            "asset": {"szDecimals": 3, "maxLeverage": 5},
+            "position_leverage_mode": "isolated",
+            "position_leverage": Decimal("5"),
+            "withdrawable": Decimal("3"),
+            "open_orders": [
+                {"coin": "BTC", "side": "B", "limitPx": "10", "sz": "1", "oid": 301, "reduceOnly": False},
+                {"coin": "BTC", "side": "B", "limitPx": "8", "sz": "1", "oid": 302, "reduceOnly": False},
+            ],
+        })
+
+        with patch("trail_worker.audit_grid_action"):
+            count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
+
+        self.assertEqual((1, True), (count, changed))
+        self.exchange.bulk_cancel.assert_called_once_with([{"coin": "BTC", "oid": 302}])
+
+    def test_p8_preserves_last_order_even_when_it_exceeds_cap(self):
+        self.ctx.update({
+            "asset": {"szDecimals": 3, "onlyIsolated": True, "maxLeverage": 2},
+            "withdrawable": Decimal("20"),
+            "open_orders": [
+                {"coin": "BTC", "side": "B", "limitPx": "20", "sz": "1", "oid": 301, "reduceOnly": False},
+            ],
+        })
+
+        with patch("trail_worker.audit_grid_action"):
+            count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
+
+        self.assertEqual((0, False), (count, changed))
+        self.exchange.bulk_cancel.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

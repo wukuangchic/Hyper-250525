@@ -7708,6 +7708,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P2,
         GRID_LIFECYCLE_PHASE_P3,
         GRID_LIFECYCLE_PHASE_P4,
+        GRID_LIFECYCLE_PHASE_P8,
     }
     needs_withdrawable = phase != GRID_LIFECYCLE_PHASE_P4
     needs_open_orders = phase in {
@@ -7790,6 +7791,11 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
     position_leverage = decimal_or_none(
         (position.get("leverage") or {}).get("value")
     ) if isinstance(position, dict) else None
+    position_leverage_mode = (
+        str((position.get("leverage") or {}).get("type") or "").strip().lower()
+        if isinstance(position, dict)
+        else ""
+    )
     max_leverage = decimal_or_none(asset.get("maxLeverage"))
     lifecycle_leverage = (
         position_leverage
@@ -7825,6 +7831,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         "position_size": position_size,
         "position_value": position_value,
         "position_leverage": position_leverage,
+        "position_leverage_mode": position_leverage_mode,
         "liquidation_px": liquidation_px,
         "withdrawable": withdrawable,
         "open_orders": open_orders,
@@ -8166,12 +8173,28 @@ def lifecycle_cancel_p7_candidate(
 def lifecycle_enforce_p8_order_cap(
     row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
 ) -> tuple[int, bool]:
-    """Trim at most one farthest non-reduce-only order per side above the account cap."""
+    """Trim one farthest non-reduce-only order per side, preserving its last order."""
     current_mid = decimal_or_none(ctx.get("current_mid")) or Decimal("0")
     withdrawable = decimal_or_none(ctx.get("withdrawable"))
     if current_mid <= 0 or withdrawable is None:
         return 0, False
-    side_cap = max(Decimal("100"), withdrawable * Decimal("100"))
+    leverage = decimal_or_none(ctx.get("position_leverage"))
+    margin_mode = str(ctx.get("position_leverage_mode") or "").lower()
+    isolated = margin_mode == "isolated" or asset_requires_isolated_margin(
+        ctx.get("asset") if isinstance(ctx.get("asset"), dict) else {}
+    )
+    if isolated:
+        if leverage is None or leverage <= 0:
+            leverage = decimal_or_none((ctx.get("asset") or {}).get("maxLeverage"))
+        if leverage is None or leverage <= 0:
+            audit_grid_action(
+                "grid_p8_order_cap_leverage_unavailable", coin=ctx["coin"],
+                grid_id=row.get("id"), margin_mode="isolated",
+            )
+            return 0, False
+        side_cap = max(leverage, withdrawable * leverage)
+    else:
+        side_cap = max(Decimal("100"), withdrawable * Decimal("100"))
 
     levels = row.setdefault("levels", [])
     attempted_sides = cache.setdefault("lifecycle_p8_attempted_sides", set())
@@ -8207,7 +8230,7 @@ def lifecycle_enforce_p8_order_cap(
             side_notional += price * size
             candidates.append((abs(price - current_mid), oid, order))
 
-        if side_notional <= side_cap or not candidates:
+        if side_notional <= side_cap or len(candidates) <= 1:
             continue
         # Claim before the API call so duplicate rows cannot exceed the
         # one-cancel-per-coin-and-side quota in this worker round.
@@ -8221,14 +8244,16 @@ def lifecycle_enforce_p8_order_cap(
             audit_grid_action(
                 "grid_p8_order_cap_cancel_error", coin=coin, grid_id=row.get("id"),
                 side=side, oid=oid, side_notional=decimal_to_plain(side_notional),
-                withdrawable=decimal_to_plain(withdrawable),
+                withdrawable=decimal_to_plain(withdrawable), margin_mode=("isolated" if isolated else "cross"),
+                leverage=decimal_to_plain(leverage) if isolated else None,
                 cap=decimal_to_plain(side_cap), error=str(exc),
             )
             continue
         audit_grid_action(
             "grid_p8_order_cap_cancel", coin=coin, grid_id=row.get("id"),
             side=side, oid=oid, side_notional=decimal_to_plain(side_notional),
-            withdrawable=decimal_to_plain(withdrawable),
+            withdrawable=decimal_to_plain(withdrawable), margin_mode=("isolated" if isolated else "cross"),
+            leverage=decimal_to_plain(leverage) if isolated else None,
             cap=decimal_to_plain(side_cap), result=result,
         )
         if not isinstance(result, dict) or result.get("status") != "ok":
@@ -8286,7 +8311,7 @@ def lifecycle_enforce_p8_order_cap(
         entry["status"] = GRID_CHAIN_DEBT_STATUS
         entry["chain_debt_at"] = int(ctx["now"])
         entry["last_error"] = (
-            "P8 cancelled to enforce per-side max(100, withdrawable*100) notional cap; queued for P3"
+            f"P8 cancelled to enforce per-side {'max(leverage, withdrawable*leverage)' if isolated else 'max(100, withdrawable*100)'} notional cap; queued for P3"
         )
         entry.pop("submitted_at", None)
         entry.pop("p3_queue_seq", None)
@@ -8301,7 +8326,10 @@ def lifecycle_enforce_p8_order_cap(
             economic_chain_id=chain_id, side=side, cancelled_oid=oid,
             p3_queue_seq=entry.get("p3_queue_seq"),
             side_notional=decimal_to_plain(side_notional),
-            withdrawable=decimal_to_plain(withdrawable), cap=decimal_to_plain(side_cap),
+            withdrawable=decimal_to_plain(withdrawable),
+            margin_mode=("isolated" if isolated else "cross"),
+            leverage=decimal_to_plain(leverage) if isolated else None,
+            cap=decimal_to_plain(side_cap),
         )
         cancelled_count += 1
         changed = True
