@@ -16,6 +16,7 @@ import sys
 import time
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1569,6 +1570,9 @@ INDEX_HTML = r"""<!doctype html>
     .p1-metrics { display:flex; flex-wrap:wrap; gap:28px; }
     .metric-block { display:flex; flex-direction:column; gap:4px; }
     .metric-label { color:var(--muted); font-size:12px; }
+    .pnl-filter { display:flex; flex-wrap:wrap; align-items:end; gap:8px 12px; }
+    .pnl-filter label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+    .pnl-filter input { min-height:42px; max-width:100%; padding:7px; border:1px solid var(--line); border-radius:7px; font:inherit; }
     .side-badge { display:inline-block; min-width:72px; margin-right:8px; padding:3px 7px; border-radius:5px; font-size:11px; font-weight:700; text-align:center; }
     .side-badge.long { background:#e4f4e9; }
     .side-badge.short { background:#fae8e6; }
@@ -1585,7 +1589,17 @@ INDEX_HTML = r"""<!doctype html>
       <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
     </header>
     <div class="panels">
-      <section class="panel"><h2>盈亏统计 · 最近 7 天</h2><p class="metric-label">按本地成交台账汇总，以期间最后一笔成交价估值。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。</p><div id="trade-pnl" class="empty">正在读取…</div></section>
+      <section class="panel">
+        <h2>盈亏统计</h2>
+        <form id="pnl-filter" class="pnl-filter">
+          <label>开始时间（UTC+8）<input id="pnl-start" type="datetime-local" step="1" required></label>
+          <label>结束时间（UTC+8）<input id="pnl-end" type="datetime-local" step="1" required></label>
+          <button type="submit">查询</button>
+          <button id="pnl-default" type="button">最近 7 天</button>
+        </form>
+        <p class="metric-label">按本地成交台账汇总，以期间最后一笔成交价估值。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。</p>
+        <div id="trade-pnl" class="empty" aria-live="polite">正在读取…</div>
+      </section>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
@@ -1609,7 +1623,6 @@ INDEX_HTML = r"""<!doctype html>
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
-        renderTradePnl(data.trade_pnl || {});
         renderPositions(data.positions || []);
         renderP0Triggers(data.p0_triggers || []);
         renderP1(data.withdrawable, data.raw_deficit);
@@ -1621,7 +1634,7 @@ INDEX_HTML = r"""<!doctype html>
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["trade-pnl", "positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
+        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1684,6 +1697,43 @@ INDEX_HTML = r"""<!doctype html>
       table.appendChild(body);
       return table;
     }
+    const pnlLocalInput = (ms) => new Date(ms + 8 * 3_600_000).toISOString().slice(0, 19);
+    const pnlLocalDisplay = (ms) => pnlLocalInput(ms).replace("T", " ");
+    let pnlRange = {};
+    let pnlRequest;
+    async function refreshTradePnl() {
+      pnlRequest?.abort();
+      const request = new AbortController();
+      pnlRequest = request;
+      const mount = $("trade-pnl");
+      mount.classList.add("empty");
+      mount.textContent = "正在读取…";
+      try {
+        const response = await fetch("/api/trade-pnl", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(pnlRange),
+          cache: "no-store",
+          signal: request.signal,
+        });
+        const data = await response.json();
+        if (request.signal.aborted) return;
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        if (!pnlRange.start) {
+          $("pnl-start").value = pnlLocalInput(data.start_ms);
+          $("pnl-end").value = pnlLocalInput(data.end_ms);
+        }
+        renderTradePnl(data);
+      } catch (error) {
+        if (!request.signal.aborted) mount.textContent = error.message;
+      }
+    }
+    function formatTradeNumber(value) {
+      const rounded = formatMoney(value);
+      if (rounded === "-0.00") return "0.00";
+      const [whole, fraction] = rounded.split(".");
+      return fraction == null ? rounded : `${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${fraction}`;
+    }
     function renderTradePnl(data) {
       const mount = $("trade-pnl");
       const rows = data.rows || [];
@@ -1695,14 +1745,14 @@ INDEX_HTML = r"""<!doctype html>
       }
       const meta = document.createElement("p");
       meta.className = "metric-label";
-      const localTime = (ms) => new Date(ms).toLocaleString("zh-CN", {hour12: false});
-      meta.textContent = `台账成交范围：${localTime(data.first_ms)} ~ ${localTime(data.last_ms)} · ${data.fill_count} 笔 · 合计盈亏 ${formatMoney(data.total_pnl)}`;
+      meta.textContent = `台账成交范围：${pnlLocalDisplay(data.first_ms)} ~ ${pnlLocalDisplay(data.last_ms)} · ${data.fill_count.toLocaleString("en-US")} 笔 · 合计盈亏 ${formatTradeNumber(data.total_pnl)}`;
       if (data.skipped) meta.textContent += ` · 已跳过 ${data.skipped} 笔无法识别的成交`;
       const columns = [["index", "序号"], ["coin", "币种"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净仓位"], ["fees", "手续费"], ["last_px", "最新成交价"], ["pnl", "合集 PnL"], ["days", "统计天数"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
-        cell.textContent = displayCellValue(key, item[key]);
+        cell.textContent = key === "coin" || key === "index" ? item[key] : formatTradeNumber(item[key]);
+        if (key === "net_size" || key === "last_px") cell.title = item[key];
         if (key === "pnl" && Number(item.pnl) !== 0) {
           cell.className = Number(item.pnl) > 0 ? "p5-buy" : "p5-sell";
         }
@@ -1902,7 +1952,20 @@ INDEX_HTML = r"""<!doctype html>
       }));
       mount.appendChild(wrap);
     }
-    $("refresh").addEventListener("click", refresh);
+    $("pnl-filter").addEventListener("submit", (event) => {
+      event.preventDefault();
+      pnlRange = { start: $("pnl-start").value, end: $("pnl-end").value };
+      refreshTradePnl();
+    });
+    $("pnl-default").addEventListener("click", () => {
+      pnlRange = {};
+      refreshTradePnl();
+    });
+    $("refresh").addEventListener("click", () => {
+      refreshTradePnl();
+      refresh();
+    });
+    refreshTradePnl();
     refresh();
   </script>
 </body>
@@ -2381,9 +2444,28 @@ class TradePnlTotals:
         return self.net_size * self.last_px + self.cash_flow - self.fees
 
 
-def load_trade_pnl(now_ms: int) -> dict[str, Any]:
+def trade_pnl_window(payload: dict[str, Any], now_ms: int) -> tuple[int, int]:
+    if "start" not in payload and "end" not in payload:
+        return now_ms - 7 * 86_400_000, now_ms
+
+    def parse_local(value: Any) -> int:
+        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?", value):
+            raise ValueError("请输入有效的开始和结束时间（UTC+8）。")
+        try:
+            local = datetime.fromisoformat(value).replace(tzinfo=timezone(timedelta(hours=8)))
+        except ValueError as exc:
+            raise ValueError("请输入有效的开始和结束时间（UTC+8）。") from exc
+        return int(local.timestamp()) * 1000
+
+    start_ms = parse_local(payload.get("start"))
+    end_ms = parse_local(payload.get("end")) + 999
+    if end_ms < start_ms:
+        raise ValueError("结束时间不能早于开始时间。")
+    return start_ms, end_ms
+
+
+def load_trade_pnl(start_ms: int, end_ms: int) -> dict[str, Any]:
     db_path = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
-    start_ms = now_ms - 7 * 86_400_000
     totals: dict[str, TradePnlTotals] = {}
     fill_count = skipped = 0
     try:
@@ -2395,7 +2477,7 @@ def load_trade_pnl(now_ms: int) -> dict[str, Any]:
                 WHERE time_ms BETWEEN ? AND ?
                 ORDER BY time_ms, fill_key
                 """,
-                (start_ms, now_ms),
+                (start_ms, end_ms),
             )
             for coin, time_ms, side, px, sz, fee in fills:
                 if not coin or side not in {"A", "B"}:
@@ -2438,6 +2520,8 @@ def load_trade_pnl(now_ms: int) -> dict[str, Any]:
     ]
     return {
         "rows": rows,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
         "first_ms": min((item.first_ms for item in totals.values()), default=None),
         "last_ms": max((item.last_ms for item in totals.values()), default=None),
         "total_pnl": format(sum((item.pnl for item in totals.values()), Decimal("0")), "f"),
@@ -2532,6 +2616,12 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
+            if path == "/api/trade-pnl":
+                window = trade_pnl_window(parse_json_body(self), int(time.time() * 1000))
+                pnl = load_trade_pnl(*window)
+                status = HTTPStatus.SERVICE_UNAVAILABLE if "error" in pnl else HTTPStatus.OK
+                self.send_json(pnl, status)
+                return
             if path != "/api/view":
                 self.send_json({"ok": False, "error": "not found"}, HTTPStatus.NOT_FOUND)
                 return
@@ -2552,7 +2642,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "ok": True,
-                    "trade_pnl": load_trade_pnl(int(time.time() * 1000)),
+                    "trade_pnl": load_trade_pnl(*trade_pnl_window({}, int(time.time() * 1000))),
                     "positions": view_data.get("positions", []),
                     "p0_triggers": view_data.get("p0_triggers", []),
                     "withdrawable": view_data.get("withdrawable"),
