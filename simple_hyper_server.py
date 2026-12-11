@@ -1603,7 +1603,7 @@ INDEX_HTML = r"""<!doctype html>
           <button type="submit">查询</button>
           <button id="pnl-default" type="button">最近 7 天</button>
         </form>
-        <p class="metric-label">自定义查询包含起止日期的全天。各币种以首笔成交前的仓位和首笔成交价作为期初估值。盈亏扣除成交手续费，未计资金费。最新中间价取自刷新时的行情。</p>
+        <p class="metric-label">自定义查询包含起止日期的全天。交易 PnL 只计算区间内成交。合集 PnL 以各币种首笔成交前的仓位和首笔成交价作为期初估值。盈亏扣除成交手续费，未计资金费。最新中间价取自刷新时的行情。</p>
         <div id="trade-pnl" class="empty" aria-live="polite">正在读取…</div>
       </section>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
@@ -1756,14 +1756,14 @@ INDEX_HTML = r"""<!doctype html>
       if (data.unknown_opening_coins.length) meta.textContent += ` · 缺少期初仓位：${data.unknown_opening_coins.join("、")}`;
       if (data.unpriced_coins.length) meta.textContent += ` · 缺少中间价：${data.unpriced_coins.join("、")}`;
       const priceLabel = data.valuation === "mid" ? "最新中间价" : "期间最后成交价";
-      const columns = [["index", "序号"], ["coin", "币种"], ["opening_size", "期初仓位"], ["opening_px", "期初估值价"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净成交量"], ["fees", "手续费"], ["valuation_px", priceLabel], ["pnl", "合集 PnL"], ["days", "统计天数"]];
+      const columns = [["index", "序号"], ["coin", "币种"], ["opening_size", "期初仓位"], ["opening_px", "期初估值价"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净成交量"], ["fees", "手续费"], ["valuation_px", priceLabel], ["trade_pnl", "交易 PnL"], ["pnl", "合集 PnL"], ["days", "统计天数"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
         cell.textContent = key === "coin" || key === "index" ? item[key] : formatTradeNumber(item[key]);
         if (["opening_size", "opening_px", "net_size", "valuation_px"].includes(key) && item[key] != null) cell.title = item[key];
-        if (key === "pnl" && item.pnl != null && Number(item.pnl) !== 0) {
-          cell.className = Number(item.pnl) > 0 ? "p5-buy" : "p5-sell";
+        if ((key === "trade_pnl" || key === "pnl") && item[key] != null && Number(item[key]) !== 0) {
+          cell.className = Number(item[key]) > 0 ? "p5-buy" : "p5-sell";
         }
       }));
       mount.append(meta, wrap);
@@ -2556,6 +2556,12 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
     ordered = sorted(totals.items(), key=lambda pair: (pair[1].turnover, pair[0]))
     for index, (coin, item) in enumerate(ordered, 1):
         price = mids.get(coin) if valuation == "mid" else item.last_px
+        cash_after_fees = item.cash_flow - item.fees
+        trade_pnl = None
+        if price is not None or item.net_size == 0:
+            trade_pnl = cash_after_fees
+            if price is not None:
+                trade_pnl += item.net_size * price
         pnl = None
         closing_size = None
         if item.opening_size is None:
@@ -2565,7 +2571,7 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
             if price is None and closing_size != 0:
                 unpriced_coins.append(coin)
             else:
-                pnl = item.cash_flow - item.fees - item.opening_size * item.opening_px
+                pnl = cash_after_fees - item.opening_size * item.opening_px
                 if price is not None:
                     pnl += closing_size * price
         if pnl is not None:
@@ -2582,6 +2588,7 @@ def load_trade_pnl(start_ms: int, end_ms: int, valuation: str = "last_fill") -> 
             "fees": format(item.fees, "f"),
             "last_px": format(item.last_px, "f"),
             "valuation_px": format(price, "f") if price is not None else None,
+            "trade_pnl": format(trade_pnl, "f") if trade_pnl is not None else None,
             "pnl": format(pnl, "f") if pnl is not None else None,
             "days": format(Decimal(item.last_ms - item.first_ms) / 86_400_000, ".2f"),
         })

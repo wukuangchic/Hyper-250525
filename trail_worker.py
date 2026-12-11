@@ -10713,6 +10713,39 @@ def lifecycle_manual_p3_ingest_request(
     }
 
 
+def lifecycle_p9_confirm_unsubmitted_seed(entry: dict[str, Any], cache: dict[str, Any]) -> bool:
+    """Require positive birth evidence and no order, fill, or transfer history."""
+    if entry.get("birth_source") != "manual_p3_seed" or not entry.get("manual_p3_request_id"):
+        return False
+    if lifecycle_iteration(entry) != 0 or any(entry.get(key) is not None for key in (
+        "oid", "source_oid", "submitted_at", "last_submit_status", "fill", "audit_phase",
+    )):
+        return False
+    chain = str(entry.get("economic_chain_id") or "")
+    if not chain or not isinstance(cache.get("lifecycle_economic_chain_accounting"), dict):
+        return False
+    if chain in cache["lifecycle_economic_chain_accounting"]:
+        return False
+    if "p9_seed_history" not in cache:
+        try:
+            with sqlite3.connect(f"file:{ECONOMIC_LEDGER_DB_PATH}?mode=ro", uri=True) as db:
+                history = [json.loads(row[0]) for row in db.execute("SELECT payload_json FROM actions")]
+            with ACTION_AUDIT_LOG_PATH.open() as handle:
+                history.extend(json.loads(line) for line in handle if line.strip())
+            births = set()
+            touched = set()
+            for record in history:
+                if record.get("action") == "grid_manual_p3_inbox_imported":
+                    births.update((record.get("request_id"), cid) for cid in record.get("economic_chain_ids", []))
+                elif record.get("economic_chain_id"):
+                    touched.add(record["economic_chain_id"])
+            cache["p9_seed_history"] = (births, touched)
+        except (OSError, ValueError, sqlite3.Error):
+            cache["p9_seed_history"] = (set(), set())
+    births, touched = cache["p9_seed_history"]
+    return (entry["manual_p3_request_id"], chain) in births and chain not in touched
+
+
 def lifecycle_p9_exit_closed_p3_orders(
     rows: list[dict[str, Any]], grid_indexes: list[int], cache: dict[str, Any]
 ) -> int:
@@ -10749,9 +10782,11 @@ def lifecycle_p9_exit_closed_p3_orders(
             side = entry.get("side")
             if not ((side == "buy" and price > mid) or (side == "sell" and price < mid)):
                 continue
-            if lifecycle_chain_net_size(entry, cache) != 0:
+            net_size = lifecycle_chain_net_size(entry, cache)
+            fresh_seed = net_size is None and lifecycle_p9_confirm_unsubmitted_seed(entry, cache)
+            if net_size != 0 and not fresh_seed:
                 continue
-            profit = lifecycle_chain_profit_for_exit(entry, cache, current_mid=mid)
+            profit = Decimal("0") if fresh_seed else lifecycle_chain_profit_for_exit(entry, cache, current_mid=mid)
             if profit is None or not profit.is_finite() or profit < 0:
                 continue
             entry["status"] = "discarded"
