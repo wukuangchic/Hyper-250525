@@ -108,6 +108,7 @@ GRID_LIMIT_CHASE_MIN_NOTIONAL_MULTIPLIER = Decimal("1.10")
 GRID_P4_ZERO_TARGET_MIN_NOTIONAL = Decimal("10")
 GRID_P4_ACTIVE_ORDER_GAP_MULTIPLE = Decimal("10")
 GRID_P4_BIRTH_PANIC_RATIO_LIMIT = Decimal("10")
+GRID_P4_BIRTH_COOLDOWN_SECONDS = 24 * 60 * 60
 GRID_PENDING_CANCEL_STATUS = "pending_cancel"
 GRID_PENDING_CANCEL_MIN_RATE_PERCENT = Decimal("1")
 GRID_PENDING_CANCEL_SPECIAL_RATE = Decimal("0.20")
@@ -1992,6 +1993,24 @@ def lifecycle_p4_nearest_reduction_debt(
     return min(candidates, key=lambda candidate: candidate[:3])[3]
 
 
+def lifecycle_p4_last_birth_at(row: dict[str, Any]) -> int:
+    """Return the persisted P4 birth time, deriving it for pre-cooldown rows."""
+    timestamps: list[int] = []
+    values = [row.get("p4_last_birth_at")]
+    for entry in row.get("levels") or []:
+        if not isinstance(entry, dict) or entry.get("birth_source") != "p4_zero_target":
+            continue
+        values.extend((entry.get("p4_birth_at"), entry.get("created_at")))
+    for value in values:
+        try:
+            timestamp = int(value)
+        except (TypeError, ValueError):
+            continue
+        if timestamp > 0:
+            timestamps.append(timestamp)
+    return max(timestamps, default=0)
+
+
 def lifecycle_zero_target_available_size(
     ctx: dict[str, Any], position_size: Decimal, gap_rate: Decimal
 ) -> Decimal:
@@ -2101,6 +2120,31 @@ def lifecycle_p4_zero_target_reduce(
     )
     selection_scope = "within_10_gap" if debt is not None else ""
     panic_ratio = None
+    last_birth_at = lifecycle_p4_last_birth_at(row)
+    cooldown_remaining = max(
+        0,
+        last_birth_at + GRID_P4_BIRTH_COOLDOWN_SECONDS - int(ctx["now"]),
+    ) if last_birth_at else 0
+    if debt is None and cooldown_remaining > 0:
+        debt = lifecycle_p4_nearest_reduction_debt(
+            row, position_size, available_size, current_mid
+        )
+        if debt is not None:
+            selection_scope = "birth_cooldown_fallback"
+        else:
+            blocked_status = "birth_cooldown"
+            if row.get("p4_zero_target_status") != blocked_status:
+                row["p4_zero_target_status"] = blocked_status
+                changed = True
+            audit_grid_action(
+                "grid_p4_birth_suppressed_cooldown",
+                coin=ctx["coin"], grid_id=row.get("id"),
+                last_birth_at=last_birth_at,
+                cooldown_remaining_seconds=cooldown_remaining,
+                projected_position_value=decimal_to_plain(projected_value),
+                fallback_candidate_found=False,
+            )
+            return "birth_cooldown", changed
     if debt is None:
         panic_ratio = grid_panic_ratio(
             row, position_size, current_mid, decimal_or_none(ctx.get("liquidation_px"))
@@ -2130,7 +2174,9 @@ def lifecycle_p4_zero_target_reduce(
         old_seq = debt.get("p3_queue_seq")
         new_seq = lifecycle_p4_p3_max_seq(cache, row) + 1
         debt["p3_queue_seq"] = new_seq
-        if selection_scope == "nearest_p3_fallback":
+        if selection_scope == "birth_cooldown_fallback":
+            queue_reason = "P4 新建单冷却期内，将距中间价最近的减仓债务提到队首"
+        elif selection_scope == "nearest_p3_fallback":
             queue_reason = "P4 出生门槛未满足，将距中间价最近的减仓债务提到队首"
         else:
             queue_reason = "P4 将 10×基础 Gap 内的零目标减仓债务提到队首"
@@ -2209,11 +2255,13 @@ def lifecycle_p4_zero_target_reduce(
         row, ctx["coin"], ctx["asset"], is_buy, price, True,
         size=size, gap=gap_rate, preserve_size=True,
     )
+    p4_birth_at = int(ctx["now"])
     order.update({
         "grid_leg": 1,
         "status": GRID_CHAIN_DEBT_STATUS,
-        "chain_debt_at": int(ctx["now"]),
-        "created_at": int(ctx["now"]),
+        "chain_debt_at": p4_birth_at,
+        "created_at": p4_birth_at,
+        "p4_birth_at": p4_birth_at,
         "birth_source": "p4_zero_target",
         "preserve_fill_size": True,
         "zero_target_reduce_only": True,
@@ -2226,6 +2274,7 @@ def lifecycle_p4_zero_target_reduce(
     cache["lifecycle_p3_next_seq"] = seq + 1
     economic_chain_id(row, order)
     row.setdefault("levels", []).append(order)
+    row["p4_last_birth_at"] = p4_birth_at
     row["p4_zero_target_status"] = "reduction_enqueued"
     audit_grid_action(
         "grid_p4_zero_target_reduction_enqueued",
