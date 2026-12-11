@@ -9,10 +9,14 @@ import os
 import re
 import shlex
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import time
+from contextlib import closing
+from dataclasses import dataclass
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1581,6 +1585,7 @@ INDEX_HTML = r"""<!doctype html>
       <div class="toolbar"><span id="status">待刷新</span><button id="refresh" type="button">刷新</button></div>
     </header>
     <div class="panels">
+      <section class="panel"><h2>盈亏统计 · 最近 7 天</h2><p class="metric-label">按本地成交台账汇总，以期间最后一笔成交价估值。净仓位为期间净成交量，不含期初仓位，盈亏不含资金费。</p><div id="trade-pnl" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
@@ -1604,6 +1609,7 @@ INDEX_HTML = r"""<!doctype html>
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
+        renderTradePnl(data.trade_pnl || {});
         renderPositions(data.positions || []);
         renderP0Triggers(data.p0_triggers || []);
         renderP1(data.withdrawable, data.raw_deficit);
@@ -1615,7 +1621,7 @@ INDEX_HTML = r"""<!doctype html>
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
+        for (const id of ["trade-pnl", "positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1639,6 +1645,7 @@ INDEX_HTML = r"""<!doctype html>
       "pnl", "withdrawable", "value", "position_value", "chainPnl",
       "cumulative_cash_flow", "cumulative_fees", "debt_transfer_net",
       "active_add_value", "active_reduce_value", "net_value", "debt_transfer",
+      "turnover", "cash_flow", "fees",
     ]);
     function formatMoney(value) {
       const text = String(value ?? "-").trim();
@@ -1676,6 +1683,31 @@ INDEX_HTML = r"""<!doctype html>
       }
       table.appendChild(body);
       return table;
+    }
+    function renderTradePnl(data) {
+      const mount = $("trade-pnl");
+      const rows = data.rows || [];
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = data.error || "期间暂无可统计的成交。";
+        return;
+      }
+      const meta = document.createElement("p");
+      meta.className = "metric-label";
+      const localTime = (ms) => new Date(ms).toLocaleString("zh-CN", {hour12: false});
+      meta.textContent = `台账成交范围：${localTime(data.first_ms)} ~ ${localTime(data.last_ms)} · ${data.fill_count} 笔 · 合计盈亏 ${formatMoney(data.total_pnl)}`;
+      if (data.skipped) meta.textContent += ` · 已跳过 ${data.skipped} 笔无法识别的成交`;
+      const columns = [["index", "序号"], ["coin", "币种"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净仓位"], ["fees", "手续费"], ["last_px", "最新成交价"], ["pnl", "合集 PnL"], ["days", "统计天数"]];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
+        cell.textContent = displayCellValue(key, item[key]);
+        if (key === "pnl" && Number(item.pnl) !== 0) {
+          cell.className = Number(item.pnl) > 0 ? "p5-buy" : "p5-sell";
+        }
+      }));
+      mount.append(meta, wrap);
     }
     function renderPositions(rows) {
       const mount = $("positions");
@@ -2334,6 +2366,86 @@ def run_grid_query(payload: dict[str, Any], account_address: str, secret_key: st
     return run_hl_order([coin, "grid", "--query"], account_address, secret_key)
 
 
+@dataclass
+class TradePnlTotals:
+    first_ms: int
+    last_ms: int
+    last_px: Decimal
+    turnover: Decimal = Decimal("0")
+    cash_flow: Decimal = Decimal("0")
+    net_size: Decimal = Decimal("0")
+    fees: Decimal = Decimal("0")
+
+    @property
+    def pnl(self) -> Decimal:
+        return self.net_size * self.last_px + self.cash_flow - self.fees
+
+
+def load_trade_pnl(now_ms: int) -> dict[str, Any]:
+    db_path = RUNTIME_DIR / "grid-economic-ledger.sqlite3"
+    start_ms = now_ms - 7 * 86_400_000
+    totals: dict[str, TradePnlTotals] = {}
+    fill_count = skipped = 0
+    try:
+        with closing(sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)) as db:
+            fills = db.execute(
+                """
+                SELECT coin, time_ms, side, px, sz, fee
+                FROM fills
+                WHERE time_ms BETWEEN ? AND ?
+                ORDER BY time_ms, fill_key
+                """,
+                (start_ms, now_ms),
+            )
+            for coin, time_ms, side, px, sz, fee in fills:
+                if not coin or side not in {"A", "B"}:
+                    skipped += 1
+                    continue
+                price, size, fees = map(Decimal, (px, sz, fee))
+                if not all(value.is_finite() for value in (price, size, fees)) or price <= 0 or size <= 0:
+                    skipped += 1
+                    continue
+                item = totals.get(coin)
+                if item is None:
+                    item = totals[coin] = TradePnlTotals(time_ms, time_ms, price)
+                signed_size = size if side == "B" else -size
+                item.turnover += price * size
+                item.cash_flow -= price * signed_size
+                item.net_size += signed_size
+                item.fees += fees
+                item.last_ms = time_ms
+                item.last_px = price
+                fill_count += 1
+    except (sqlite3.Error, ArithmeticError):
+        return {"error": "暂时无法读取成交台账。"}
+
+    rows = [
+        {
+            "index": index,
+            "coin": coin,
+            "turnover": format(item.turnover, "f"),
+            "cash_flow": format(item.cash_flow, "f"),
+            "net_size": format(item.net_size.normalize(), "f"),
+            "fees": format(item.fees, "f"),
+            "last_px": format(item.last_px, "f"),
+            "pnl": format(item.pnl, "f"),
+            "days": format(Decimal(item.last_ms - item.first_ms) / 86_400_000, ".2f"),
+        }
+        for index, (coin, item) in enumerate(
+            sorted(totals.items(), key=lambda pair: (pair[1].turnover, pair[0])),
+            1,
+        )
+    ]
+    return {
+        "rows": rows,
+        "first_ms": min((item.first_ms for item in totals.values()), default=None),
+        "last_ms": max((item.last_ms for item in totals.values()), default=None),
+        "total_pnl": format(sum((item.pnl for item in totals.values()), Decimal("0")), "f"),
+        "fill_count": fill_count,
+        "skipped": skipped,
+    }
+
+
 class SimpleHyperHandler(BaseHTTPRequestHandler):
     server_version = "SimpleHyper/2.0"
 
@@ -2440,6 +2552,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
             self.send_json(
                 {
                     "ok": True,
+                    "trade_pnl": load_trade_pnl(int(time.time() * 1000)),
                     "positions": view_data.get("positions", []),
                     "p0_triggers": view_data.get("p0_triggers", []),
                     "withdrawable": view_data.get("withdrawable"),
