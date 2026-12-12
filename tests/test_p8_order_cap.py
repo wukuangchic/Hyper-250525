@@ -191,6 +191,29 @@ class P8OrderCapTests(unittest.TestCase):
 
         self.assertTrue(deferred)
 
+    def test_p3_budget_check_projects_isolated_margin_reserved_by_candidate(self):
+        self.ctx.update({
+            "asset": {"szDecimals": 3, "maxLeverage": 10},
+            "position_leverage_mode": "isolated",
+            "position_leverage": Decimal("10"),
+            "withdrawable": Decimal("3"),
+            "open_orders": [
+                {"coin": "BTC", "side": "B", "limitPx": "18", "sz": "1", "oid": 401, "reduceOnly": False},
+            ],
+        })
+        candidate = {
+            "side": "buy",
+            "plan": {"is_buy": True, "limit_px": Decimal("10"), "size": Decimal("1")},
+        }
+
+        # Current cap is $30, but this $10 order reserves $1 of isolated
+        # margin, reducing the cap P8 will see to $20.
+        deferred = worker.lifecycle_p8_submission_would_exceed_cap(
+            self.row, candidate, self.ctx
+        )
+
+        self.assertTrue(deferred)
+
 
 if __name__ == "__main__":
     unittest.main()

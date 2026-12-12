@@ -7663,6 +7663,22 @@ def lifecycle_submit_order(
         order["last_submit_status"] = submit_status
         if state == "active":
             record_submitted_open_grid_order(open_orders, coin, order, oid, now)
+            if (
+                cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3
+                and not bool(order.get("reduce_only"))
+            ):
+                # P3 restores several orders against one account-wide budget.
+                # Refresh the withdrawable snapshot after each accepted
+                # risk-increasing order so later checks see its reserved margin.
+                network = str(row.get("network") or "mainnet")
+                account = str(row.get("account") or "")
+                cache.setdefault("spot_user_states", {}).pop((network, account), None)
+                client_key = (
+                    network, float(row.get("timeout") or 20), str(row.get("dex") or "")
+                )
+                info_client = (cache.get("clients") or {}).get(client_key)
+                if info_client:
+                    clear_info_cache(info_client[0])
         elif state == "filled":
             order["filled_at"] = now
             order["replacement_pending"] = True
@@ -8217,9 +8233,8 @@ def lifecycle_p8_submission_would_exceed_cap(
     row: dict[str, Any], order: dict[str, Any], ctx: dict[str, Any]
 ) -> bool:
     """Prevent P3 from restoring an order that P8 would immediately cancel."""
-    side_cap = lifecycle_p8_side_cap(row, ctx)
     plan = order.get("plan")
-    if side_cap is None or not isinstance(plan, dict):
+    if not isinstance(plan, dict):
         return False
     price = decimal_or_none(plan.get("limit_px"))
     size = decimal_or_none(plan.get("size"))
@@ -8228,6 +8243,30 @@ def lifecycle_p8_submission_would_exceed_cap(
     is_buy = bool(plan.get("is_buy"))
     side = "buy" if is_buy else "sell"
     coin = str(ctx.get("coin") or "")
+    projected_ctx = dict(ctx)
+    withdrawable = decimal_or_none(ctx.get("withdrawable"))
+    leverage = decimal_or_none(ctx.get("position_leverage"))
+    isolated = (
+        str(ctx.get("position_leverage_mode") or "").lower() == "isolated"
+        or asset_requires_isolated_margin(
+            ctx.get("asset") if isinstance(ctx.get("asset"), dict) else {}
+        )
+    )
+    proposed_notional = price * size
+    candidate_margin = Decimal("0")
+    if isolated and withdrawable is not None:
+        if leverage is None or leverage <= 0:
+            leverage = decimal_or_none((ctx.get("asset") or {}).get("maxLeverage"))
+        if leverage is not None and leverage > 0:
+            # P8 evaluates the reduced withdrawable after this order reserves
+            # isolated margin, so compare against that projected cap.
+            candidate_margin = proposed_notional / leverage
+            projected_ctx["withdrawable"] = max(
+                Decimal("0"), withdrawable - candidate_margin
+            )
+    side_cap = lifecycle_p8_side_cap(row, projected_ctx)
+    if side_cap is None:
+        return False
     current_notional = Decimal("0")
     existing_count = 0
     seen_oids: set[int] = set()
@@ -8274,15 +8313,17 @@ def lifecycle_p8_submission_would_exceed_cap(
         current_notional += open_price * open_size
         existing_count += 1
         seen_oids.add(oid)
-    projected_notional = current_notional + price * size
+    projected_notional = current_notional + proposed_notional
     # P8 intentionally preserves the last active order on a side.
     deferred = existing_count > 0 and projected_notional > side_cap
     audit_grid_action(
         "grid_p3_p8_budget_check", coin=coin, grid_id=row.get("id"), side=side,
         existing_orders=existing_count, side_notional=decimal_to_plain(current_notional),
-        proposed_notional=decimal_to_plain(price * size),
+        proposed_notional=decimal_to_plain(proposed_notional),
         projected_notional=decimal_to_plain(projected_notional), cap=decimal_to_plain(side_cap),
-        deferred=deferred,
+        deferred=deferred, withdrawable=decimal_to_plain(withdrawable),
+        projected_withdrawable=decimal_to_plain(projected_ctx.get("withdrawable")),
+        estimated_margin=decimal_to_plain(candidate_margin),
     )
     return deferred
 
