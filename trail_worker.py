@@ -131,6 +131,7 @@ GRID_P5_SEQ_RESTRUCTURE_COOLDOWN_SECONDS = 24 * 60 * 60
 GRID_P7_WITHDRAWABLE_THRESHOLD = Decimal("1")
 GRID_P3_P7_DEFERRED_STATUS = "p3_p7_deferred"
 GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT = "zero_target_capacity_deferred"
+GRID_P8_BUDGET_DEFERRED_RESULT = "p8_budget_deferred"
 GRID_P3_MAX_RESTORES_PER_RUN = 10
 GRID_MANUAL_P3_MAX_REQUESTS_PER_RUN = 10
 GRID_PANIC_RATIO_LEGACY_DEFAULT_THRESHOLDS = {
@@ -7416,6 +7417,27 @@ def lifecycle_submit_order(
         if (decimal_or_none(order.get("size")) or Decimal("0")) > available_size:
             return GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT
 
+    if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3 and not reduce_only:
+        p8_context = {
+            "coin": coin,
+            "asset": asset,
+            "position_leverage": row.get("lifecycle_leverage"),
+            "position_leverage_mode": row.get("lifecycle_leverage_mode"),
+            "withdrawable": row.get("account_usdc_withdrawable"),
+            "open_orders": open_orders,
+        }
+        if lifecycle_p8_submission_would_exceed_cap(row, order, p8_context):
+            order["p8_budget_deferred_at"] = now
+            order["last_error"] = "P8 单边非减仓挂单预算不足，保留在 P3 队列"
+            audit_grid_action(
+                "grid_p3_p8_budget_deferred", coin=coin, grid_id=row.get("id"),
+                economic_chain_id=economic_chain_id(row, order),
+                p3_queue_seq=order.get("p3_queue_seq"), side=order.get("side"),
+                price=decimal_to_plain(order.get("price", order.get("limit_px"))),
+                size=decimal_to_plain(order.get("size")),
+            )
+            return GRID_P8_BUDGET_DEFERRED_RESULT
+
     def retry_without_reduce_only(error_text: str) -> str | None:
         if not (
             allow_non_reduce_only_fallback
@@ -7708,7 +7730,6 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P2,
         GRID_LIFECYCLE_PHASE_P3,
         GRID_LIFECYCLE_PHASE_P4,
-        GRID_LIFECYCLE_PHASE_P8,
     }
     needs_withdrawable = phase != GRID_LIFECYCLE_PHASE_P4
     needs_open_orders = phase in {
@@ -7796,6 +7817,9 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         if isinstance(position, dict)
         else ""
     )
+    if not needs_position:
+        position_leverage = decimal_or_none(row.get("lifecycle_leverage"))
+        position_leverage_mode = str(row.get("lifecycle_leverage_mode") or "").strip().lower()
     max_leverage = decimal_or_none(asset.get("maxLeverage"))
     lifecycle_leverage = (
         position_leverage
@@ -7813,6 +7837,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
     row["lifecycle_leverage"] = (
         decimal_to_plain(lifecycle_leverage) if lifecycle_leverage is not None else None
     )
+    row["lifecycle_leverage_mode"] = position_leverage_mode or None
     row["raw_deficit"] = raw_action_limit_deficit(cache)
     return {
         "network": network,
@@ -8170,14 +8195,10 @@ def lifecycle_cancel_p7_candidate(
     return True
 
 
-def lifecycle_enforce_p8_order_cap(
-    row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
-) -> tuple[int, bool]:
-    """Trim one farthest non-reduce-only order per side, preserving its last order."""
-    current_mid = decimal_or_none(ctx.get("current_mid")) or Decimal("0")
+def lifecycle_p8_side_cap(row: dict[str, Any], ctx: dict[str, Any]) -> Decimal | None:
     withdrawable = decimal_or_none(ctx.get("withdrawable"))
-    if current_mid <= 0 or withdrawable is None:
-        return 0, False
+    if withdrawable is None:
+        return None
     leverage = decimal_or_none(ctx.get("position_leverage"))
     margin_mode = str(ctx.get("position_leverage_mode") or "").lower()
     isolated = margin_mode == "isolated" or asset_requires_isolated_margin(
@@ -8187,14 +8208,75 @@ def lifecycle_enforce_p8_order_cap(
         if leverage is None or leverage <= 0:
             leverage = decimal_or_none((ctx.get("asset") or {}).get("maxLeverage"))
         if leverage is None or leverage <= 0:
+            return None
+        return max(leverage, withdrawable * leverage)
+    return max(Decimal("100"), withdrawable * Decimal("100"))
+
+
+def lifecycle_p8_submission_would_exceed_cap(
+    row: dict[str, Any], order: dict[str, Any], ctx: dict[str, Any]
+) -> bool:
+    """Prevent P3 from restoring an order that P8 would immediately cancel."""
+    side_cap = lifecycle_p8_side_cap(row, ctx)
+    plan = order.get("plan")
+    if side_cap is None or not isinstance(plan, dict):
+        return False
+    price = decimal_or_none(plan.get("limit_px"))
+    size = decimal_or_none(plan.get("size"))
+    if price is None or size is None or price <= 0 or size <= 0:
+        return False
+    is_buy = bool(plan.get("is_buy"))
+    side = "buy" if is_buy else "sell"
+    coin = str(ctx.get("coin") or "")
+    current_notional = Decimal("0")
+    existing_count = 0
+    for open_order in ctx.get("open_orders") or []:
+        if not isinstance(open_order, dict):
+            continue
+        if not fill_matches_coin(str(open_order.get("coin") or ""), coin):
+            continue
+        if bool(open_order.get("reduceOnly")):
+            continue
+        open_side = str(open_order.get("side") or "").strip().lower()
+        if open_side not in ({"b", "buy"} if is_buy else {"a", "sell"}):
+            continue
+        open_price = decimal_or_none(open_order.get("limitPx", open_order.get("price")))
+        open_size = decimal_or_none(open_order.get("sz", open_order.get("size")))
+        if open_price is None or open_size is None or open_price <= 0 or open_size <= 0:
+            continue
+        current_notional += open_price * open_size
+        existing_count += 1
+    projected_notional = current_notional + price * size
+    # P8 intentionally preserves the last active order on a side.
+    return existing_count > 0 and projected_notional > side_cap
+
+
+def lifecycle_enforce_p8_order_cap(
+    row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
+) -> tuple[int, bool]:
+    """Trim one farthest non-reduce-only order per side, preserving its last order."""
+    current_mid = decimal_or_none(ctx.get("current_mid")) or Decimal("0")
+    if current_mid <= 0:
+        return 0, False
+    withdrawable = decimal_or_none(ctx.get("withdrawable"))
+    leverage = decimal_or_none(ctx.get("position_leverage"))
+    isolated = (
+        str(ctx.get("position_leverage_mode") or "").lower() == "isolated"
+        or asset_requires_isolated_margin(
+            ctx.get("asset") if isinstance(ctx.get("asset"), dict) else {}
+        )
+    )
+    side_cap = lifecycle_p8_side_cap(row, ctx)
+    if side_cap is None:
+        if (
+            str(ctx.get("position_leverage_mode") or "").lower() == "isolated"
+            or asset_requires_isolated_margin(ctx.get("asset") if isinstance(ctx.get("asset"), dict) else {})
+        ):
             audit_grid_action(
                 "grid_p8_order_cap_leverage_unavailable", coin=ctx["coin"],
                 grid_id=row.get("id"), margin_mode="isolated",
             )
-            return 0, False
-        side_cap = max(leverage, withdrawable * leverage)
-    else:
-        side_cap = max(Decimal("100"), withdrawable * Decimal("100"))
+        return 0, False
 
     levels = row.setdefault("levels", [])
     attempted_sides = cache.setdefault("lifecycle_p8_attempted_sides", set())
@@ -9926,6 +10008,13 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     )
                     counter = f"p3_{result}"
                     counters[counter] = int(counters.get(counter) or 0) + 1
+                elif result == GRID_P8_BUDGET_DEFERRED_RESULT:
+                    cache["lifecycle_p3_restore_attempts"] = max(
+                        0, int(cache.get("lifecycle_p3_restore_attempts") or 0) - 1
+                    )
+                    counters["p3_p8_budget_deferred"] = int(
+                        counters.get("p3_p8_budget_deferred") or 0
+                    ) + 1
                 elif result == GRID_P3_P7_DEFERRED_STATUS:
                     cache["lifecycle_p3_restore_attempts"] = max(
                         0,

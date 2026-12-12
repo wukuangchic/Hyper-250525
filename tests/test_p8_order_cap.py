@@ -132,6 +132,44 @@ class P8OrderCapTests(unittest.TestCase):
         self.assertEqual((0, False), (count, changed))
         self.exchange.bulk_cancel.assert_not_called()
 
+    def test_p3_budget_check_defers_second_order_that_would_exceed_cap(self):
+        self.ctx.update({
+            "asset": {"szDecimals": 3, "maxLeverage": 10},
+            "position_leverage_mode": "isolated",
+            "position_leverage": Decimal("10"),
+            "withdrawable": Decimal("2"),
+            "open_orders": [
+                {"coin": "BTC", "side": "B", "limitPx": "15", "sz": "1", "oid": 401, "reduceOnly": False},
+            ],
+        })
+        candidate = {
+            "side": "buy",
+            "plan": {"is_buy": True, "limit_px": Decimal("10"), "size": Decimal("1")},
+        }
+
+        deferred = worker.lifecycle_p8_submission_would_exceed_cap(
+            self.row, candidate, self.ctx
+        )
+
+        self.assertTrue(deferred)
+
+    def test_p3_budget_check_allows_the_last_order_exception(self):
+        self.ctx.update({
+            "asset": {"szDecimals": 3, "onlyIsolated": True, "maxLeverage": 2},
+            "withdrawable": Decimal("20"),
+            "open_orders": [],
+        })
+        candidate = {
+            "side": "buy",
+            "plan": {"is_buy": True, "limit_px": Decimal("20"), "size": Decimal("1")},
+        }
+
+        deferred = worker.lifecycle_p8_submission_would_exceed_cap(
+            self.row, candidate, self.ctx
+        )
+
+        self.assertFalse(deferred)
+
 
 if __name__ == "__main__":
     unittest.main()
