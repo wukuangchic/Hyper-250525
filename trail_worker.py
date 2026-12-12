@@ -5417,6 +5417,7 @@ def submit_grid_panic_reduce(
     row: dict[str, Any],
     cache: dict[str, Any] | None = None,
     cloid: Cloid | None = None,
+    audit_source: str = "panic",
 ) -> bool:
     plan = order.get("plan")
     if not isinstance(plan, dict):
@@ -5446,7 +5447,7 @@ def submit_grid_panic_reduce(
         on_wait=record_wait,
     )
     audit_grid_action(
-        "panic_reduce_submit",
+        "panic_reduce_submit" if audit_source == "panic" else "p0_chain_reduce_submit",
         coin=coin,
         side=order.get("side"),
         price=order.get("price"),
@@ -5458,11 +5459,14 @@ def submit_grid_panic_reduce(
             order.get("economic_chain_id")
             or (str(cloid) if cloid is not None else None)
         ),
-        birth_source="panic",
+        birth_source=audit_source,
         grid_id=row.get("id"),
         result=result,
     )
-    log_event("grid_panic_reduce_order", {"coin": coin, "side": order.get("side"), "result": result})
+    log_event(
+        "grid_panic_reduce_order" if audit_source == "panic" else "grid_p0_chain_reduce_order",
+        {"coin": coin, "side": order.get("side"), "result": result},
+    )
     if result.get("status") != "ok":
         row["panic_reduce_error"] = str(result)
         row["panic_reduce_error_at"] = now
@@ -9874,6 +9878,598 @@ def lifecycle_submit_limit_chase(row: dict[str, Any], ctx: dict[str, Any], cache
     return True
 
 
+def lifecycle_p0_reduce_candidate(
+    row: dict[str, Any], position_size: Decimal, current_mid: Decimal, open_oids: set[int]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Choose this coin's oldest queued reduction, then its farthest live reduction."""
+    reduce_side = reduce_side_for_position(position_size)
+    if reduce_side is None:
+        return None, None
+    levels = row.get("levels") or []
+    queued = []
+    for entry in levels:
+        if (
+            not isinstance(entry, dict)
+            or str(entry.get("status") or "") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+            or str(entry.get("side") or "") != reduce_side
+            or not grid_order_reduces_position(entry, position_size)
+        ):
+            continue
+        try:
+            seq = int(entry.get("p3_queue_seq"))
+        except (TypeError, ValueError):
+            continue
+        queued.append((seq, entry))
+    if queued:
+        return min(queued, key=lambda item: item[0])[1], "p3"
+
+    active = []
+    for entry in levels:
+        if (
+            not isinstance(entry, dict)
+            or str(entry.get("status") or "") != "active"
+            or str(entry.get("side") or "") != reduce_side
+            or not grid_order_reduces_position(entry, position_size)
+        ):
+            continue
+        try:
+            oid = int(entry.get("oid"))
+        except (TypeError, ValueError):
+            continue
+        if oid not in open_oids:
+            continue
+        price = decimal_or_none(entry.get("price", entry.get("limit_px")))
+        if price is None or price <= 0:
+            continue
+        active.append((abs(price - current_mid), entry))
+    if active:
+        return max(active, key=lambda item: item[0])[1], "active"
+    return None, None
+
+
+def lifecycle_build_p0_market_order(
+    ctx: dict[str, Any], entry: dict[str, Any], intent: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Build an IOC reduction using exactly the selected economic order's size."""
+    side = str(intent.get("side") or "")
+    is_buy = side == "buy"
+    size = decimal_or_none(intent.get("size"))
+    limit_px = decimal_or_none(intent.get("limit_px"))
+    if side not in {"buy", "sell"} or size is None or size <= 0 or limit_px is None or limit_px <= 0:
+        return None
+    notional = size * limit_px
+    return {
+        "side": side,
+        "is_buy": is_buy,
+        "size": decimal_to_plain(size),
+        "price": decimal_to_plain(limit_px),
+        "limit_px": decimal_to_plain(limit_px),
+        "reduce_only": True,
+        "economic_chain_id": economic_chain_id(ctx.get("row") or {}, entry),
+        "plan": {
+            "label": "grid-p0-existing-chain-reduce",
+            "coin": ctx["coin"],
+            "is_buy": is_buy,
+            "size": size,
+            "limit_px": limit_px,
+            "order_type": {"limit": {"tif": "Ioc"}},
+            "reduce_only": True,
+            "mode": "market",
+            "notional": notional,
+            "target_notional": notional,
+            "worst_notional": notional,
+            "reference_price": ctx["current_mid"],
+            "price_source": "mid with P0 slippage protection",
+        },
+    }
+
+
+def lifecycle_p0_fill_for_oid(ctx: dict[str, Any], oid: int) -> dict[str, Any] | None:
+    """Aggregate this run's fills for an OID into the price and size P2 needs."""
+    matches = []
+    cache = ctx.get("cache")
+    if isinstance(cache, dict):
+        for fills in (cache.get("fills") or {}).values():
+            if not isinstance(fills, list):
+                continue
+            matches.extend(
+                fill for fill in fills
+                if isinstance(fill, dict) and str(fill.get("oid") or "") == str(oid)
+            )
+    if not matches:
+        fill = (ctx.get("fills_by_oid") or {}).get(oid)
+        if isinstance(fill, dict):
+            matches = [fill]
+    if not matches:
+        return None
+    total_size = Decimal("0")
+    total_value = Decimal("0")
+    total_fee = Decimal("0")
+    fee_known = True
+    latest = max(matches, key=lambda item: int(item.get("time") or 0))
+    for fill in matches:
+        size = decimal_or_none(fill.get("sz"))
+        price = decimal_or_none(fill.get("px"))
+        if size is None or price is None or size <= 0 or price <= 0:
+            continue
+        total_size += size
+        total_value += size * price
+        fee = decimal_or_none(fill.get("fee"))
+        if fee is None:
+            fee_known = False
+        else:
+            total_fee += fee
+    if total_size <= 0 or total_value <= 0:
+        return None
+    result = {
+        "oid": oid,
+        "coin": latest.get("coin"),
+        "px": decimal_to_plain(total_value / total_size),
+        "sz": decimal_to_plain(total_size),
+        "time": latest.get("time"),
+        "dir": latest.get("dir"),
+    }
+    if fee_known:
+        result["fee"] = decimal_to_plain(total_fee)
+    return result
+
+
+def lifecycle_p0_mark_market_fill(
+    entry: dict[str, Any],
+    intent: dict[str, Any],
+    ctx: dict[str, Any],
+    oid: int,
+    *,
+    filled_status: dict[str, Any] | None = None,
+) -> bool:
+    fill = lifecycle_p0_fill_for_oid(ctx, oid)
+    price = decimal_or_none(fill.get("px")) if fill else None
+    size = decimal_or_none(fill.get("sz")) if fill else None
+    if filled_status:
+        price = decimal_or_none(filled_status.get("avgPx")) or price
+        size = decimal_or_none(filled_status.get("totalSz", filled_status.get("sz"))) or size
+    if price is None or size is None or price <= 0 or size <= 0:
+        intent["stage"] = "filled_waiting_for_fill_details"
+        intent["oid"] = oid
+        intent["last_checked_at"] = ctx["now"]
+        persist_lifecycle_intent(ctx.get("cache") or {})
+        return False
+    entry["oid"] = oid
+    entry["filled_avg_px"] = decimal_to_plain(price)
+    entry["filled_size"] = decimal_to_plain(size)
+    entry["filled_at"] = ctx["now"]
+    entry["confirmed_filled_oid"] = oid
+    # The exchange's immediate filled response is aggregate execution data;
+    # prefer it over the last individual fill returned by user_fills_by_time.
+    entry["fill"] = {
+        "oid": oid,
+        "coin": ctx["coin"],
+        "px": decimal_to_plain(price),
+        "sz": decimal_to_plain(size),
+        "time": fill.get("time") if fill else ctx["now_ms"],
+        "dir": "Close Short" if str(entry.get("side")) == "buy" else "Close Long",
+        **({"fee": fill["fee"]} if fill and fill.get("fee") is not None and not filled_status else {}),
+    }
+    requested_size = decimal_or_none(intent.get("size")) or decimal_or_none(entry.get("size"))
+    remaining_size = requested_size - size if requested_size is not None else Decimal("0")
+    if remaining_size > Decimal("0.000000000001"):
+        remainder = deepcopy(entry)
+        remainder["oid"] = None
+        remainder["size"] = decimal_to_plain(remaining_size)
+        remainder["status"] = (
+            str(intent.get("original_status") or GRID_CHAIN_DEBT_STATUS)
+            if intent.get("source") == "p3"
+            else GRID_CHAIN_DEBT_STATUS
+        )
+        for key in (
+            "p0_market_intent", "p0_source_status", "p0_source_seq", "p0_source_oid",
+            "p0_cancelled_source_oid", "fill", "filled_avg_px", "filled_size",
+            "filled_at", "confirmed_filled_oid", "replacement_pending",
+            "economic_fill_audited_at", "p3_queue_reason",
+        ):
+            remainder.pop(key, None)
+        remainder.pop("p3_queue_seq", None)
+        set_grid_order_size_exact(remainder, remaining_size)
+        remainder["chain_debt_at"] = ctx["now"]
+        if intent.get("source") == "p3" and intent.get("original_seq") is not None:
+            remainder["p3_queue_seq"] = int(intent["original_seq"])
+            lifecycle_record_p3_queue_reason(remainder, "P0 市价部分成交，余量保留原经济链排队")
+        else:
+            lifecycle_assign_p3_queue_seq_by_position(
+                remainder, ctx.get("cache") or {}, ctx["position_size"],
+                ctx.get("row"), reason="P0 市价部分成交，余量保留原经济链排队",
+            )
+        (ctx.get("row") or {}).setdefault("levels", []).append(remainder)
+        audit_grid_action(
+            "grid_p0_chain_reduce_partial_remainder",
+            coin=ctx["coin"],
+            grid_id=(ctx.get("row") or {}).get("id"),
+            economic_chain_id=economic_chain_id(ctx.get("row") or {}, remainder),
+            source=intent.get("source"),
+            oid=oid,
+            requested_size=decimal_to_plain(requested_size),
+            filled_size=decimal_to_plain(size),
+            remaining_size=decimal_to_plain(remaining_size),
+            p3_queue_seq=remainder.get("p3_queue_seq"),
+        )
+    entry["status"] = "filled"
+    entry["replacement_pending"] = True
+    entry.pop("p3_queue_seq", None)
+    intent["stage"] = "filled"
+    intent["oid"] = oid
+    intent["filled_at"] = ctx["now"]
+    persist_lifecycle_intent(ctx.get("cache") or {})
+    audit_grid_action(
+        "grid_p0_chain_reduce_filled",
+        coin=ctx["coin"],
+        grid_id=entry.get("grid_id"),
+        economic_chain_id=economic_chain_id(ctx.get("row") or {}, entry),
+        oid=oid,
+        source=intent.get("source"),
+        p3_queue_seq=intent.get("p3_queue_seq"),
+        side=entry.get("side"),
+        price=decimal_to_plain(price),
+        size=decimal_to_plain(size),
+    )
+    return True
+
+
+def lifecycle_p0_restore_unfilled_entry(
+    row: dict[str, Any], entry: dict[str, Any], intent: dict[str, Any], cache: dict[str, Any], ctx: dict[str, Any]
+) -> None:
+    entry.pop("p0_market_intent", None)
+    entry.pop("p0_source_status", None)
+    entry.pop("p0_source_seq", None)
+    entry.pop("p0_source_oid", None)
+    entry.pop("oid", None)
+    if intent.get("source") == "p3":
+        entry["status"] = str(intent.get("original_status") or GRID_CHAIN_DEBT_STATUS)
+        seq = intent.get("original_seq")
+        if seq is not None:
+            entry["p3_queue_seq"] = int(seq)
+    else:
+        entry["status"] = GRID_CHAIN_DEBT_STATUS
+        entry["chain_debt_at"] = ctx["now"]
+        entry.pop("p3_queue_seq", None)
+        lifecycle_assign_p3_queue_seq_by_position(
+            entry, cache, ctx["position_size"], row,
+            reason="P0 市价减仓未成交，原经济链排队恢复",
+        )
+    audit_grid_action(
+        "grid_p0_chain_reduce_restored",
+        coin=ctx["coin"],
+        grid_id=row.get("id"),
+        economic_chain_id=economic_chain_id(row, entry),
+        source=intent.get("source"),
+        reason=intent.get("exchange_status") or intent.get("last_error"),
+        p3_queue_seq=entry.get("p3_queue_seq"),
+    )
+
+
+def lifecycle_p0_cancel_source(entry: dict[str, Any], intent: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]) -> bool:
+    oid = int(intent.get("origin_oid") or 0)
+    if oid <= 0:
+        return False
+    if oid not in ctx["open_oids"]:
+        fill = lifecycle_p0_fill_for_oid(ctx, oid)
+        if fill is not None:
+            intent["exchange_status"] = "filled_before_cancel"
+            if not lifecycle_p0_mark_market_fill(entry, intent, ctx, oid):
+                intent["stage"] = "source_filled_waiting_for_fill_details"
+            return False
+        try:
+            status = lifecycle_order_status_by_oid(ctx, oid)
+        except Exception as exc:
+            intent["last_error"] = str(exc)
+            intent["last_checked_at"] = ctx["now"]
+            return False
+        status_name = grid_order_status_name(status).strip().lower()
+        intent["exchange_status"] = status_name
+        if status_name == "filled":
+            intent["stage"] = "source_filled_waiting_for_fill_details"
+            intent["oid"] = oid
+            intent["last_checked_at"] = ctx["now"]
+            persist_lifecycle_intent(cache)
+            return False
+        if grid_order_status_is_cancelled(status) or status_name in {"rejected", "margincanceled"}:
+            intent["stage"] = "market_ready"
+            entry["oid"] = None
+            persist_lifecycle_intent(cache)
+            return True
+        return False
+
+    request = {"coin": ctx["coin"], "oid": oid}
+    try:
+        reserve_grid_exchange_actions(cache)
+        result = ctx["exchange"].bulk_cancel([request])
+    except Exception as exc:
+        intent["last_error"] = str(exc)
+        intent["last_checked_at"] = ctx["now"]
+        persist_lifecycle_intent(cache)
+        return False
+    audit_grid_action(
+        "grid_p0_chain_source_cancel",
+        coin=ctx["coin"],
+        grid_id=ctx.get("row", {}).get("id"),
+        economic_chain_id=economic_chain_id(ctx.get("row") or {}, entry),
+        oid=oid,
+        result=result,
+    )
+    if result.get("status") != "ok":
+        intent["last_error"] = str(result)
+        intent["last_checked_at"] = ctx["now"]
+        persist_lifecycle_intent(cache)
+        return False
+    cancelled, errors = successful_cancel_oids(result, [request])
+    if oid not in cancelled:
+        intent["last_error"] = "; ".join(errors) if errors else "source cancel not confirmed"
+        intent["last_checked_at"] = ctx["now"]
+        persist_lifecycle_intent(cache)
+        return False
+    intent["stage"] = "market_ready"
+    intent["source_cancelled_at"] = ctx["now"]
+    entry["p0_cancelled_source_oid"] = oid
+    entry["oid"] = None
+    persist_lifecycle_intent(cache)
+    return True
+
+
+def lifecycle_p0_submit_existing_chain_reduce(
+    row: dict[str, Any], entry: dict[str, Any], intent: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
+) -> bool:
+    market = lifecycle_build_p0_market_order({**ctx, "row": row, "cache": cache}, entry, intent)
+    if market is None:
+        intent["last_error"] = "invalid P0 market conversion payload"
+        lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
+        return True
+    market["panic_ratio"] = intent.get("panic_ratio")
+    market["panic_ratio_threshold"] = intent.get("panic_ratio_threshold")
+    # Persist before sending. If the worker exits after exchange acceptance but
+    # before receiving the response, the next run queries this CLOID instead
+    # of blindly submitting a second market order.
+    intent["stage"] = "market_submitting"
+    intent["submit_started_at"] = ctx["now"]
+    persist_lifecycle_intent(cache)
+    try:
+        submitted = submit_grid_panic_reduce(
+            ctx["exchange"],
+            ctx["coin"],
+            market,
+            ctx["now"],
+            row,
+            cache,
+            cloid=Cloid.from_str(str(intent["cloid"])),
+            audit_source="existing_chain",
+        )
+    except Exception as exc:
+        intent["stage"] = "awaiting_reconcile"
+        intent["last_error"] = str(exc)
+        intent["last_checked_at"] = ctx["now"]
+        persist_lifecycle_intent(cache)
+        return True
+    if submitted:
+        filled = market.get("last_submit_status", {}).get("filled") if isinstance(market.get("last_submit_status"), dict) else None
+        oid = int(market.get("oid") or 0)
+        if oid > 0:
+            lifecycle_p0_mark_market_fill(entry, intent, ctx, oid, filled_status=filled)
+        else:
+            intent["stage"] = "awaiting_reconcile"
+            intent["last_error"] = "filled IOC response did not include an OID"
+            intent["last_checked_at"] = ctx["now"]
+            persist_lifecycle_intent(cache)
+        return True
+    intent["stage"] = "awaiting_reconcile"
+    intent["last_error"] = str(row.get("panic_reduce_error") or "market response requires reconciliation")
+    intent["last_checked_at"] = ctx["now"]
+    persist_lifecycle_intent(cache)
+    return True
+
+
+def lifecycle_p0_cancel_unexpected_market_order(
+    row: dict[str, Any], entry: dict[str, Any], intent: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any], oid: int
+) -> bool:
+    request = {"coin": ctx["coin"], "oid": oid}
+    try:
+        reserve_grid_exchange_actions(cache)
+        result = ctx["exchange"].bulk_cancel([request])
+    except Exception as exc:
+        intent["last_error"] = str(exc)
+        intent["last_checked_at"] = ctx["now"]
+        return False
+    audit_grid_action(
+        "grid_p0_unexpected_ioc_cancel",
+        coin=ctx["coin"],
+        grid_id=row.get("id"),
+        economic_chain_id=economic_chain_id(row, entry),
+        oid=oid,
+        result=result,
+    )
+    if result.get("status") != "ok":
+        intent["last_error"] = str(result)
+        intent["last_checked_at"] = ctx["now"]
+        return False
+    cancelled, errors = successful_cancel_oids(result, [request])
+    if oid not in cancelled:
+        intent["last_error"] = "; ".join(errors) if errors else "unexpected IOC cancel not confirmed"
+        intent["last_checked_at"] = ctx["now"]
+        return False
+    fill = lifecycle_p0_fill_for_oid(ctx, oid)
+    if fill is not None:
+        lifecycle_p0_mark_market_fill(entry, intent, ctx, oid)
+    else:
+        lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
+    return True
+
+
+def lifecycle_p0_reconcile_existing_chain_reductions(
+    row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
+) -> tuple[bool, bool]:
+    """Reconcile P0's same-chain market conversion before considering another trigger."""
+    changed = False
+    blocked = False
+    ctx["row"] = row
+    ctx["cache"] = cache
+    for entry in list(row.get("levels") or []):
+        if not isinstance(entry, dict):
+            continue
+        intent = entry.get("p0_market_intent")
+        if not isinstance(intent, dict):
+            continue
+        blocked = True
+        changed = True
+        stage = str(intent.get("stage") or "")
+        if stage == "cancel_pending":
+            if lifecycle_p0_cancel_source(entry, intent, ctx, cache):
+                lifecycle_p0_submit_existing_chain_reduce(row, entry, intent, ctx, cache)
+            continue
+        if stage == "source_filled_waiting_for_fill_details":
+            origin_oid = int(intent.get("origin_oid") or 0)
+            fill = lifecycle_p0_fill_for_oid(ctx, origin_oid) if origin_oid > 0 else None
+            if fill is not None:
+                lifecycle_p0_mark_market_fill(entry, intent, ctx, origin_oid)
+            continue
+        if stage == "market_ready":
+            lifecycle_p0_submit_existing_chain_reduce(row, entry, intent, ctx, cache)
+            continue
+        if stage in {"awaiting_reconcile", "filled_waiting_for_fill_details", "market_submitting"}:
+            try:
+                status = ctx["info"].query_order_by_cloid(
+                    ctx["account"], Cloid.from_str(str(intent["cloid"]))
+                )
+            except Exception as exc:
+                intent["last_error"] = str(exc)
+                intent["last_checked_at"] = ctx["now"]
+                continue
+            status_name = grid_order_status_name(status).strip()
+            intent["exchange_status"] = status_name
+            intent["last_checked_at"] = ctx["now"]
+            wrapper = status.get("order") if isinstance(status, dict) else None
+            order_data = wrapper.get("order") if isinstance(wrapper, dict) else None
+            oid = int(order_data["oid"]) if isinstance(order_data, dict) and order_data.get("oid") is not None else int(intent.get("oid") or 0)
+            if status_name.lower() == "filled" and oid > 0:
+                if lifecycle_p0_mark_market_fill(entry, intent, ctx, oid):
+                    continue
+                intent["stage"] = "filled_waiting_for_fill_details"
+                continue
+            if grid_order_status_is_cancelled(status) or status_name.lower() in {"rejected", "margincanceled"}:
+                # IOC orders may end canceled after a partial execution. Keep
+                # the confirmed fill in P2 before restoring any remainder.
+                if oid > 0 and lifecycle_p0_fill_for_oid(ctx, oid) is not None:
+                    if lifecycle_p0_mark_market_fill(entry, intent, ctx, oid):
+                        continue
+                    intent["stage"] = "filled_waiting_for_fill_details"
+                    continue
+                lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
+                continue
+            if status_name.lower() in {"open", "resting"} and oid > 0:
+                lifecycle_p0_cancel_unexpected_market_order(
+                    row, entry, intent, ctx, cache, oid
+                )
+                continue
+            if (
+                status_name.lower() == "unknownoid"
+                and ctx["now"] - int(intent.get("created_at") or 0) >= GRID_UNKNOWN_OID_RECOVERY_MAX_AGE_SECONDS
+            ):
+                lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
+                continue
+            intent["stage"] = "awaiting_reconcile"
+            continue
+        if stage == "filled":
+            # A crash between P0 submission and the normal P2 pass leaves the
+            # filled source in state; let P2 consume it before another P0 action.
+            continue
+        lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
+    if changed:
+        persist_lifecycle_intent(cache)
+    return blocked, changed
+
+
+def lifecycle_p0_trigger_existing_chain_reduce(
+    row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any], ratio: Decimal, threshold: Decimal
+) -> bool:
+    ctx["row"] = row
+    ctx["cache"] = cache
+    entry, source = lifecycle_p0_reduce_candidate(
+        row, ctx["position_size"], ctx["current_mid"], ctx["open_oids"]
+    )
+    if entry is None or source is None:
+        audit_grid_action(
+            "grid_p0_no_reduction_order",
+            coin=ctx["coin"],
+            grid_id=row.get("id"),
+            panic_ratio=decimal_to_plain(ratio),
+            panic_ratio_threshold=decimal_to_plain(threshold),
+        )
+        return False
+    size = decimal_or_none(entry.get("size"))
+    if size is None or size <= 0:
+        audit_grid_action(
+            "grid_p0_invalid_reduction_order",
+            coin=ctx["coin"], grid_id=row.get("id"),
+            economic_chain_id=economic_chain_id(row, entry),
+            source=source,
+            p3_queue_seq=entry.get("p3_queue_seq"),
+            size=entry.get("size"),
+        )
+        return False
+    sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
+    side = str(entry.get("side") or "")
+    is_buy = side == "buy"
+    slippage = Decimal(str(row.get("slippage") or DEFAULT_SLIPPAGE))
+    limit_px = rounded_perp_price(
+        Decimal(str(ctx["exchange"]._slippage_price(
+            ctx["coin"], is_buy, float(slippage), float(ctx["current_mid"])
+        ))),
+        sz_decimals,
+    )
+    if limit_px <= 0:
+        return False
+    chain_id = economic_chain_id(row, entry)
+    intent = {
+        "cloid": str(Cloid.from_int(uuid.uuid4().int)),
+        "stage": "cancel_pending" if source == "active" else "market_ready",
+        "source": source,
+        "created_at": ctx["now"],
+        "side": side,
+        "size": decimal_to_plain(size),
+        "limit_px": decimal_to_plain(limit_px),
+        "slippage": decimal_to_plain(slippage),
+        "economic_chain_id": chain_id,
+        "original_status": str(entry.get("status") or GRID_CHAIN_DEBT_STATUS),
+        "original_seq": entry.get("p3_queue_seq"),
+        "p3_queue_seq": entry.get("p3_queue_seq"),
+        "origin_oid": entry.get("oid") if source == "active" else None,
+        "panic_ratio": decimal_to_plain(ratio),
+        "panic_ratio_threshold": decimal_to_plain(threshold),
+    }
+    entry["p0_market_intent"] = intent
+    entry["economic_chain_id"] = chain_id
+    entry["p0_source_status"] = intent["original_status"]
+    entry["p0_source_seq"] = intent["original_seq"]
+    entry["p0_source_oid"] = intent["origin_oid"]
+    entry["status"] = "p0_market_pending"
+    entry.pop("p3_queue_seq", None)
+    persist_lifecycle_intent(cache)
+    if source == "active":
+        if not lifecycle_p0_cancel_source(entry, intent, ctx, cache):
+            return True
+    lifecycle_p0_submit_existing_chain_reduce(row, entry, intent, ctx, cache)
+    audit_grid_action(
+        "grid_p0_existing_chain_selected",
+        coin=ctx["coin"],
+        grid_id=row.get("id"),
+        economic_chain_id=chain_id,
+        source=source,
+        p3_queue_seq=intent.get("original_seq"),
+        source_oid=intent.get("origin_oid"),
+        side=side,
+        size=decimal_to_plain(size),
+        panic_ratio=decimal_to_plain(ratio),
+        panic_ratio_threshold=decimal_to_plain(threshold),
+    )
+    return True
+
+
 def maintain_grid_p8(row: dict[str, Any], cache: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Run the local-only P8 accumulator without refreshing exchange context."""
     now = int(cache.setdefault("now", int(time.time())))
@@ -9923,6 +10519,15 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         if cache.get("apply_fixed_grid_gap"):
             changed = lifecycle_use_fixed_fee_gap(row, ctx) or changed
         changed = lifecycle_reconcile_birth_intents(row, ctx, cache) or changed
+        pending_p0, p0_reconciled = lifecycle_p0_reconcile_existing_chain_reductions(
+            row, ctx, cache
+        )
+        changed = changed or p0_reconciled
+        if pending_p0:
+            account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
+            cache.setdefault("lifecycle_p0_attempted_coins", set()).add(
+                (*account_key, ctx["coin"])
+            )
         ratio = grid_panic_ratio(row, ctx["position_size"], ctx["current_mid"], ctx["liquidation_px"])
         threshold = grid_panic_ratio_threshold(row)
         row["panic_ratio"] = decimal_to_plain(ratio) if ratio is not None else None
@@ -9930,49 +10535,16 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         if (
             ratio is not None
             and ratio <= threshold
+            and not pending_p0
             and not lifecycle_has_birth_intent(row, "panic")
         ):
-            market = build_grid_panic_reduce_order(
-                ctx["exchange"], row, ctx["coin"], ctx["asset"], ctx["current_mid"], ctx["position_size"]
-            )
-            if market is not None:
-                intent = lifecycle_create_birth_intent(
-                    row,
-                    market,
-                    "panic",
-                    ctx["now"],
-                    cache,
-                    position_size_before=ctx["position_size"],
-                )
+            if lifecycle_p0_trigger_existing_chain_reduce(row, ctx, cache, ratio, threshold):
                 account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
                 p0_attempt_key = (*account_key, ctx["coin"])
-                # Creating the persisted intent commits this worker round to P0
-                # for the account/coin. Block later P4 starts even when the
-                # exchange result is rejected, times out, or needs reconciliation.
+                # A persisted same-chain P0 intent commits this worker round
+                # even while source cancellation or market reconciliation is pending.
                 cache.setdefault("lifecycle_p0_attempted_coins", set()).add(p0_attempt_key)
                 counters["p0_attempted"] = int(counters.get("p0_attempted") or 0) + 1
-                try:
-                    submitted = submit_grid_panic_reduce(
-                        ctx["exchange"], ctx["coin"], market, ctx["now"], row, cache,
-                        cloid=Cloid.from_str(str(intent["cloid"])),
-                    )
-                except Exception as exc:
-                    intent["status"] = "awaiting_reconcile"
-                    intent["last_error"] = str(exc)
-                    intent["last_checked_at"] = ctx["now"]
-                    persist_lifecycle_intent(cache)
-                    submitted = False
-                if submitted and str(market.get("status") or "") == "filled":
-                    intent["market_oid"] = market.get("oid")
-                    fill_price = decimal_or_none(market.get("filled_avg_px")) or ctx["current_mid"]
-                    fill_size = decimal_or_none(market.get("filled_size")) or decimal_or_none(market.get("size"))
-                    if lifecycle_materialize_birth_intent(
-                        row, ctx, cache, intent, fill_price, fill_size or Decimal("0")
-                    ):
-                        counters["p0_births"] = int(counters.get("p0_births") or 0) + 1
-                else:
-                    intent["status"] = "awaiting_reconcile"
-                    persist_lifecycle_intent(cache)
                 changed = True
 
     elif phase == GRID_LIFECYCLE_PHASE_P1:

@@ -299,6 +299,7 @@ def map_order(
     resolved_action = old_action or action
     if action in {
         "panic_reduce_submit",
+        "p0_chain_reduce_submit",
         "limit_chase_market_submit",
         "p10_market_submit",
         "grid_order_submit",

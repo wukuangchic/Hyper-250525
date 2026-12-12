@@ -2542,7 +2542,9 @@ def load_recent_p0_triggers(limit: int = 10) -> list[dict[str, str]]:
                         event = json.loads(line)
                     except (TypeError, json.JSONDecodeError):
                         continue
-                    if event.get("action") not in {"panic_reduce_submit", "panic_pair_submit"}:
+                    if event.get("action") not in {
+                        "panic_reduce_submit", "panic_pair_submit", "p0_chain_reduce_submit"
+                    }:
                         continue
                     try:
                         event["_ts"] = int(event.get("ts"))
@@ -2575,7 +2577,11 @@ def load_recent_p0_triggers(limit: int = 10) -> list[dict[str, str]]:
                 "coin": str(event.get("coin") or "-"),
                 "direction": direction,
                 "side": side_label,
-                "action": "P0 减仓及反向单" if action == "panic_pair_submit" else "P0 减仓",
+                "action": (
+                    "P0 经济链市价减仓" if action == "p0_chain_reduce_submit"
+                    else "P0 减仓及反向单" if action == "panic_pair_submit"
+                    else "P0 减仓"
+                ),
                 "price": format_optional_decimal(event.get("price", event.get("panic_price"))),
                 "size": format_optional_quantity(event.get("size")),
                 "panic_ratio": format_optional_decimal(event.get("panic_ratio")),

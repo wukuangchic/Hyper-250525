@@ -1791,31 +1791,46 @@ class GridAvgTests(unittest.TestCase):
             [cloid, cloid],
         )
 
-    def test_p0_birth_uses_single_persisted_cloid_submission(self) -> None:
-        market = {
-            "side": "buy", "is_buy": True, "price": "100", "size": "0.3",
-            "plan": {
-                "is_buy": True, "size": Decimal("0.3"), "limit_px": Decimal("100"),
-                "order_type": {"limit": {"tif": "Ioc"}},
-            },
-        }
+    def test_p0_promotes_oldest_reducing_p3_chain_and_reuses_its_identity(self) -> None:
+        class FakeExchange:
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return reference_price
+
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
-            "gap_rate": "0.01", "levels": [],
+            "gap_rate": "0.01", "sz_decimals": 2,
+            "levels": [
+                {
+                    "side": "buy", "is_buy": True, "size": "0.3", "price": "99",
+                    "status": "chain_debt", "p3_queue_seq": 3,
+                    "economic_chain_id": "existing-chain-3", "grid_leg": 1,
+                },
+                {
+                    "side": "buy", "is_buy": True, "size": "0.2", "price": "98",
+                    "status": "margin", "p3_queue_seq": 8,
+                    "economic_chain_id": "existing-chain-8", "grid_leg": 1,
+                },
+            ],
         }
         ctx = {
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
-            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": object(),
+            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": FakeExchange(),
             "info": object(), "now": 123, "now_ms": 123000,
             "position_size": Decimal("-1"), "position_value": Decimal("-100"),
             "current_mid": Decimal("100"), "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
             "withdrawable": Decimal("10"), "liquidation_px": Decimal("120"),
             "open_orders": [], "open_oids": set(), "fills_by_oid": {},
         }
+        submitted_orders = []
 
-        def fake_submit(exchange, coin, order, now, submitted_row, cache, cloid=None):
+        def fake_submit(exchange, coin, order, now, submitted_row, cache, cloid=None, audit_source="panic"):
             self.assertIsNotNone(cloid)
-            order.update({"status": "filled", "filled_avg_px": "100", "filled_size": "0.3"})
+            submitted_orders.append(order)
+            order.update({
+                "status": "filled", "oid": 777,
+                "filled_avg_px": "100", "filled_size": "0.1",
+                "last_submit_status": {"filled": {"oid": 777, "avgPx": "100", "totalSz": "0.1"}},
+            })
             return True
 
         with (
@@ -1823,20 +1838,94 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
-            patch("trail_worker.build_grid_panic_reduce_order", return_value=market),
             patch("trail_worker.submit_grid_panic_reduce", side_effect=fake_submit) as submit_mock,
-            patch("trail_worker.lifecycle_materialize_birth_intent", return_value=True),
             patch("trail_worker.save_server_batch"),
         ):
-            updated, changed = maintain_grid(row, {"grid_action_phase": "p0", "grid_rows": [row]})
+            updated, changed = maintain_grid(
+                row, {"grid_action_phase": "p0", "grid_rows": [row], "action_limit_headroom": 200}
+            )
 
         self.assertTrue(changed)
         self.assertEqual(submit_mock.call_count, 1)
-        self.assertEqual(updated["birth_market_intents"][0]["status"], "submitting")
-        chain_id = updated["birth_market_intents"][0]["economic_chain_id"]
-        self.assertRegex(chain_id, r"^C[0-9]{10}[A-Za-z]{4}$")
-        self.assertEqual(market["economic_chain_id"], chain_id)
-        self.assertNotEqual(chain_id, updated["birth_market_intents"][0]["cloid"])
+        self.assertEqual(submitted_orders[0]["size"], "0.3")
+        self.assertTrue(submitted_orders[0]["reduce_only"])
+        self.assertEqual(submitted_orders[0]["plan"]["order_type"], {"limit": {"tif": "Ioc"}})
+        promoted = next(entry for entry in updated["levels"] if entry.get("economic_chain_id") == "existing-chain-3")
+        self.assertEqual(promoted["status"], "filled")
+        self.assertTrue(promoted["replacement_pending"])
+        self.assertEqual(promoted["economic_chain_id"], "existing-chain-3")
+        self.assertEqual(promoted["filled_size"], "0.1")
+        remainder = [entry for entry in updated["levels"] if entry.get("economic_chain_id") == "existing-chain-3" and entry is not promoted]
+        self.assertEqual(len(remainder), 1)
+        self.assertEqual(remainder[0]["size"], "0.2")
+        self.assertEqual(remainder[0]["p3_queue_seq"], 3)
+        self.assertNotIn("birth_market_intents", updated)
+
+    def test_p0_active_fallback_cancels_farthest_reduction_and_keeps_size(self) -> None:
+        class FakeExchange:
+            def __init__(self):
+                self.cancelled = []
+
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return reference_price
+
+            def bulk_cancel(self, requests):
+                self.cancelled.extend(requests)
+                return {"status": "ok", "response": {"data": {"statuses": ["success"]}}}
+
+        exchange = FakeExchange()
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "gap_rate": "0.01", "sz_decimals": 2,
+            "levels": [
+                {"side": "sell", "is_buy": False, "size": "0.4", "price": "105", "status": "active", "oid": 1, "economic_chain_id": "near-chain"},
+                {"side": "sell", "is_buy": False, "size": "0.25", "price": "120", "status": "active", "oid": 2, "economic_chain_id": "far-chain"},
+            ],
+        }
+        ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": exchange,
+            "info": object(), "now": 123, "now_ms": 123000,
+            "position_size": Decimal("1"), "position_value": Decimal("100"),
+            "current_mid": Decimal("100"), "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
+            "withdrawable": Decimal("10"), "liquidation_px": Decimal("80"),
+            "open_orders": [], "open_oids": {1, 2}, "fills_by_oid": {},
+        }
+        submitted_orders = []
+
+        def fake_submit(_exchange, _coin, order, _now, _row, _cache, cloid=None, audit_source="panic"):
+            submitted_orders.append(order)
+            order.update({
+                "status": "filled", "oid": 778, "filled_avg_px": "100", "filled_size": "0.25",
+                "last_submit_status": {"filled": {"oid": 778, "avgPx": "100", "totalSz": "0.25"}},
+            })
+            return True
+
+        with (
+            patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
+            patch("trail_worker.grid_panic_ratio", return_value=Decimal("0.5")),
+            patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
+            patch("trail_worker.submit_grid_panic_reduce", side_effect=fake_submit),
+            patch("trail_worker.save_server_batch"),
+        ):
+            updated, changed = maintain_grid(
+                row, {"grid_action_phase": "p0", "grid_rows": [row], "action_limit_headroom": 200}
+            )
+
+        self.assertTrue(changed)
+        self.assertEqual(exchange.cancelled, [{"coin": "BTC", "oid": 2}])
+        self.assertEqual(submitted_orders[0]["size"], "0.25")
+        self.assertTrue(submitted_orders[0]["reduce_only"])
+        self.assertEqual(
+            next(entry for entry in updated["levels"] if entry.get("economic_chain_id") == "far-chain")["status"],
+            "filled",
+        )
+        self.assertEqual(
+            next(entry for entry in updated["levels"] if entry.get("economic_chain_id") == "near-chain")["status"],
+            "active",
+        )
 
     def test_p0_protects_opposite_inventory_without_p10_dispatch(self) -> None:
         row = {
@@ -1864,7 +1953,6 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("100")),
-            patch("trail_worker.build_grid_panic_reduce_order", return_value=None) as panic_builder,
             patch("trail_worker.audit_grid_action") as audit_mock,
         ):
             updated, changed = maintain_grid(row, cache)
@@ -1878,8 +1966,13 @@ class GridAvgTests(unittest.TestCase):
             ("mainnet", "0xabc", "BTC"),
             cache.get("lifecycle_p0_attempted_coins", set()),
         )
-        panic_builder.assert_called_once()
-        audit_mock.assert_not_called()
+        audit_mock.assert_called_once_with(
+            "grid_p0_no_reduction_order",
+            coin="BTC",
+            grid_id=row.get("id"),
+            panic_ratio="0",
+            panic_ratio_threshold="100",
+        )
 
     def test_p2_runs_p5_anomaly_scan_under_original_deficit_gate(self) -> None:
         row = {
@@ -1962,21 +2055,23 @@ class GridAvgTests(unittest.TestCase):
         )
 
     def test_p0_attempt_blocks_new_p4_and_p10_for_coin_in_same_worker_round(self) -> None:
-        market = {
-            "side": "buy", "is_buy": True, "price": "100", "size": "0.3",
-            "plan": {
-                "is_buy": True, "size": Decimal("0.3"), "limit_px": Decimal("100"),
-                "order_type": {"limit": {"tif": "Ioc"}},
-            },
-        }
+        class FakeExchange:
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return reference_price
+
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
-            "gap_rate": "0.01", "levels": [],
+            "gap_rate": "0.01", "sz_decimals": 2,
+            "levels": [{
+                "side": "buy", "is_buy": True, "size": "0.3", "price": "99",
+                "status": "chain_debt", "p3_queue_seq": 3,
+                "economic_chain_id": "existing-chain", "grid_leg": 1,
+            }],
         }
         ctx = {
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
-            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": object(),
+            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": FakeExchange(),
             "info": object(), "now": 123, "now_ms": 123000,
             "position_size": Decimal("-1"), "position_value": Decimal("-100"),
             "current_mid": Decimal("100"), "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
@@ -1992,7 +2087,6 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
-            patch("trail_worker.build_grid_panic_reduce_order", return_value=market),
             patch("trail_worker.submit_grid_panic_reduce", side_effect=TimeoutError("unknown result")),
             patch("trail_worker.lifecycle_p4_zero_target_reduce") as p4_submit,
             patch("trail_worker.audit_grid_action") as audit_mock,
@@ -2009,9 +2103,9 @@ class GridAvgTests(unittest.TestCase):
             maintain_grid(row, cache)
 
         p4_submit.assert_not_called()
-        self.assertEqual(
+        self.assertIn(
+            "grid_p4_after_p0_skipped",
             [call.args[0] for call in audit_mock.call_args_list],
-            ["grid_p4_after_p0_skipped"],
         )
 
     def test_retired_p10_phase_does_not_reconcile_legacy_intent(self) -> None:
