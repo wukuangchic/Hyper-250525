@@ -1563,7 +1563,10 @@ INDEX_HTML = r"""<!doctype html>
     .coin-group { margin:12px 0 18px; }
     .coin-group h3 { margin:0 0 6px; font-size:14px; }
     .coin-overview { margin:0 0 8px; }
-    .table-wrap { overflow:auto; }
+    .table-wrap { min-width:0; }
+    .table-actions { display:flex; justify-content:flex-end; margin:0 0 5px; }
+    .table-scroll { overflow:auto; -webkit-overflow-scrolling:touch; }
+    .copy-table-button { min-height:30px; padding:4px 10px; border:1px solid var(--line); border-radius:6px; background:var(--panel); color:var(--ink); font-size:12px; font-weight:650; }
     table { width:100%; border-collapse:collapse; font-size:12px; white-space:nowrap; }
     th, td { padding:7px 8px; border-bottom:1px solid var(--line); text-align:left; }
     th { color:var(--muted); font-weight:650; }
@@ -1703,6 +1706,39 @@ INDEX_HTML = r"""<!doctype html>
       table.appendChild(body);
       return table;
     }
+    function mountCopyableTable(container, table) {
+      const actions = document.createElement("div");
+      actions.className = "table-actions";
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "copy-table-button";
+      button.textContent = "复制表格";
+      button.addEventListener("click", async () => {
+        const text = Array.from(table.rows, row =>
+          Array.from(row.cells, cell => cell.innerText.replace(/[\t\r\n]+/g, " ").trim()).join("\t")
+        ).join("\n");
+        try {
+          await navigator.clipboard.writeText(text);
+          button.textContent = "已复制";
+        } catch {
+          const temporary = document.createElement("textarea");
+          temporary.value = text;
+          temporary.style.position = "fixed";
+          temporary.style.opacity = "0";
+          document.body.appendChild(temporary);
+          temporary.select();
+          const copied = document.execCommand("copy");
+          temporary.remove();
+          button.textContent = copied ? "已复制" : "复制失败";
+        }
+        window.setTimeout(() => { button.textContent = "复制表格"; }, 1500);
+      });
+      actions.appendChild(button);
+      const scroll = document.createElement("div");
+      scroll.className = "table-scroll";
+      scroll.appendChild(table);
+      container.append(actions, scroll);
+    }
     const pnlLocalInput = (ms) => new Date(ms + 8 * 3_600_000).toISOString().slice(0, 19);
     const pnlLocalDisplay = (ms) => pnlLocalInput(ms).replace("T", " ");
     let pnlRange = {};
@@ -1759,7 +1795,7 @@ INDEX_HTML = r"""<!doctype html>
       const columns = [["index", "序号"], ["coin", "币种"], ["opening_size", "期初仓位"], ["opening_px", "期初估值价"], ["turnover", "总资金流"], ["cash_flow", "净资金流"], ["net_size", "净成交量"], ["fees", "手续费"], ["valuation_px", priceLabel], ["trade_pnl", "交易 PnL"], ["pnl", "合集 PnL"], ["days", "统计天数"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
-      wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
+      mountCopyableTable(wrap, makeTable(columns, rows, null, (cell, key, item) => {
         cell.textContent = key === "coin" || key === "index" ? item[key] : formatTradeNumber(item[key]);
         if (["opening_size", "opening_px", "net_size", "valuation_px"].includes(key) && item[key] != null) cell.title = item[key];
         if ((key === "trade_pnl" || key === "pnl") && item[key] != null && Number(item[key]) !== 0) {
@@ -1779,7 +1815,7 @@ INDEX_HTML = r"""<!doctype html>
       const columns = [["coin", "币种"], ["direction_label", "做多/做空"], ["leverage", "杠杆倍率"], ["entry_price", "开仓价格"], ["mid_price", "中间价格"], ["liquidation_price", "强平价格"], ["pnl", "盈亏金额"], ["panic_ratio", "panic_ratio"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
-      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mountCopyableTable(wrap, makeTable(columns, rows, "direction"));
       mount.appendChild(wrap);
     }
     function renderP0Triggers(rows) {
@@ -1793,7 +1829,7 @@ INDEX_HTML = r"""<!doctype html>
       const columns = [["time", "时间"], ["coin", "币种"], ["side", "方向"], ["action", "动作"], ["price", "价格"], ["size", "数量"], ["panic_ratio", "panic_ratio"], ["result", "结果"]];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
-      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mountCopyableTable(wrap, makeTable(columns, rows, "direction"));
       mount.appendChild(wrap);
     }
     function renderP1(withdrawable, rawDeficit) {
@@ -1823,7 +1859,7 @@ INDEX_HTML = r"""<!doctype html>
         section.appendChild(title);
         const overview = document.createElement("div");
         overview.className = "table-wrap coin-overview";
-        overview.appendChild(makeTable(overviewColumns, [group], "direction"));
+        mountCopyableTable(overview, makeTable(overviewColumns, [group], "direction"));
         section.appendChild(overview);
         if (!group.orders.length) {
           const emptyOrders = document.createElement("div");
@@ -1835,7 +1871,7 @@ INDEX_HTML = r"""<!doctype html>
         }
         const wrap = document.createElement("div");
         wrap.className = "table-wrap";
-        wrap.appendChild(makeTable(columns, group.orders, "direction", (cell, key, item) => {
+        mountCopyableTable(wrap, makeTable(columns, group.orders, "direction", (cell, key, item) => {
           if (key === "size") {
             const badge = document.createElement("span");
             badge.className = `side-badge ${item.direction}`;
@@ -1882,7 +1918,7 @@ INDEX_HTML = r"""<!doctype html>
         body.appendChild(row);
       }
       table.appendChild(body);
-      wrap.appendChild(table);
+      mountCopyableTable(wrap, table);
       mount.appendChild(wrap);
     }
     function renderP4(rows) {
@@ -1902,7 +1938,7 @@ INDEX_HTML = r"""<!doctype html>
       ];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
-      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mountCopyableTable(wrap, makeTable(columns, rows, "direction"));
       mount.appendChild(wrap);
     }
     function renderP4Births(rows) {
@@ -1925,7 +1961,7 @@ INDEX_HTML = r"""<!doctype html>
       ];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
-      wrap.appendChild(makeTable(columns, rows, "direction"));
+      mountCopyableTable(wrap, makeTable(columns, rows, "direction"));
       mount.appendChild(wrap);
     }
     function renderP5(rows) {
@@ -1954,7 +1990,7 @@ INDEX_HTML = r"""<!doctype html>
       ];
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
-      wrap.appendChild(makeTable(columns, rows, null, (cell, key, item) => {
+      mountCopyableTable(wrap, makeTable(columns, rows, null, (cell, key, item) => {
         cell.textContent = displayCellValue(key, item[key]);
         if (key.startsWith("buy_")) cell.className = "p5-buy";
         if (key.startsWith("sell_")) cell.className = "p5-sell";
