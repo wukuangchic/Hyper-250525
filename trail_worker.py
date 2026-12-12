@@ -8230,6 +8230,7 @@ def lifecycle_p8_submission_would_exceed_cap(
     coin = str(ctx.get("coin") or "")
     current_notional = Decimal("0")
     existing_count = 0
+    seen_oids: set[int] = set()
     for open_order in ctx.get("open_orders") or []:
         if not isinstance(open_order, dict):
             continue
@@ -8246,9 +8247,44 @@ def lifecycle_p8_submission_would_exceed_cap(
             continue
         current_notional += open_price * open_size
         existing_count += 1
+        try:
+            seen_oids.add(int(open_order["oid"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    # The exchange snapshot can lag orders already accepted earlier in this
+    # worker round. Include local active entries that are absent from it.
+    for entry in row.get("levels") or []:
+        if (
+            not isinstance(entry, dict)
+            or str(entry.get("status") or "") != "active"
+            or bool(entry.get("reduce_only"))
+            or str(entry.get("side") or "").lower() != side
+        ):
+            continue
+        try:
+            oid = int(entry.get("oid"))
+        except (TypeError, ValueError):
+            continue
+        if oid in seen_oids:
+            continue
+        open_price = decimal_or_none(entry.get("price", entry.get("limit_px")))
+        open_size = decimal_or_none(entry.get("size"))
+        if open_price is None or open_size is None or open_price <= 0 or open_size <= 0:
+            continue
+        current_notional += open_price * open_size
+        existing_count += 1
+        seen_oids.add(oid)
     projected_notional = current_notional + price * size
     # P8 intentionally preserves the last active order on a side.
-    return existing_count > 0 and projected_notional > side_cap
+    deferred = existing_count > 0 and projected_notional > side_cap
+    audit_grid_action(
+        "grid_p3_p8_budget_check", coin=coin, grid_id=row.get("id"), side=side,
+        existing_orders=existing_count, side_notional=decimal_to_plain(current_notional),
+        proposed_notional=decimal_to_plain(price * size),
+        projected_notional=decimal_to_plain(projected_notional), cap=decimal_to_plain(side_cap),
+        deferred=deferred,
+    )
+    return deferred
 
 
 def lifecycle_enforce_p8_order_cap(

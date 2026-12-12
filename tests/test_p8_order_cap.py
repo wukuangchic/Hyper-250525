@@ -154,6 +154,7 @@ class P8OrderCapTests(unittest.TestCase):
         self.assertTrue(deferred)
 
     def test_p3_budget_check_allows_the_last_order_exception(self):
+        self.row["levels"] = [self.old_debt]
         self.ctx.update({
             "asset": {"szDecimals": 3, "onlyIsolated": True, "maxLeverage": 2},
             "withdrawable": Decimal("20"),
@@ -169,6 +170,26 @@ class P8OrderCapTests(unittest.TestCase):
         )
 
         self.assertFalse(deferred)
+
+    def test_p3_budget_check_includes_local_active_orders_missing_from_snapshot(self):
+        self.ctx.update({
+            "asset": {"szDecimals": 3, "maxLeverage": 10},
+            "position_leverage_mode": "isolated",
+            "position_leverage": Decimal("10"),
+            "withdrawable": Decimal("2"),
+            "open_orders": [],
+        })
+        self.row["levels"] = [self.buy_near]
+        candidate = {
+            "side": "buy",
+            "plan": {"is_buy": True, "limit_px": Decimal("10"), "size": Decimal("1")},
+        }
+
+        deferred = worker.lifecycle_p8_submission_would_exceed_cap(
+            self.row, candidate, self.ctx
+        )
+
+        self.assertTrue(deferred)
 
 
 if __name__ == "__main__":
