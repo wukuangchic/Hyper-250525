@@ -74,6 +74,25 @@ class P8OrderCapTests(unittest.TestCase):
         self.assertEqual(self.buy_far["economic_chain_id"], "buy-far")
         self.assertEqual(self.sell_far["economic_chain_id"], "sell-far")
 
+    def test_cancelled_partial_bundle_requeues_only_exchange_remainder(self):
+        self.buy_far.update({
+            "size": "1", "p8_bundle_id": "bundle-1",
+            "p8_chain_allocations": [
+                {"economic_chain_id": "chain-a", "size": "0.4"},
+                {"economic_chain_id": "chain-b", "size": "0.6"},
+            ],
+        })
+        self.ctx["open_orders"][1]["sz"] = "0.5"
+
+        with patch("trail_worker.audit_grid_action"):
+            count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
+
+        self.assertEqual((count, changed), (2, True))
+        self.assertEqual(self.buy_far["size"], "0.5")
+        self.assertEqual(self.buy_far["p8_chain_allocations"][0]["size"], "0.2")
+        self.assertEqual(self.buy_far["p8_chain_allocations"][1]["size"], "0.3")
+        self.assertEqual(self.buy_far["status"], worker.GRID_CHAIN_DEBT_STATUS)
+
     def test_dynamic_cap_uses_maximum_of_100_and_one_hundred_times_withdrawable(self):
         self.ctx["withdrawable"] = Decimal("3")
         self.ctx["open_orders"] = [

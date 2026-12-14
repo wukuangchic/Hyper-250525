@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 from grid_economic_ledger import (
@@ -16,6 +17,41 @@ from grid_economic_ledger import (
 
 
 class GridEconomicLedgerTests(unittest.TestCase):
+    def test_p8_bundle_fill_is_allocated_to_original_chains(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            connection = connect_db(Path(directory) / "ledger.sqlite3")
+            try:
+                ingest_action_record(
+                    connection,
+                    0,
+                    {
+                        "ts": 100,
+                        "action": "grid_order_submit",
+                        "coin": "BTC",
+                        "economic_chain_id": "chain-a",
+                        "p8_chain_allocations": [
+                            {"economic_chain_id": "chain-a", "size": "0.03"},
+                            {"economic_chain_id": "chain-b", "size": "0.07"},
+                        ],
+                        "result": {"response": {"data": {"statuses": [{"resting": {"oid": 77}}]}}},
+                    },
+                )
+                ingest_fills(
+                    connection,
+                    [{
+                        "time": 200, "coin": "BTC", "oid": 77, "tid": 700,
+                        "side": "B", "dir": "Open Long", "px": "100", "sz": "0.10",
+                        "fee": "0.10", "closedPnl": "0", "crossed": False,
+                    }],
+                )
+                summaries = {item["economic_chain_id"]: item for item in chain_summaries(connection)}
+                self.assertEqual(Decimal(summaries["chain-a"]["net_size"]), Decimal("0.030"))
+                self.assertEqual(Decimal(summaries["chain-b"]["net_size"]), Decimal("0.070"))
+                self.assertEqual(Decimal(summaries["chain-a"]["fees"]), Decimal("0.030"))
+                self.assertEqual(Decimal(summaries["chain-b"]["fees"]), Decimal("0.070"))
+            finally:
+                connection.close()
+
     def test_reconciled_market_oid_is_discovered(self) -> None:
         self.assertEqual(
             result_oids({"market_oid": 10, "children": [{"oid": 11}]}),

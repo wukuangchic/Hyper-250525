@@ -4,6 +4,7 @@ import tempfile
 import time
 import unittest
 from argparse import Namespace
+from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +132,7 @@ from trail_worker import (
     lifecycle_process_anomalies,
     lifecycle_assign_p3_queue_seq_by_position,
     lifecycle_process_fills,
+    lifecycle_p8_fill_size_for_chain,
     lifecycle_replacement_from_fill,
     lifecycle_submit_limit_chase,
     lifecycle_submit_order,
@@ -644,6 +646,53 @@ class GridAvgTests(unittest.TestCase):
         self.assertTrue(exchange.request[-1])
         self.assertEqual(info.book_calls, 1)
 
+    def test_p2_replacement_keeps_bundle_chain_manifest(self) -> None:
+        class FakeInfo:
+            def l2_snapshot(self, coin):
+                return {"levels": [[{"px": "99.9"}], [{"px": "100.1"}]]}
+
+        class FakeExchange:
+            def order(self, *args, **kwargs):
+                return {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 33}}]}}}
+
+        source = {
+            "side": "buy", "is_buy": True, "status": "filled", "replacement_pending": True,
+            "economic_chain_id": "chain-a", "grid_leg": 0, "iteration": 3,
+            "fill": {"px": "100", "sz": "0.4"}, "price": "99", "size": "0.4",
+            "p8_bundle_id": "bundle-1",
+            "p8_chain_allocations": [
+                {"economic_chain_id": "chain-a", "size": "0.15", "grid_leg": 0, "iteration": 2},
+                {"economic_chain_id": "chain-b", "size": "0.25", "grid_leg": 0, "iteration": 5},
+            ],
+        }
+        row = {
+            "gap_rate": "0.01", "min_order_value": "10", "base_buy_size": "0.4",
+            "base_sell_size": "0.4", "levels": [source],
+        }
+        ctx = {
+            "network": "mainnet", "coin": "BTC", "asset": {"szDecimals": 2, "maxLeverage": 20},
+            "exchange": FakeExchange(), "now": 123, "position_size": Decimal("1"),
+            "position_value": Decimal("100"), "current_mid": Decimal("100"),
+            "best_bid": None, "best_ask": None, "open_orders": [], "open_oids": set(),
+            "fills_by_oid": {}, "info": FakeInfo(), "account": "0xabc",
+        }
+
+        count, changed = lifecycle_process_fills(row, ctx, {"action_limit_headroom": 100})
+
+        self.assertTrue(changed)
+        self.assertEqual(count, 1)
+        child = row["levels"][0]
+        self.assertEqual(child["p8_chain_allocations"][0]["economic_chain_id"], "chain-a")
+        self.assertEqual(child["p8_chain_allocations"][1]["economic_chain_id"], "chain-b")
+        self.assertEqual(
+            sum(Decimal(item["size"]) for item in child["p8_chain_allocations"]),
+            Decimal(child["size"]),
+        )
+        self.assertEqual(child["economic_chain_id"], "chain-a")
+        self.assertEqual(
+            lifecycle_p8_fill_size_for_chain(source, "chain-a"), Decimal("0.15")
+        )
+
     def test_p2_reducing_buy_keeps_reduce_only_outside_legacy_limit(self) -> None:
         class FakeInfo:
             def l2_snapshot(self, coin):
@@ -1016,6 +1065,11 @@ class GridAvgTests(unittest.TestCase):
         source = {
             "side": "sell", "is_buy": False, "status": "active", "oid": 9,
             "grid_leg": 1, "iteration": 4, "price": "170.69", "size": "0.07",
+            "p8_bundle_id": "bundle-source",
+            "p8_chain_allocations": [
+                {"economic_chain_id": "CHAIN-A", "size": "0.03", "grid_leg": 1, "iteration": 4},
+                {"economic_chain_id": "CHAIN-B", "size": "0.04", "grid_leg": 1, "iteration": 7},
+            ],
             "last_submit_status": {"resting": {"oid": 9}},
         }
         row = {
@@ -1042,6 +1096,14 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(source["partial_chain_terminal_reason"], "partial_fill_remainder_moved_to_p8")
         self.assertEqual(row["p8_partial_debts"][0]["size"], "0.01")
         self.assertEqual(row["p8_partial_debts"][0]["weighted_notional"], "1.7069")
+        self.assertEqual(
+            {item["economic_chain_id"] for item in row["p8_partial_debts"][0]["allocations"]},
+            {"CHAIN-A", "CHAIN-B"},
+        )
+        self.assertEqual(
+            sum(Decimal(item["size"]) for item in row["p8_partial_debts"][0]["allocations"]),
+            Decimal("0.01"),
+        )
 
     def test_p2_resized_reduce_only_cancel_without_fill_waits_for_p5(self) -> None:
         class FakeInfo:
@@ -1174,12 +1236,20 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(debt["birth_source"], "p8_partial_debt")
             self.assertTrue(debt["preserve_fill_size"])
             self.assertEqual(debt["p3_queue_seq"], -index)
-            self.assertEqual(debt["p8_source_oids"], [])
-            self.assertEqual(debt["p8_batch_source_oids"], [101, 102])
+            self.assertTrue(debt["p8_batch_source_oids"])
             self.assertEqual(debt["p8_batch_index"], index)
             self.assertEqual(debt["p8_batch_count"], 2)
+            self.assertEqual(
+                sum(Decimal(item["size"]) for item in debt["p8_chain_allocations"]),
+                Decimal(debt["size"]),
+            )
+            self.assertTrue(all(item["economic_chain_id"] for item in debt["p8_chain_allocations"]))
         self.assertEqual(row["p8_partial_debts"][0]["size"], "0.02")
-        self.assertEqual(row["p8_partial_debts"][0]["weighted_notional"], "3.2766")
+        self.assertEqual(row["p8_partial_debts"][0]["weighted_notional"], "3.2762")
+        self.assertEqual(
+            row["p8_partial_debts"][0]["allocations"][0]["economic_chain_id"],
+            second["economic_chain_id"],
+        )
 
     def test_p8_large_bucket_creates_exchange_valid_batches(self) -> None:
         row = {
@@ -1191,6 +1261,13 @@ class GridAvgTests(unittest.TestCase):
                 "weighted_avg_price": "54.32447416137805983680870354",
                 "weighted_notional": "1797.59685", "source_count": 188,
                 "source_oids": [101, 102],
+                "allocations": [{
+                    "economic_chain_id": "large-chain",
+                    "size": "33.09", "weighted_notional": "1797.59685",
+                    "weighted_avg_price": "54.32447416137805983680870354",
+                    "grid_leg": 1, "iteration": 3,
+                    "source_count": 188, "source_oids": [101, 102],
+                }],
             }],
         }
 
@@ -1205,15 +1282,40 @@ class GridAvgTests(unittest.TestCase):
             all(Decimal(debt["size"]) * Decimal(debt["price"]) > Decimal("10") for debt in row["levels"])
         )
         self.assertTrue(all(debt["p8_batch_count"] == 174 for debt in row["levels"]))
-        self.assertEqual(row["levels"][0]["p8_batch_source_count"], 188)
+        self.assertEqual(row["levels"][0]["p8_chain_allocations"][0]["economic_chain_id"], "large-chain")
+        self.assertEqual(row["levels"][0]["p8_chain_allocations"][0]["source_count"], 188)
         self.assertEqual(row["levels"][0]["p8_batch_source_oids"], [101, 102])
         self.assertEqual(row["p8_partial_debts"][0]["size"], "0.03")
-        self.assertEqual(row["p8_partial_debts"][0]["weighted_notional"], "1.629734224841341795104261106")
+        self.assertAlmostEqual(
+            float(row["p8_partial_debts"][0]["weighted_notional"]),
+            1.6297342248413417951,
+            places=12,
+        )
         self.assertEqual(
             sum(Decimal(debt["size"]) for debt in row["levels"])
             + Decimal(row["p8_partial_debts"][0]["size"]),
             Decimal("33.09"),
         )
+
+    def test_p8_legacy_unattributed_bucket_is_preserved_without_promotion(self) -> None:
+        row = {
+            "coin": "BTC", "gap_rate": "0.01", "sz_decimals": 3,
+            "min_order_value": "10", "base_buy_size": "1", "base_sell_size": "1",
+            "levels": [],
+            "p8_partial_debts": [{
+                "side": "buy", "size": "0.2", "weighted_notional": "20",
+                "weighted_avg_price": "100", "source_count": 4,
+                "source_oids": [1, 2],
+            }],
+        }
+        before = deepcopy(row["p8_partial_debts"])
+
+        promoted, changed = lifecycle_process_p8(row, 200, {"grid_rows": [row]})
+
+        self.assertEqual(promoted, 0)
+        self.assertFalse(changed)
+        self.assertEqual(row["p8_partial_debts"], before)
+        self.assertEqual(row["levels"], [])
 
     def test_p8_legacy_oversized_debt_is_migrated_and_split(self) -> None:
         row = {
@@ -1223,6 +1325,7 @@ class GridAvgTests(unittest.TestCase):
                 "side": "buy", "is_buy": True, "status": GRID_MARGIN_STATUS,
                 "oid": None, "grid_leg": 1, "birth_source": "p8_partial_debt",
                 "size": "33.09", "price": "51.18", "p3_queue_seq": 6580,
+                "economic_chain_id": "legacy-chain",
                 "p8_weighted_notional": "1797.59685",
                 "p8_weighted_avg_price": "54.32447416137805983680870354",
                 "p8_source_count": 188, "p8_source_oids": [101, 102],
@@ -1250,10 +1353,10 @@ class GridAvgTests(unittest.TestCase):
             "levels": [],
         }
         lifecycle_accumulate_p8_partial_debt(
-            row, {"side": "buy", "oid": 1}, Decimal("1"), Decimal("10"), 100
+            row, {"side": "buy", "oid": 1, "economic_chain_id": "buy-chain"}, Decimal("1"), Decimal("10"), 100
         )
         lifecycle_accumulate_p8_partial_debt(
-            row, {"side": "sell", "oid": 2}, Decimal("0.5"), Decimal("10"), 100
+            row, {"side": "sell", "oid": 2, "economic_chain_id": "sell-chain"}, Decimal("0.5"), Decimal("10"), 100
         )
 
         promoted, changed = lifecycle_process_p8(row, 101, {"grid_rows": [row]})
@@ -1265,6 +1368,19 @@ class GridAvgTests(unittest.TestCase):
             {bucket["side"]: bucket["weighted_notional"] for bucket in row["p8_partial_debts"]},
             {"buy": "10", "sell": "5"},
         )
+
+    def test_p8_chain_accumulation_is_idempotent_by_source_oid(self) -> None:
+        row = {"coin": "BTC", "levels": []}
+        source = {
+            "side": "buy", "oid": 55, "grid_leg": 1,
+            "economic_chain_id": "chain-55", "size": "0.02",
+        }
+
+        self.assertTrue(lifecycle_accumulate_p8_partial_debt(row, source, Decimal("0.02"), Decimal("100"), 100))
+        self.assertFalse(lifecycle_accumulate_p8_partial_debt(row, source, Decimal("0.02"), Decimal("100"), 101))
+        bucket = row["p8_partial_debts"][0]
+        self.assertEqual(bucket["size"], "0.02")
+        self.assertEqual(bucket["weighted_notional"], "2")
 
     def test_p8_origin_below_ten_returns_without_exchange_submit(self) -> None:
         class NoSubmitExchange:

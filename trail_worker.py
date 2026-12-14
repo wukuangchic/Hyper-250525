@@ -903,6 +903,7 @@ def lifecycle_p5_queued_pairs(
             not isinstance(entry, dict)
             or str(entry.get("status") or "")
             not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+            or isinstance(entry.get("p8_chain_allocations"), list)
         ):
             continue
         side = str(entry.get("side") or "")
@@ -2919,6 +2920,12 @@ def submit_grid_child_order(
     reserve_grid_exchange_actions(cache, consume_p1_budget=consume_p1_budget)
     if increment_iteration:
         order["iteration"] = lifecycle_iteration(order) + 1
+        for allocation in order.get("p8_chain_allocations") or []:
+            if isinstance(allocation, dict):
+                try:
+                    allocation["iteration"] = max(0, int(allocation.get("iteration") or 0)) + 1
+                except (TypeError, ValueError):
+                    allocation["iteration"] = 1
     result = exchange.order(
         coin,
         bool(plan["is_buy"]),
@@ -2946,6 +2953,12 @@ def submit_grid_child_order(
         source_oid=order.get("source_oid"),
         p9_source_oid=order.get("p9_source_oid"),
         p3_queue_seq=order.get("p3_queue_seq"),
+        p8_bundle_id=order.get("p8_bundle_id"),
+        p8_chain_allocations=(
+            order.get("p8_chain_allocations")
+            if isinstance(order.get("p8_chain_allocations"), list)
+            else None
+        ),
         **{
             key: order[key]
             for key in (
@@ -6866,6 +6879,29 @@ def lifecycle_fill_price_size(entry: dict[str, Any]) -> tuple[Decimal | None, De
     return price, size
 
 
+def lifecycle_p8_fill_size_for_chain(
+    entry: dict[str, Any], chain_id: str, total_filled_size: Decimal | None = None
+) -> Decimal | None:
+    """Return the fill quantity allocated to one chain inside a P8 bundle."""
+    if total_filled_size is None:
+        total_filled_size = lifecycle_fill_price_size(entry)[1]
+    allocations = entry.get("p8_chain_allocations")
+    if not isinstance(allocations, list) or not allocations or total_filled_size is None:
+        return total_filled_size
+    total_weight = Decimal("0")
+    chain_weight = Decimal("0")
+    for item in allocations:
+        if not isinstance(item, dict):
+            continue
+        size = decimal_or_none(item.get("size")) or Decimal("0")
+        total_weight += size
+        if str(item.get("economic_chain_id") or "").strip() == chain_id:
+            chain_weight += size
+    if total_weight <= 0 or chain_weight <= 0:
+        return Decimal("0")
+    return total_filled_size * chain_weight / total_weight
+
+
 def lifecycle_replacement_from_fill(
     row: dict[str, Any],
     coin: str,
@@ -7252,6 +7288,7 @@ def lifecycle_chain_net_size_before_order(
         and str(oid) in fill_oids_by_chain.get(chain_id, set())
     ):
         _fill_price, fill_size = lifecycle_fill_price_size(order)
+        fill_size = lifecycle_p8_fill_size_for_chain(order, chain_id, fill_size)
         if fill_size is None:
             return None
         is_buy = bool(order.get("is_buy")) or str(order.get("side") or "").lower() == "buy"
@@ -7929,6 +7966,7 @@ def lifecycle_terminal_candidate(
                 or entry.get("oid") is None
                 or bool(entry.get("reduce_only"))
                 or grid_order_is_never_cancel(entry)
+                or isinstance(entry.get("p8_chain_allocations"), list)
             ):
                 continue
             timestamp = grid_entry_timestamp_ms(entry) or 0
@@ -8126,6 +8164,7 @@ def lifecycle_p7_candidate(
                 or str(entry.get("status") or "") != "active"
                 or bool(entry.get("reduce_only"))
                 or grid_order_is_never_cancel(entry)
+                or isinstance(entry.get("p8_chain_allocations"), list)
             ):
                 continue
             try:
@@ -8467,6 +8506,33 @@ def lifecycle_enforce_p8_order_cap(
             })
             levels.append(entry)
 
+        # The open-order snapshot's sz is the exchange-confirmed unfilled
+        # quantity at cancellation time.  Requeue that residual, not the
+        # original submitted size; for bundles scale every chain slice by the
+        # same exact ratio before detaching the OID.
+        remaining_size = decimal_or_none(exchange_order.get("sz", exchange_order.get("size")))
+        if remaining_size is not None and remaining_size > 0:
+            set_grid_order_size_exact(entry, remaining_size)
+            if isinstance(entry.get("p8_chain_allocations"), list):
+                entry["p8_chain_allocations"] = lifecycle_p8_scaled_chain_allocations(
+                    entry["p8_chain_allocations"], remaining_size
+                )
+        elif isinstance(entry.get("p8_chain_allocations"), list):
+            # The exchange confirmed cancellation but returned no usable
+            # residual.  Preserve the bundle for manual reconciliation rather
+            # than requeueing a potentially duplicated full quantity.
+            entry["status"] = "manual_review"
+            entry["last_error"] = "P8 bundle cancel confirmed without residual size; reconciliation required"
+            entry["p8_cancelled_oid"] = oid
+            entry["oid"] = None
+            changed = True
+            cancelled_count += 1
+            audit_grid_action(
+                "grid_p8_bundle_cancel_residual_unknown", coin=coin,
+                grid_id=row.get("id"), oid=oid,
+            )
+            continue
+
         chain_id = economic_chain_id(row, entry)
         entry["p8_source_oid"] = oid
         entry["p8_cancelled_at"] = int(ctx["now"])
@@ -8551,6 +8617,76 @@ def lifecycle_p8_batch_sizes(
     return [Decimal(units) * step for units in batch_units], remainder_size
 
 
+def lifecycle_p8_scaled_chain_allocations(
+    allocations: Any, target_size: Decimal
+) -> list[dict[str, Any]]:
+    """Scale a P8 bundle's per-chain size slices without losing lineage."""
+    if not isinstance(allocations, list) or target_size <= 0:
+        return []
+    valid: list[dict[str, Any]] = []
+    total = Decimal("0")
+    for raw in allocations:
+        if not isinstance(raw, dict):
+            return []
+        chain_id = str(raw.get("economic_chain_id") or "").strip()
+        size = decimal_or_none(raw.get("size"))
+        if not chain_id or size is None or size <= 0:
+            return []
+        item = deepcopy(raw)
+        item["economic_chain_id"] = chain_id
+        item["size"] = decimal_to_plain(size)
+        valid.append(item)
+        total += size
+    if not valid or total <= 0:
+        return []
+    result: list[dict[str, Any]] = []
+    allocated = Decimal("0")
+    for index, item in enumerate(valid):
+        original = Decimal(item["size"])
+        size = target_size - allocated if index + 1 == len(valid) else target_size * original / total
+        allocated += size
+        if size <= 0:
+            continue
+        item["size"] = decimal_to_plain(size)
+        result.append(item)
+    return result
+
+
+def lifecycle_p8_split_chain_allocations(
+    allocations: list[dict[str, Any]], batch_sizes: list[Decimal]
+) -> tuple[list[list[dict[str, Any]]], list[dict[str, Any]]]:
+    """Split chain slices into physical orders in deterministic FIFO order."""
+    remaining = lifecycle_p8_scaled_chain_allocations(
+        allocations,
+        sum((decimal_or_none(item.get("size")) or Decimal("0") for item in allocations), Decimal("0")),
+    )
+    batches: list[list[dict[str, Any]]] = []
+    for batch_size in batch_sizes:
+        needed = batch_size
+        batch: list[dict[str, Any]] = []
+        while needed > 0 and remaining:
+            item = remaining[0]
+            available = decimal_or_none(item.get("size")) or Decimal("0")
+            take = min(needed, available)
+            part = deepcopy(item)
+            part["size"] = decimal_to_plain(take)
+            item_notional = decimal_or_none(item.get("weighted_notional")) or Decimal("0")
+            part_notional = item_notional * take / available if available > 0 else Decimal("0")
+            part["weighted_notional"] = decimal_to_plain(part_notional)
+            batch.append(part)
+            needed -= take
+            available -= take
+            if available <= 0:
+                remaining.pop(0)
+            else:
+                item["size"] = decimal_to_plain(available)
+                item["weighted_notional"] = decimal_to_plain(item_notional - part_notional)
+        if needed > Decimal("0.000000000001"):
+            raise ValueError("P8 batch allocation exceeded its source quantities")
+        batches.append(batch)
+    return batches, remaining
+
+
 def lifecycle_accumulate_p8_partial_debt(
     row: dict[str, Any],
     source: dict[str, Any],
@@ -8562,18 +8698,44 @@ def lifecycle_accumulate_p8_partial_debt(
     side = str(source.get("side") or "")
     if side not in {"buy", "sell"} or remaining_size <= 0 or price <= 0:
         return False
-    source_oids: list[int] = []
-    for value in source.get("p8_source_oids") or [source.get("oid")]:
-        try:
-            source_oids.append(int(value))
-        except (TypeError, ValueError):
-            continue
+    chain_allocations = lifecycle_p8_scaled_chain_allocations(
+        source.get("p8_chain_allocations"), remaining_size
+    )
+    if isinstance(source.get("p8_chain_allocations"), list) and source.get("p8_chain_allocations") and not chain_allocations:
+        return False
+    if not chain_allocations:
+        chain_id = str(source.get("economic_chain_id") or "").strip()
+        if not chain_id:
+            chain_id = economic_chain_id(row, source)
+        chain_allocations = [{
+            "economic_chain_id": chain_id,
+            "size": decimal_to_plain(remaining_size),
+            "grid_leg": lifecycle_leg(source),
+            "iteration": lifecycle_iteration(source),
+            "source_oids": list(source.get("p8_source_oids") or []),
+            "source_count": int(source.get("p8_source_count") or 0),
+        }]
+    for allocation in chain_allocations:
+        source_oids: list[int] = []
+        values = list(allocation.get("source_oids") or [])
+        values.append(source.get("oid"))
+        for value in values:
+            try:
+                source_oids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        allocation["source_oids"] = sorted(set(source_oids))
+        allocation["weighted_notional"] = decimal_to_plain(
+            (decimal_or_none(allocation.get("size")) or Decimal("0")) * price
+        )
     buckets = lifecycle_p8_buckets(row)
     bucket = next(
         (
             candidate
             for candidate in buckets
-            if isinstance(candidate, dict) and str(candidate.get("side") or "") == side
+            if isinstance(candidate, dict)
+            and str(candidate.get("side") or "") == side
+            and isinstance(candidate.get("allocations"), list)
         ),
         None,
     )
@@ -8586,27 +8748,58 @@ def lifecycle_accumulate_p8_partial_debt(
             "weighted_avg_price": "0",
             "source_count": 0,
             "source_oids": [],
+            "allocations": [],
             "created_at": now,
         }
         buckets.append(bucket)
-    known_oids = {
-        int(value)
-        for value in bucket.get("source_oids") or []
-        if isinstance(value, int) or str(value).isdigit()
+    stored = {
+        str(item.get("economic_chain_id") or ""): item
+        for item in bucket.get("allocations") or []
+        if isinstance(item, dict) and item.get("economic_chain_id")
     }
-    if source_oids and all(oid in known_oids for oid in source_oids):
+    added = False
+    for incoming in chain_allocations:
+        chain_id = str(incoming["economic_chain_id"])
+        item = stored.get(chain_id)
+        if item is None:
+            item = {
+                "economic_chain_id": chain_id,
+                "size": "0",
+                "weighted_notional": "0",
+                "weighted_avg_price": "0",
+                "grid_leg": int(incoming.get("grid_leg") or 0),
+                "iteration": int(incoming.get("iteration") or 0),
+                "source_count": 0,
+                "source_oids": [],
+            }
+            bucket["allocations"].append(item)
+            stored[chain_id] = item
+        known_oids = {int(value) for value in item.get("source_oids") or [] if str(value).isdigit()}
+        incoming_oids = {int(value) for value in incoming.get("source_oids") or [] if str(value).isdigit()}
+        if incoming_oids and incoming_oids.issubset(known_oids):
+            continue
+        old_size = decimal_or_none(item.get("size")) or Decimal("0")
+        old_notional = decimal_or_none(item.get("weighted_notional")) or Decimal("0")
+        add_size = decimal_or_none(incoming.get("size")) or Decimal("0")
+        add_notional = decimal_or_none(incoming.get("weighted_notional")) or add_size * price
+        total_chain_size = old_size + add_size
+        total_chain_notional = old_notional + add_notional
+        item["size"] = decimal_to_plain(total_chain_size)
+        item["weighted_notional"] = decimal_to_plain(total_chain_notional)
+        item["weighted_avg_price"] = decimal_to_plain(total_chain_notional / total_chain_size)
+        item["source_oids"] = sorted(known_oids.union(incoming_oids))
+        item["source_count"] = int(item.get("source_count") or 0) + int(incoming.get("source_count") or 1)
+        added = True
+    if not added:
         return False
-    old_size = decimal_or_none(bucket.get("size")) or Decimal("0")
-    old_notional = decimal_or_none(bucket.get("weighted_notional")) or Decimal("0")
-    total_size = old_size + remaining_size
-    total_notional = old_notional + remaining_size * price
+    all_allocations = [item for item in bucket["allocations"] if isinstance(item, dict)]
+    total_size = sum((decimal_or_none(item.get("size")) or Decimal("0") for item in all_allocations), Decimal("0"))
+    total_notional = sum((decimal_or_none(item.get("weighted_notional")) or Decimal("0") for item in all_allocations), Decimal("0"))
     bucket["size"] = decimal_to_plain(total_size)
     bucket["weighted_notional"] = decimal_to_plain(total_notional)
     bucket["weighted_avg_price"] = decimal_to_plain(total_notional / total_size)
-    bucket["source_count"] = int(bucket.get("source_count") or 0) + int(
-        source.get("p8_source_count") or 1
-    )
-    bucket["source_oids"] = sorted(known_oids.union(source_oids))
+    bucket["source_count"] = sum(int(item.get("source_count") or 0) for item in all_allocations)
+    bucket["source_oids"] = sorted({oid for item in all_allocations for oid in item.get("source_oids", [])})
     bucket["updated_at"] = now
     lifecycle_refresh_p8_summary(row)
     return True
@@ -8716,8 +8909,20 @@ def lifecycle_migrate_oversized_p8_debts(
             "weighted_avg_price": decimal_to_plain(average_price),
             "source_count": int(entry.get("p8_source_count") or 0),
             "source_oids": list(entry.get("p8_source_oids") or []),
+            "allocations": ([{
+                "economic_chain_id": str(entry.get("economic_chain_id") or "").strip(),
+                "size": decimal_to_plain(size),
+                "weighted_notional": decimal_to_plain(weighted_notional),
+                "weighted_avg_price": decimal_to_plain(average_price),
+                "grid_leg": lifecycle_leg(entry),
+                "iteration": lifecycle_iteration(entry),
+                "source_count": int(entry.get("p8_source_count") or 0),
+                "source_oids": list(entry.get("p8_source_oids") or []),
+            }] if str(entry.get("economic_chain_id") or "").strip() else []),
             "created_at": int(entry.get("p8_promoted_at") or now),
         }
+        if not bucket["allocations"]:
+            continue
         temporary_row = dict(row)
         temporary_row["levels"] = []
         temporary_row["p8_partial_debts"] = [bucket]
@@ -8755,7 +8960,12 @@ def lifecycle_process_p8(
     now: int,
     cache: dict[str, Any],
 ) -> tuple[int, bool]:
-    """Promote strictly-above-$10 side buckets into next-round P3 debt."""
+    """Promote chain-attributed partial debt as multi-chain P3 bundles.
+
+    Legacy aggregate buckets without per-chain allocations remain untouched:
+    their historical chain ownership cannot be inferred safely from a side and
+    an aggregate notional alone.
+    """
     buckets = lifecycle_p8_buckets(row)
     if not buckets:
         lifecycle_refresh_p8_summary(row)
@@ -8766,77 +8976,107 @@ def lifecycle_process_p8(
     coin = str(row.get("coin") or "")
     promoted = 0
     changed = False
-    for bucket in list(buckets):
-        if not isinstance(bucket, dict):
-            buckets.remove(bucket)
-            changed = True
+    for side in ("buy", "sell"):
+        side_buckets = [
+            bucket for bucket in buckets
+            if isinstance(bucket, dict)
+            and str(bucket.get("side") or "") == side
+            and isinstance(bucket.get("allocations"), list)
+        ]
+        allocations_by_chain: dict[str, dict[str, Any]] = {}
+        invalid_allocation = False
+        for bucket in side_buckets:
+            for raw in bucket.get("allocations") or []:
+                if not isinstance(raw, dict):
+                    invalid_allocation = True
+                    break
+                chain_id = str(raw.get("economic_chain_id") or "").strip()
+                chain_size = decimal_or_none(raw.get("size")) or Decimal("0")
+                chain_notional = decimal_or_none(raw.get("weighted_notional")) or Decimal("0")
+                if not chain_id or chain_size <= 0 or chain_notional <= 0:
+                    invalid_allocation = True
+                    break
+                item = allocations_by_chain.get(chain_id)
+                if item is None:
+                    item = deepcopy(raw)
+                    item["size"] = "0"
+                    item["weighted_notional"] = "0"
+                    item["source_oids"] = []
+                    item["source_count"] = 0
+                    allocations_by_chain[chain_id] = item
+                item["size"] = decimal_to_plain((decimal_or_none(item.get("size")) or Decimal("0")) + chain_size)
+                item["weighted_notional"] = decimal_to_plain((decimal_or_none(item.get("weighted_notional")) or Decimal("0")) + chain_notional)
+                item["source_count"] = int(item.get("source_count") or 0) + int(raw.get("source_count") or 0)
+                item["source_oids"] = sorted(set(item.get("source_oids") or []).union(raw.get("source_oids") or []))
+            if invalid_allocation:
+                break
+        if invalid_allocation:
             continue
-        size = decimal_or_none(bucket.get("size")) or Decimal("0")
-        weighted_notional = decimal_or_none(bucket.get("weighted_notional")) or Decimal("0")
-        side = str(bucket.get("side") or "")
-        if size <= 0 or weighted_notional <= MIN_NOTIONAL or side not in {"buy", "sell"}:
+        allocations = list(allocations_by_chain.values())
+        size = sum((decimal_or_none(item.get("size")) or Decimal("0") for item in allocations), Decimal("0"))
+        weighted_notional = sum((decimal_or_none(item.get("weighted_notional")) or Decimal("0") for item in allocations), Decimal("0"))
+        if size <= 0 or weighted_notional <= MIN_NOTIONAL or not allocations:
             continue
         average_price = weighted_notional / size
         price = rounded_perp_price(average_price, sz_decimals)
         if price <= 0 or size * price <= MIN_NOTIONAL:
             continue
-        batch_sizes, remainder_size = lifecycle_p8_batch_sizes(size, price, sz_decimals)
+        batch_sizes, _unused_remainder = lifecycle_p8_batch_sizes(size, price, sz_decimals)
         if not batch_sizes:
             continue
+        batch_allocations, remaining_allocations = lifecycle_p8_split_chain_allocations(allocations, batch_sizes)
         batch_count = len(batch_sizes)
-        source_count = int(bucket.get("source_count") or 0)
-        source_oids = list(bucket.get("source_oids") or [])
-        for batch_index, batch_size in enumerate(batch_sizes, start=1):
-            batch_notional = weighted_notional * batch_size / size
+        for batch_index, (batch_size, batch_manifest) in enumerate(zip(batch_sizes, batch_allocations), start=1):
+            if sum((decimal_or_none(item.get("size")) or Decimal("0") for item in batch_manifest), Decimal("0")) != batch_size:
+                raise ValueError("P8 bundle allocation quantity does not match its order size")
             order = grid_order_entry(
-                row,
-                coin,
-                asset,
-                side == "buy",
-                price,
-                False,
-                size=batch_size,
-                gap=Decimal(str(row["gap_rate"])),
-                preserve_size=True,
+                row, coin, asset, side == "buy", price, False,
+                size=batch_size, gap=Decimal(str(row["gap_rate"])), preserve_size=True,
             )
-            order.update(
-                {
-                    "status": GRID_CHAIN_DEBT_STATUS,
-                    "oid": None,
-                    "grid_leg": 1,
-                    "birth_source": "p8_partial_debt",
-                    "preserve_fill_size": True,
-                    "p8_promoted_at": now,
-                    "p8_weighted_notional": decimal_to_plain(batch_notional),
-                    "p8_weighted_avg_price": decimal_to_plain(average_price),
-                    # Keep aggregate provenance outside p8_source_oids for
-                    # split batches.  Reusing the same source OIDs on every
-                    # batch would make a later failed batch look duplicated
-                    # when it returns to the P8 accumulator.
-                    "p8_source_count": source_count if batch_count == 1 else 0,
-                    "p8_source_oids": source_oids if batch_count == 1 else [],
-                    "p8_batch_source_count": source_count,
-                    "p8_batch_source_oids": source_oids,
-                    "p8_batch_index": batch_index,
-                    "p8_batch_count": batch_count,
-                    "p8_batch_total_size": decimal_to_plain(size),
-                    "p8_batch_total_notional": decimal_to_plain(weighted_notional),
-                    "chain_debt_at": now,
-                }
-            )
-            lifecycle_assign_p3_queue_tail_seqs(
-                [order], cache, row, reason="P8 累积的最小金额余量达到恢复门槛"
-            )
+            primary = batch_manifest[0]
+            order.update({
+                "economic_chain_id": str(primary["economic_chain_id"]),
+                "p8_chain_allocations": batch_manifest,
+                "p8_bundle_id": f"p8-{uuid.uuid4().hex}",
+                "status": GRID_CHAIN_DEBT_STATUS,
+                "oid": None,
+                "grid_leg": int(primary.get("grid_leg") or 1),
+                "iteration": int(primary.get("iteration") or 0),
+                "birth_source": "p8_partial_debt",
+                "preserve_fill_size": True,
+                "p8_promoted_at": now,
+                "p8_weighted_notional": decimal_to_plain(batch_size * price),
+                "p8_weighted_avg_price": decimal_to_plain(average_price),
+                "p8_batch_index": batch_index,
+                "p8_batch_count": batch_count,
+                "p8_batch_total_size": decimal_to_plain(size),
+                "p8_batch_total_notional": decimal_to_plain(weighted_notional),
+                "p8_batch_source_oids": sorted({oid for item in batch_manifest for oid in item.get("source_oids", [])}),
+                "chain_debt_at": now,
+            })
+            lifecycle_assign_p3_queue_tail_seqs([order], cache, row, reason="P8 按原经济链分配汇总部分成交余量")
             levels.append(order)
             promoted += 1
-        if remainder_size > 0:
-            remainder_notional = weighted_notional * remainder_size / size
-            bucket["size"] = decimal_to_plain(remainder_size)
-            bucket["weighted_notional"] = decimal_to_plain(remainder_notional)
-            bucket["weighted_avg_price"] = decimal_to_plain(average_price)
-            bucket["updated_at"] = now
-        else:
+
+        # Replace only the attributable buckets.  Buckets without allocations
+        # are legacy records and deliberately remain frozen for reconciliation.
+        for bucket in side_buckets:
             buckets.remove(bucket)
+        if remaining_allocations:
+            remaining_size = sum((decimal_or_none(item.get("size")) or Decimal("0") for item in remaining_allocations), Decimal("0"))
+            remaining_notional = sum((decimal_or_none(item.get("weighted_notional")) or Decimal("0") for item in remaining_allocations), Decimal("0"))
+            buckets.append({
+                "side": side,
+                "is_buy": side == "buy",
+                "size": decimal_to_plain(remaining_size),
+                "weighted_notional": decimal_to_plain(remaining_notional),
+                "weighted_avg_price": decimal_to_plain(remaining_notional / remaining_size),
+                "source_count": sum(int(item.get("source_count") or 0) for item in remaining_allocations),
+                "source_oids": sorted({oid for item in remaining_allocations for oid in item.get("source_oids", [])}),
+                "allocations": remaining_allocations,
+                "created_at": min(int(bucket.get("created_at") or now) for bucket in side_buckets),
+                "updated_at": now,
+            })
         changed = True
     lifecycle_refresh_p8_summary(row)
     return promoted, changed
@@ -8997,6 +9237,9 @@ def lifecycle_process_fills(
         position_value = decimal_or_none(ctx.get("position_value")) or Decimal("0")
         net_size_before = net_size_before_by_entry.get(id(source))
         _source_fill_price, source_fill_size = lifecycle_fill_price_size(source)
+        source_fill_size = lifecycle_p8_fill_size_for_chain(
+            source, str(source.get("economic_chain_id") or "").strip(), source_fill_size
+        )
         net_size_after_fill = None
         if net_size_before is not None and source_fill_size is not None:
             source_fill_is_buy = bool(source.get("is_buy")) or str(
@@ -9041,6 +9284,20 @@ def lifecycle_process_fills(
         if child is None:
             source["last_error"] = "filled lifecycle order could not build its replacement"
             continue
+        source_allocations = source.get("p8_chain_allocations")
+        if isinstance(source_allocations, list) and source_allocations:
+            child_size = decimal_or_none(child.get("size")) or Decimal("0")
+            child["p8_chain_allocations"] = lifecycle_p8_scaled_chain_allocations(
+                source_allocations, child_size
+            )
+            if child["p8_chain_allocations"]:
+                child["p8_bundle_id"] = f"p8-{uuid.uuid4().hex}"
+                child["economic_chain_id"] = str(
+                    child["p8_chain_allocations"][0]["economic_chain_id"]
+                )
+                for allocation in child["p8_chain_allocations"]:
+                    allocation["grid_leg"] = int(child.get("grid_leg") or 0)
+                    allocation["iteration"] = int(allocation.get("iteration") or 0)
         replacement_reduces_position = grid_order_reduces_position(
             child, ctx["position_size"]
         )

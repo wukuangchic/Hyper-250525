@@ -317,6 +317,44 @@ def map_order(
     )
 
 
+def map_fill_chain_allocations(
+    connection: sqlite3.Connection,
+    oid: str,
+    raw_allocations: Any,
+    ts: int,
+) -> int:
+    """Persist normalized chain weights for one multi-chain exchange OID."""
+    if not isinstance(raw_allocations, list):
+        return 0
+    weights: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
+    for item in raw_allocations:
+        if not isinstance(item, dict):
+            continue
+        chain_id = str(item.get("economic_chain_id") or "").strip()
+        size = decimal_value(item.get("size"))
+        if chain_id and size > 0:
+            weights[chain_id] += size
+    total_weight = sum(weights.values(), Decimal("0"))
+    if total_weight <= 0:
+        return 0
+    for chain_id, size in weights.items():
+        connection.execute(
+            """
+            INSERT INTO fill_chain_allocations(
+                source_oid, economic_chain_id, allocation_size,
+                child_oid, birth_slot, created_ts
+            ) VALUES(?, ?, ?, NULL, NULL, ?)
+            ON CONFLICT(source_oid, economic_chain_id) DO UPDATE SET
+                allocation_size = excluded.allocation_size,
+                child_oid = excluded.child_oid,
+                birth_slot = excluded.birth_slot,
+                created_ts = excluded.created_ts
+            """,
+            (str(oid), chain_id, decimal_text(size / total_weight), ts),
+        )
+    return len(weights)
+
+
 def ingest_action_record(
     connection: sqlite3.Connection,
     offset: int,
@@ -343,6 +381,15 @@ def ingest_action_record(
     )
     for oid in oids:
         map_order(connection, oid, chain_id, action, ts)
+    # A P8 bundle is one exchange order backed by several independent
+    # economic chains.  Persist its allocation manifest before fills arrive;
+    # chain_summaries then prorates each later fill, fee and cash flow across
+    # the original chains using these quantities.
+    if action == "grid_order_submit":
+        raw_allocations = record.get("p8_chain_allocations")
+        if isinstance(raw_allocations, list) and oids:
+            for oid in oids:
+                map_fill_chain_allocations(connection, oid, raw_allocations, ts)
     if action == "grid_birth_materialized":
         children = record.get("children")
         if isinstance(children, list):
@@ -473,6 +520,10 @@ def ingest_state(connection: sqlite3.Connection, path: Path) -> int:
                 or ""
             ).strip() or None
             map_order(connection, str(entry["oid"]), chain_id, "grid_state", now)
+            if isinstance(entry.get("p8_chain_allocations"), list):
+                map_fill_chain_allocations(
+                    connection, str(entry["oid"]), entry["p8_chain_allocations"], now
+                )
             mapped += 1
     return mapped
 
