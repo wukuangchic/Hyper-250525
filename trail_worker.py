@@ -10136,9 +10136,13 @@ def lifecycle_submit_limit_chase(row: dict[str, Any], ctx: dict[str, Any], cache
 
 
 def lifecycle_p0_reduce_candidate(
-    row: dict[str, Any], position_size: Decimal, current_mid: Decimal, open_oids: set[int]
+    row: dict[str, Any],
+    position_size: Decimal,
+    current_mid: Decimal,
+    open_oids: set[int],
+    market_limit_px: Decimal,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Choose this coin's oldest queued reduction, then its farthest live reduction."""
+    """Choose the oldest queued reduction above exchange minimum, then farthest live one."""
     reduce_side = reduce_side_for_position(position_size)
     if reduce_side is None:
         return None, None
@@ -10151,6 +10155,9 @@ def lifecycle_p0_reduce_candidate(
             or str(entry.get("side") or "") != reduce_side
             or not grid_order_reduces_position(entry, position_size)
         ):
+            continue
+        size = decimal_or_none(entry.get("size"))
+        if size is None or size <= 0 or size * market_limit_px <= MIN_NOTIONAL:
             continue
         try:
             seq = int(entry.get("p3_queue_seq"))
@@ -10174,6 +10181,9 @@ def lifecycle_p0_reduce_candidate(
         except (TypeError, ValueError):
             continue
         if oid not in open_oids:
+            continue
+        size = decimal_or_none(entry.get("size"))
+        if size is None or size <= 0 or size * market_limit_px <= MIN_NOTIONAL:
             continue
         price = decimal_or_none(entry.get("price", entry.get("limit_px")))
         if price is None or price <= 0:
@@ -10608,7 +10618,11 @@ def lifecycle_p0_reconcile_existing_chain_reductions(
                     continue
                 intent["stage"] = "filled_waiting_for_fill_details"
                 continue
-            if grid_order_status_is_cancelled(status) or status_name.lower() in {"rejected", "margincanceled"}:
+            if grid_order_status_is_cancelled(status) or status_name.lower() in {
+                "rejected",
+                "margincanceled",
+                "mintradentlrejected",
+            }:
                 # IOC orders may end canceled after a partial execution. Keep
                 # the confirmed fill in P2 before restoring any remainder.
                 if oid > 0 and lifecycle_p0_fill_for_oid(ctx, oid) is not None:
@@ -10646,8 +10660,22 @@ def lifecycle_p0_trigger_existing_chain_reduce(
 ) -> bool:
     ctx["row"] = row
     ctx["cache"] = cache
+    reduce_side = reduce_side_for_position(ctx["position_size"])
+    if reduce_side is None:
+        return False
+    is_buy = reduce_side == "buy"
+    sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
+    slippage = Decimal(str(row.get("slippage") or DEFAULT_SLIPPAGE))
+    limit_px = rounded_perp_price(
+        Decimal(str(ctx["exchange"]._slippage_price(
+            ctx["coin"], is_buy, float(slippage), float(ctx["current_mid"])
+        ))),
+        sz_decimals,
+    )
+    if limit_px <= 0:
+        return False
     entry, source = lifecycle_p0_reduce_candidate(
-        row, ctx["position_size"], ctx["current_mid"], ctx["open_oids"]
+        row, ctx["position_size"], ctx["current_mid"], ctx["open_oids"], limit_px
     )
     if entry is None or source is None:
         audit_grid_action(
@@ -10669,18 +10697,7 @@ def lifecycle_p0_trigger_existing_chain_reduce(
             size=entry.get("size"),
         )
         return False
-    sz_decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
     side = str(entry.get("side") or "")
-    is_buy = side == "buy"
-    slippage = Decimal(str(row.get("slippage") or DEFAULT_SLIPPAGE))
-    limit_px = rounded_perp_price(
-        Decimal(str(ctx["exchange"]._slippage_price(
-            ctx["coin"], is_buy, float(slippage), float(ctx["current_mid"])
-        ))),
-        sz_decimals,
-    )
-    if limit_px <= 0:
-        return False
     chain_id = economic_chain_id(row, entry)
     intent = {
         "cloid": str(Cloid.from_int(uuid.uuid4().int)),

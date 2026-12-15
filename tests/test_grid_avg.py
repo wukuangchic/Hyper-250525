@@ -130,6 +130,8 @@ from trail_worker import (
     lifecycle_reconcile_birth_intents,
     lifecycle_row_account_key,
     lifecycle_process_anomalies,
+    lifecycle_p0_reduce_candidate,
+    lifecycle_p0_reconcile_existing_chain_reductions,
     lifecycle_assign_p3_queue_seq_by_position,
     lifecycle_process_fills,
     lifecycle_p8_fill_size_for_chain,
@@ -1977,6 +1979,78 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(remainder[0]["p3_queue_seq"], 3)
         self.assertNotIn("birth_market_intents", updated)
 
+    def test_p0_skips_under_minimum_chain_and_selects_oldest_eligible_chain(self) -> None:
+        row = {
+            "levels": [
+                {
+                    "side": "sell", "is_buy": False, "size": "0.3",
+                    "status": "chain_debt", "p3_queue_seq": 1,
+                    "economic_chain_id": "under-minimum",
+                },
+                {
+                    "side": "sell", "is_buy": False, "size": "0.34",
+                    "status": "chain_debt", "p3_queue_seq": 5,
+                    "economic_chain_id": "eligible-later",
+                },
+                {
+                    "side": "sell", "is_buy": False, "size": "0.36",
+                    "status": "margin", "p3_queue_seq": 8,
+                    "economic_chain_id": "eligible-last",
+                },
+            ],
+        }
+
+        entry, source = lifecycle_p0_reduce_candidate(
+            row, Decimal("0.9"), Decimal("29.7"), set(), Decimal("29.704")
+        )
+
+        self.assertEqual(source, "p3")
+        self.assertEqual(entry["economic_chain_id"], "eligible-later")
+
+    def test_p0_min_trade_notional_rejection_restores_original_chain_and_seq(self) -> None:
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "network": "mainnet", "account": "0xabc", "coin": "xyz:SOXL",
+            "levels": [
+                {
+                    "side": "sell", "is_buy": False, "size": "0.3",
+                    "status": "p0_market_pending", "economic_chain_id": "source-chain",
+                    "p0_market_intent": {
+                        "cloid": "0x00000000000000000000000000000001",
+                        "stage": "awaiting_reconcile", "source": "p3",
+                        "side": "sell", "size": "0.3", "limit_px": "29.704",
+                        "original_status": "chain_debt", "original_seq": 123,
+                        "p3_queue_seq": 123, "created_at": 100,
+                    },
+                },
+            ],
+        }
+        class FakeInfo:
+            def query_order_by_cloid(self, account, cloid):
+                return {"order": {"status": "minTradeNtlRejected"}}
+
+        ctx = {
+            "row": row, "cache": {}, "info": FakeInfo(), "account": "0xabc",
+            "coin": "xyz:SOXL",
+            "now": 200, "position_size": Decimal("0.9"),
+        }
+
+        with (
+            patch("trail_worker.audit_grid_action"),
+            patch("trail_worker.persist_lifecycle_intent"),
+        ):
+            blocked, changed = lifecycle_p0_reconcile_existing_chain_reductions(
+                row, ctx, ctx["cache"]
+            )
+
+        self.assertTrue(blocked)
+        self.assertTrue(changed)
+        restored = row["levels"][0]
+        self.assertEqual(restored["status"], "chain_debt")
+        self.assertEqual(restored["p3_queue_seq"], 123)
+        self.assertEqual(restored["economic_chain_id"], "source-chain")
+        self.assertNotIn("p0_market_intent", restored)
+
     def test_p0_active_fallback_cancels_farthest_reduction_and_keeps_size(self) -> None:
         class FakeExchange:
             def __init__(self):
@@ -2044,6 +2118,10 @@ class GridAvgTests(unittest.TestCase):
         )
 
     def test_p0_protects_opposite_inventory_without_p10_dispatch(self) -> None:
+        class FakeExchange:
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return reference_price
+
         row = {
             "type": "grid", "status": "active", "grid_lifecycle_version": 2,
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
@@ -2053,7 +2131,7 @@ class GridAvgTests(unittest.TestCase):
         }
         ctx = {
             "network": "mainnet", "account": "0xabc", "coin": "BTC",
-            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": object(),
+            "asset": {"szDecimals": 2, "maxLeverage": 20}, "exchange": FakeExchange(),
             "info": object(), "now": 123, "now_ms": 123000,
             "position_size": Decimal("-1"), "position_value": Decimal("100"),
             "current_mid": Decimal("100"), "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
