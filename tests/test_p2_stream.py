@@ -1,0 +1,257 @@
+import concurrent.futures
+import copy
+import tempfile
+import unittest
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import p2_stream_worker as stream
+import trail_worker as worker
+from simple_hyper import p2_events as inbox
+from simple_hyper.p2_coordination import periodic_gate, periodic_waiting
+from grid_economic_ledger import connect_db
+
+
+def fill(oid=9, tid=1, sz="0.1", px="100"):
+    return {"coin": "BTC", "oid": oid, "tid": tid, "sz": sz, "px": px,
+            "time": 1000 + tid, "side": "B", "fee": "0.01"}
+
+
+def status(name="filled", original="0.3", remaining="0"):
+    return {"status": "order", "order": {"status": name, "order": {
+        "oid": 9, "origSz": original, "sz": remaining, "coin": "BTC"}}}
+
+
+class InboxTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "events.sqlite3"
+
+    def test_duplicate_and_revision_during_lease(self):
+        self.assertEqual(inbox.ingest(self.path, "mainnet", "0xABC", "fill", [fill(), fill()]), 1)
+        job = inbox.claim(self.path)
+        self.assertIsNone(inbox.claim(self.path))
+        inbox.ingest(self.path, "mainnet", "0xabc", "fill", [fill(tid=2)])
+        inbox.settle(self.path, job, done=True)
+        next_job = inbox.claim(self.path)
+        self.assertEqual(next_job["revision"], 2)
+        self.assertEqual(len(inbox.fills_for(self.path, next_job)), 2)
+        inbox.settle(self.path, next_job, done=True)
+        self.assertIsNone(inbox.claim(self.path))
+
+    def test_many_events_three_consumers(self):
+        inbox.ingest(self.path, "mainnet", "account", "fill", [fill(oid=i, tid=i) for i in range(1, 25)])
+        def consume(_):
+            ids = []
+            while (job := inbox.claim(self.path)) is not None:
+                ids.append(job["oid"])
+                inbox.settle(self.path, job, done=True)
+            return ids
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            ids = sum(pool.map(consume, range(3)), [])
+        self.assertEqual(sorted(ids), list(range(1, 25)))
+
+    def test_weighted_fills_deduplicate(self):
+        merged = inbox.aggregate_fills([fill(), fill(), fill(tid=2, sz="0.2", px="103")])
+        self.assertEqual(Decimal(merged["sz"]), Decimal("0.3"))
+        self.assertEqual(Decimal(merged["px"]), Decimal("102"))
+        self.assertEqual(Decimal(merged["fee"]), Decimal("0.02"))
+        self.assertIsNone(inbox.aggregate_fills([fill(sz="NaN")]))
+
+    def test_order_update_and_restart(self):
+        update = {"order": {"oid": 9}, "status": "canceled", "statusTimestamp": 42}
+        inbox.ingest(self.path, "mainnet", "a", "order", [update])
+        self.assertTrue(inbox.has_ready(self.path))
+        job = inbox.claim(self.path)
+        inbox.settle(self.path, job, done=False, delay=0)
+        self.assertIsNotNone(inbox.claim(self.path))
+
+    def test_health_requires_matching_account_and_recent_full_scan(self):
+        accounts = {("mainnet", "0xabc")}
+        inbox.mark_health(self.path, "mainnet", "0xABC", connected=True)
+        self.assertFalse(inbox.scan_can_wait(self.path, accounts))
+        inbox.mark_full_scan(self.path, accounts)
+        self.assertTrue(inbox.scan_can_wait(self.path, accounts))
+        self.assertFalse(inbox.scan_can_wait(self.path, {("mainnet", "other")}))
+        inbox.mark_health(self.path, "mainnet", "0xabc", connected=False)
+        self.assertFalse(inbox.scan_can_wait(self.path, accounts))
+        inbox.mark_health(self.path, "mainnet", "0xabc", connected=True)
+        self.assertFalse(inbox.scan_can_wait(self.path, accounts))
+
+    def test_periodic_priority_gate(self):
+        gate = self.path.with_suffix(".lock")
+        self.assertFalse(periodic_waiting(gate))
+        with periodic_gate(gate) as acquired:
+            self.assertTrue(acquired)
+            self.assertTrue(periodic_waiting(gate))
+            with periodic_gate(gate) as second:
+                self.assertFalse(second)
+        self.assertFalse(periodic_waiting(gate))
+
+
+class DurableSubmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.source = {"oid": 9, "status": "filled", "replacement_pending": True}
+        self.child = {"side": "sell", "size": "0.3", "price": "100",
+                      "economic_chain_id": "chain", "source_oid": 9,
+                      "plan": {"is_buy": False, "size": "0.3", "limit_px": "100",
+                               "order_type": {"limit": {"tif": "Alo"}}, "reduce_only": True}}
+        self.row = {"id": "grid", "levels": [self.source]}
+        self.cache = {"grid_rows": [self.row], "p2_submission_source": self.source}
+        self.saved = []
+        self.patches = [
+            patch.object(worker, "reserve_grid_exchange_actions"),
+            patch.object(worker, "persist_lifecycle_intent", side_effect=lambda c: self.saved.append(copy.deepcopy(c["grid_rows"]))),
+            patch.object(worker, "audit_grid_action"),
+            patch.object(worker, "log_event"),
+        ]
+        for p in self.patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_timeout_keeps_intent_and_reconciles_without_resubmit(self):
+        exchange = Mock()
+        exchange.order.side_effect = TimeoutError()
+        with self.assertRaises(worker.P2SubmissionUncertain):
+            worker.submit_grid_child_order(exchange, "BTC", self.child, self.cache)
+        self.assertIn("p2_replacement_intent", self.saved[0][0]["levels"][0])
+        cloid = self.source["p2_replacement_intent"]["cloid"]
+        self.assertEqual(str(exchange.order.call_args.kwargs["cloid"]), cloid)
+        info = Mock()
+        info.query_order_by_cloid.return_value = {"status": "order", "order": {
+            "status": "open", "order": {"oid": 88}}}
+        self.assertTrue(worker.lifecycle_reconcile_p2_intents(
+            self.row, {"info": info, "account": "a", "coin": "BTC", "now": 5}, self.cache))
+        self.assertEqual(self.row["levels"][0]["oid"], 88)
+        self.assertEqual(self.row["levels"][0]["economic_chain_id"], "chain")
+        exchange.order.assert_called_once()
+
+    def test_unknown_status_never_resubmits(self):
+        self.source["p2_replacement_intent"] = {"cloid": "0x" + "1" * 32, "child": self.child}
+        info = Mock()
+        info.query_order_by_cloid.return_value = {"status": "unknownOid"}
+        self.assertFalse(worker.lifecycle_reconcile_p2_intents(
+            self.row, {"info": info, "account": "a", "coin": "BTC", "now": 5}, self.cache))
+        self.assertIn("p2_replacement_intent", self.source)
+
+    def test_explicit_rejection_clears_intent(self):
+        exchange = Mock()
+        exchange.order.return_value = {"status": "ok", "response": {"data": {
+            "statuses": [{"error": "Post only order would have immediately matched"}]}}}
+        with self.assertRaises(worker.GridPostOnlyRejected):
+            worker.submit_grid_child_order(exchange, "BTC", self.child, self.cache)
+        self.assertNotIn("p2_replacement_intent", self.source)
+
+    def test_success_keeps_intent_until_state_commit(self):
+        exchange = Mock()
+        exchange.order.return_value = {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 88}}]}}}
+        result = worker.submit_grid_child_order(exchange, "BTC", self.child, self.cache)
+        self.assertEqual(result[:2], (88, "active"))
+        self.assertIn("p2_replacement_intent", self.source)
+
+
+class LedgerAndDispatchTests(unittest.TestCase):
+    def test_real_p2_commits_ledger_before_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "ledger.sqlite3"
+            connect_db(ledger).close()
+            source = {"oid": 9, "status": "active", "side": "buy", "is_buy": True,
+                      "size": "0.3", "grid_leg": 0, "economic_chain_id": "chain"}
+            row = {"id": "g", "levels": [source]}
+            ctx = {"coin": "BTC", "account": "a", "asset": {}, "exchange": Mock(),
+                   "info": Mock(), "now": 123, "position_size": Decimal(0),
+                   "position_value": Decimal(0), "current_mid": Decimal(100),
+                   "best_bid": None, "best_ask": None, "open_orders": [], "open_oids": set(),
+                   "fills_by_oid": {9: inbox.aggregate_fills([fill(), fill(tid=2, sz="0.2")])}}
+            ctx["info"].query_order_by_oid.return_value = status()
+            cache = {"grid_rows": [row], "p2_durable_submissions": True,
+                     "p2_event_raw_fills": [fill(), fill(tid=2, sz="0.2")]}
+            def submit(*args, **kwargs):
+                db = connect_db(ledger)
+                self.assertEqual(db.execute("SELECT count(*) FROM fills").fetchone()[0], 2)
+                db.close()
+                self.assertIs(cache["p2_submission_source"], source)
+                return "submitted"
+            with patch.object(worker, "ECONOMIC_LEDGER_DB_PATH", ledger), \
+                 patch.object(worker, "lifecycle_chain_net_size_before_order", return_value=Decimal(0)), \
+                 patch.object(worker, "lifecycle_replacement_from_fill", return_value={"side": "sell", "is_buy": False}), \
+                 patch.object(worker, "lifecycle_ensure_context_book"), \
+                 patch.object(worker, "set_grid_order_reduce_only"), \
+                 patch.object(worker, "lifecycle_submit_order", side_effect=submit), \
+                 patch.object(worker, "audit_grid_action"), \
+                 patch.object(worker, "persist_lifecycle_intent"):
+                count, changed = worker.lifecycle_process_fills(row, ctx, cache, {9})
+            self.assertEqual(count, 1)
+            self.assertTrue(changed)
+            self.assertNotIn("p2_submission_source", cache)
+            self.assertEqual(len(row["levels"]), 1)
+            self.assertEqual(row["levels"][0]["side"], "sell")
+
+    def test_ledger_idempotence_and_chain_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+            db = connect_db(path)
+            db.close()
+            config = SimpleNamespace(ECONOMIC_LEDGER_DB_PATH=path)
+            source = {"oid": 9, "economic_chain_id": "chain"}
+            stream.record_fills_in_ledger(config, source, [fill(), fill(tid=2)])
+            stream.record_fills_in_ledger(config, source, [fill(), fill(tid=2)])
+            db = connect_db(path)
+            self.assertEqual(db.execute("SELECT count(*) FROM fills").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM fills WHERE economic_chain_id='chain'").fetchone()[0], 2)
+            db.close()
+            with self.assertRaises(ValueError):
+                stream.record_fills_in_ledger(config, dict(source, economic_chain_id="other"), [fill()])
+
+    def test_partial_fill_waits_for_complete_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            inbox.ingest(path, "mainnet", "a", "fill", [fill()])
+            job = inbox.claim(path)
+            info = Mock()
+            info.user_fills_by_time.return_value = [fill()]
+            ctx = {"account": "a", "coin": "BTC", "info": info, "open_oids": set(), "fills_by_oid": {}}
+            rows = [{"type": "grid", "status": "active", "network": "mainnet", "levels": [
+                {"oid": 9, "status": "active", "economic_chain_id": "chain"}]}]
+            with patch.object(worker, "lifecycle_context", return_value=ctx), \
+                 patch.object(worker, "lifecycle_order_status_by_oid", return_value=status()), \
+                 patch.object(worker, "lifecycle_process_fills") as process:
+                self.assertFalse(stream.process_job_locked(rows, worker, path, job))
+                process.assert_not_called()
+
+    def test_open_partial_does_not_replace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            inbox.ingest(path, "mainnet", "a", "fill", [fill()])
+            job = inbox.claim(path)
+            ctx = {"account": "a", "coin": "BTC", "open_oids": {9}, "fills_by_oid": {}}
+            rows = [{"type": "grid", "status": "active", "levels": [
+                {"oid": 9, "status": "active", "economic_chain_id": "chain"}]}]
+            with patch.object(worker, "lifecycle_context", return_value=ctx), \
+                 patch.object(worker, "lifecycle_order_status_by_oid", return_value=status("open", "0.3", "0.2")), \
+                 patch.object(worker, "lifecycle_process_fills") as process:
+                self.assertTrue(stream.process_job_locked(rows, worker, path, job))
+                process.assert_not_called()
+
+    def test_terminal_fill_passes_raw_trades_to_existing_p2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            inbox.ingest(path, "mainnet", "a", "fill", [fill(), fill(tid=2, sz="0.2", px="103")])
+            job = inbox.claim(path)
+            ctx = {"account": "a", "coin": "BTC", "open_oids": set(), "fills_by_oid": {}}
+            rows = [{"type": "grid", "status": "active", "levels": [
+                {"oid": 9, "status": "active", "economic_chain_id": "chain"}]}]
+            with patch.object(worker, "lifecycle_context", return_value=ctx), \
+                 patch.object(worker, "lifecycle_order_status_by_oid", return_value=status()), \
+                 patch.object(worker, "save_server_batch"), \
+                 patch.object(worker, "lifecycle_process_fills", side_effect=lambda r, c, cache, ids: r["levels"].clear()) as process:
+                self.assertTrue(stream.process_job_locked(rows, worker, path, job))
+                self.assertEqual(Decimal(ctx["fills_by_oid"][9]["sz"]), Decimal("0.3"))
+                self.assertEqual(len(process.call_args.args[2]["p2_event_raw_fills"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

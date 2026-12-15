@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Persistent P2 feed and bounded consumers. All trading-state writes share the worker lock."""
+from __future__ import annotations
+
+import argparse
+import json
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from simple_hyper import p2_events as inbox
+
+
+def inbox_path() -> Path:
+    from hl_order import RUNTIME_DIR
+    return RUNTIME_DIR / "p2-events.sqlite3"
+
+
+def order_data(response: Any) -> dict[str, Any]:
+    wrapper = response.get("order") if isinstance(response, dict) else None
+    data = wrapper.get("order") if isinstance(wrapper, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def expected_fill_size(worker: Any, response: Any) -> Any:
+    data = order_data(response)
+    original = worker.decimal_or_none(data.get("origSz"))
+    remaining = worker.decimal_or_none(data.get("sz"))
+    status = worker.grid_order_status_name(response).lower()
+    if status == "filled":
+        return original
+    if worker.grid_order_status_is_cancelled(response) and original is not None and remaining is not None:
+        return original - remaining
+    return None
+
+
+def record_fills_in_ledger(worker: Any, source: dict[str, Any], fills: list[dict[str, Any]]) -> None:
+    """Commit the actual trades before creating their replacement."""
+    from grid_economic_ledger import (
+        connect_db, ingest_fills, map_fill_chain_allocations, map_order,
+    )
+    chain = str(source.get("economic_chain_id") or "").strip()
+    if not chain or not worker.ECONOMIC_LEDGER_DB_PATH.is_file():
+        raise ValueError("economic ledger or chain unavailable")
+    db = connect_db(worker.ECONOMIC_LEDGER_DB_PATH)
+    try:
+        # SQLite serializes this short transaction with the scheduled ledger
+        # sync. Its process lock covers sync runs and may span network I/O.
+        db.execute("PRAGMA busy_timeout=2000")
+        db.execute("BEGIN IMMEDIATE")
+        oid = str(source["oid"])
+        existing = db.execute("SELECT economic_chain_id FROM order_map WHERE oid=?", (oid,)).fetchone()
+        if existing and existing[0] and str(existing[0]) != chain:
+            raise ValueError("ledger chain mismatch")
+        map_order(db, oid, chain, "grid_state", int(time.time()))
+        map_fill_chain_allocations(db, oid, source.get("p8_chain_allocations"), int(time.time()))
+        ingest_fills(db, fills)
+        db.execute("UPDATE fills SET economic_chain_id=?, origin_action='grid_state' WHERE oid=? AND economic_chain_id IS NULL", (chain, oid))
+        db.commit()
+    finally:
+        db.close()
+
+
+def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any]) -> bool:
+    """Caller holds server_batch_lock. Return False when evidence is incomplete."""
+    oid = int(job["oid"])
+    matches = []
+    for row in rows:
+        if not worker.grid_row_recoverable_from_error(row) or str(row.get("network") or "mainnet") != job["network"]:
+            continue
+        for entry in row.get("levels") or []:
+            if isinstance(entry, dict) and str(entry.get("oid")) == str(oid):
+                if entry.get("p2_replacement_intent") or entry.get("replacement_pending") or entry.get("status") == "active":
+                    matches.append((row, entry))
+    if not matches:
+        # Untracked exchange orders are adopted by P9, never by this feed.
+        return True
+    if len(matches) != 1:
+        raise ValueError("multiple local entries for exchange oid")
+    row, source = matches[0]
+    if not str(source.get("economic_chain_id") or "").strip():
+        return False  # The scheduled worker performs the normal lineage backfill.
+    cache = {
+        "grid_rows": rows, "grid_action_phase": worker.GRID_LIFECYCLE_PHASE_P2,
+        "p2_durable_submissions": True, "p2_event_fills": {}, "p2_shared_leverage": True,
+    }
+    ctx = worker.lifecycle_context(row, cache)
+    if str(ctx["account"]).lower() != job["account"].lower():
+        raise ValueError("event account does not match configured trading account")
+    if isinstance(job.get("prepared_status"), dict):
+        ctx.setdefault("order_status_by_oid", {})[oid] = job["prepared_status"]
+    if source.get("p2_replacement_intent"):
+        changed = worker.lifecycle_reconcile_p2_intents(row, ctx, cache, {oid})
+        return bool(changed) and not source.get("p2_replacement_intent")
+    response = worker.lifecycle_order_status_by_oid(ctx, oid)
+    status = worker.grid_order_status_name(response).lower()
+    if status in {"open", "resting", "triggered"}:
+        return True  # A later terminal update or the periodic scan handles it.
+    expected = expected_fill_size(worker, response)
+    if expected is None:
+        return False
+    if expected == 0:
+        return True  # Cancellation handling remains with the periodic P2 scan.
+    fills = inbox.fills_for(path, job)
+    aggregate = inbox.aggregate_fills(fills)
+    actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
+    if actual != expected:
+        # Reconnects can miss fills. Bound the repair read and require complete size.
+        end = int(time.time() * 1000)
+        recent = ctx["info"].user_fills_by_time(ctx["account"], end - 24 * 60 * 60 * 1000, end)
+        fills = [f for f in recent if isinstance(f, dict) and str(f.get("oid")) == str(oid)
+                 and worker.fill_matches_coin(str(f.get("coin") or ""), ctx["coin"])]
+        aggregate = inbox.aggregate_fills(fills)
+        actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
+    if aggregate is None or actual != expected:
+        return False
+    ctx["fills_by_oid"][oid] = aggregate
+    cache["p2_event_raw_fills"] = fills
+    if oid in ctx["open_oids"]:
+        return False
+    cache["p2_submit_deadline"] = time.monotonic() + 8
+    worker.lifecycle_process_fills(row, ctx, cache, {oid})
+    worker.save_server_batch(rows)
+    return not any(
+        isinstance(e, dict) and str(e.get("oid")) == str(oid)
+        and (e.get("p2_replacement_intent") or e.get("replacement_pending") or e.get("status") == "active")
+        for e in row.get("levels") or []
+    )
+
+
+def process_one_locked(
+    rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any] | None = None
+) -> bool:
+    """Process one queued job while the caller owns the shared state lock."""
+    if not path.exists():
+        return False
+    job = job or inbox.claim(path)
+    if job is None:
+        return False
+    try:
+        done = process_job_locked(rows, worker, path, job)
+        inbox.settle(path, job, done=done, delay=0 if done else 3)
+    except Exception as exc:
+        # Do not include payloads, credentials or signed requests in errors.
+        inbox.settle(path, job, done=False, delay=5, error=type(exc).__name__)
+        print(f"p2-stream: oid={job['oid']} retry={type(exc).__name__}", flush=True)
+    return True
+
+
+def prepare_order_status(job: dict[str, Any]) -> dict[str, Any]:
+    """Read-only prefetch, safe to run concurrently outside the state lock."""
+    from hyperliquid.utils import constants
+    base = constants.TESTNET_API_URL if job["network"] == "testnet" else constants.MAINNET_API_URL
+    body = json.dumps({"type": "orderStatus", "user": job["account"], "oid": job["oid"]}).encode()
+    request = urllib.request.Request(base + "/info", data=body, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=12) as response:
+        result = json.load(response)
+    if not isinstance(result, dict):
+        raise ValueError("invalid order status response")
+    return result
+
+
+def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: threading.Lock) -> None:
+    import trail_worker as worker
+    from hl_order import load_server_batch, server_batch_lock
+    from simple_hyper.p2_coordination import periodic_waiting
+    while not stop.is_set():
+        job = None
+        try:
+            if inbox.has_ready(path):
+                job = inbox.claim(path)
+                if job is None:
+                    continue
+                key = (job["network"], job["account"], job["oid"], job["revision"])
+                with prepared_lock:
+                    cached = prepared.get(key)
+                if cached and time.monotonic() - cached[0] < 15:
+                    job["prepared_status"] = cached[1]
+                else:
+                    status = prepare_order_status(job)
+                    job["prepared_status"] = status
+                    with prepared_lock:
+                        if len(prepared) > 1000:
+                            prepared.clear()
+                        prepared[key] = (time.monotonic(), status)
+                if not periodic_waiting(path.parent / "p2-periodic.lock"):
+                    with server_batch_lock(blocking=False) as acquired:
+                        if acquired and process_one_locked(load_server_batch(), worker, path, job):
+                            continue
+                inbox.settle(path, job, done=False, delay=0.5)
+        except Exception as exc:
+            if job is not None:
+                inbox.settle(path, job, done=False, delay=5, error=type(exc).__name__)
+            print(f"p2-stream: consumer retry={type(exc).__name__}", flush=True)
+        stop.wait(0.5)
+
+
+def run_stream(network: str, workers: int, path: Path) -> None:
+    import websocket
+    from hl_order import build_clients, load_server_batch
+    from hyperliquid.utils import constants
+
+    with inbox.connect(path):
+        pass
+    stop = threading.Event()
+    prepared: dict = {}
+    prepared_lock = threading.Lock()
+    threads = [threading.Thread(target=consumer, args=(stop, path, prepared, prepared_lock), daemon=True)
+               for _ in range(workers)]
+    for thread in threads:
+        thread.start()
+    url = (constants.TESTNET_API_URL if network == "testnet" else constants.MAINNET_API_URL).replace("https://", "wss://") + "/ws"
+    try:
+        while not stop.is_set():
+            try:
+                _, _, account, _, _ = build_clients(network, 20, "BTC", need_exchange=False)
+                connection_stop = threading.Event()
+                subscribed: set[str] = set()
+                inbox.mark_health(path, network, account, connected=False)
+
+                def heartbeat(ws: Any) -> None:
+                    while not connection_stop.wait(25):
+                        try:
+                            ws.send(json.dumps({"method": "ping"}))
+                        except Exception:
+                            return
+
+                def on_open(ws: Any) -> None:
+                    for channel in ("userFills", "orderUpdates"):
+                        ws.send(json.dumps({"method": "subscribe", "subscription": {"type": channel, "user": account}}))
+                    threading.Thread(target=heartbeat, args=(ws,), daemon=True).start()
+
+                def on_message(ws: Any, message: str) -> None:
+                    try:
+                        data = json.loads(message)
+                        channel, body = data.get("channel"), data.get("data")
+                        if channel == "subscriptionResponse" and isinstance(body, dict):
+                            subscription = body.get("subscription") or {}
+                            subscribed.add(str(subscription.get("type") or ""))
+                            if {"userFills", "orderUpdates"} <= subscribed:
+                                inbox.mark_health(path, network, account, connected=True)
+                                print("p2-stream: subscriptions confirmed", flush=True)
+                        elif channel == "pong" and {"userFills", "orderUpdates"} <= subscribed:
+                            inbox.mark_health(path, network, account, connected=True)
+                        elif channel == "userFills" and isinstance(body, dict):
+                            if str(body.get("user") or "").lower() != account.lower():
+                                return
+                            fills = body.get("fills") or []
+                            if body.get("isSnapshot"):
+                                # Old unrelated fills are already handled by the ledger sync.
+                                tracked = {str(e.get("oid")) for row in load_server_batch()
+                                           if row.get("type") == "grid" and str(row.get("network") or "mainnet") == network
+                                           for e in row.get("levels") or [] if isinstance(e, dict)}
+                                cutoff = int(time.time() * 1000) - 300_000
+                                fills = [f for f in fills if isinstance(f, dict) and
+                                         (str(f.get("oid")) in tracked or int(f.get("time") or 0) >= cutoff)]
+                            inbox.ingest(path, network, account, "fill", fills)
+                        elif channel == "orderUpdates" and isinstance(body, list):
+                            terminal = [item for item in body if isinstance(item, dict)
+                                        and str(item.get("status") or "").lower() not in {"open", "resting"}]
+                            inbox.ingest(path, network, account, "order", terminal)
+                    except Exception as exc:
+                        print(f"p2-stream: receive failed={type(exc).__name__}", flush=True)
+                        ws.close()  # Reconnect and request a fresh fill snapshot.
+
+                ws = websocket.WebSocketApp(url, on_open=on_open, on_message=on_message)
+                try:
+                    ws.run_forever()
+                finally:
+                    connection_stop.set()
+                    inbox.mark_health(path, network, account, connected=False)
+            except Exception as exc:
+                print(f"p2-stream: reconnect={type(exc).__name__}", flush=True)
+            stop.wait(3)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=5)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--network", choices=("mainnet", "testnet"), default="mainnet")
+    parser.add_argument("--workers", type=int, default=3)
+    args = parser.parse_args()
+    if not 1 <= args.workers <= 16:
+        parser.error("--workers must be between 1 and 16")
+    run_stream(args.network, args.workers, inbox_path())
+
+
+if __name__ == "__main__":
+    main()

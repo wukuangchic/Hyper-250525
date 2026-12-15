@@ -1026,6 +1026,9 @@ def run_locked(args: argparse.Namespace) -> dict[str, Any]:
     try:
         audit_inserted = ingest_audit(connection, args.audit_path, reset=args.rebuild_audit)
         state_mapped = ingest_state(connection, args.state_path)
+        # Release the SQLite writer while waiting on exchange history. The
+        # stream worker may commit individual fills during this network wait.
+        connection.commit()
         fills_inserted = 0
         funding_inserted = 0
         if not args.no_fetch:

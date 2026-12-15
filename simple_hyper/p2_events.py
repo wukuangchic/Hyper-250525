@@ -1,0 +1,184 @@
+"""Durable, deduplicated Hyperliquid P2 event inbox."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import time
+import uuid
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(path, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA busy_timeout=15000")
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS events (
+            event_id TEXT PRIMARY KEY, network TEXT NOT NULL, account TEXT NOT NULL,
+            oid INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
+            received_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS events_order ON events(network, account, oid, kind);
+        CREATE TABLE IF NOT EXISTS jobs (
+            network TEXT NOT NULL, account TEXT NOT NULL, oid INTEGER NOT NULL,
+            revision INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0,
+            lease TEXT, lease_until REAL NOT NULL DEFAULT 0,
+            next_at REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT, PRIMARY KEY(network, account, oid)
+        );
+        CREATE TABLE IF NOT EXISTS stream_health (
+            network TEXT NOT NULL, account TEXT NOT NULL, last_seen REAL NOT NULL DEFAULT 0,
+            last_scan REAL NOT NULL DEFAULT 0, PRIMARY KEY(network, account)
+        );
+    """)
+    return db
+
+
+def mark_health(path: Path, network: str, account: str, *, connected: bool) -> None:
+    with connect(path) as db:
+        db.execute("""INSERT INTO stream_health(network,account,last_seen) VALUES(?,?,?)
+            ON CONFLICT(network,account) DO UPDATE SET last_seen=excluded.last_seen,
+                last_scan=CASE WHEN excluded.last_seen=0 THEN 0 ELSE last_scan END""",
+                   (network, account.lower(), time.time() if connected else 0))
+
+
+def scan_can_wait(path: Path, accounts: set[tuple[str, str]]) -> bool:
+    """Only defer REST scans for confirmed, recently live subscriptions."""
+    if not accounts or not path.exists() or any(not account for _, account in accounts):
+        return False
+    try:
+        with connect(path) as db:
+            now = time.time()
+            for network, account in accounts:
+                row = db.execute("SELECT last_seen,last_scan FROM stream_health WHERE network=? AND account=?",
+                                 (network, account.lower())).fetchone()
+                if not row or not 0 <= now - row["last_seen"] < 50 or not 0 <= now - row["last_scan"] < 300:
+                    return False
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def mark_full_scan(path: Path, accounts: set[tuple[str, str]]) -> None:
+    if not path.exists():
+        return
+    with connect(path) as db:
+        for network, account in accounts:
+            if account:
+                db.execute("UPDATE stream_health SET last_scan=? WHERE network=? AND account=?",
+                           (time.time(), network, account.lower()))
+
+
+def event_identity(kind: str, payload: dict[str, Any]) -> str:
+    if kind == "fill" and payload.get("tid") is not None:
+        identity = ["fill", str(payload.get("coin")), str(payload["tid"]), str(payload.get("oid"))]
+    else:
+        identity = [kind, payload]
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def ingest(path: Path, network: str, account: str, kind: str, payloads: list[dict[str, Any]]) -> int:
+    account = account.lower()
+    count = 0
+    with connect(path) as db:
+        for payload in payloads:
+            if not isinstance(payload, dict):
+                continue
+            order = payload if kind == "fill" else payload.get("order")
+            if not isinstance(order, dict):
+                continue
+            try:
+                oid = int(order["oid"])
+                if oid <= 0:
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            key = hashlib.sha256(f"{network}:{account}:{event_identity(kind, payload)}".encode()).hexdigest()
+            cur = db.execute(
+                "INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (key, network, account, oid, kind, json.dumps(payload, sort_keys=True), time.time()),
+            )
+            if not cur.rowcount:
+                continue
+            db.execute("""
+                INSERT INTO jobs(network, account, oid, revision) VALUES (?, ?, ?, 1)
+                ON CONFLICT(network, account, oid) DO UPDATE SET
+                    revision=revision+1, done=0, next_at=0, last_error=NULL
+            """, (network, account, oid))
+            count += 1
+    return count
+
+
+def claim(path: Path) -> dict[str, Any] | None:
+    now, token = time.time(), uuid.uuid4().hex
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""
+            SELECT * FROM jobs WHERE done=0 AND next_at<=? AND lease_until<=?
+            ORDER BY next_at, rowid LIMIT 1
+        """, (now, now)).fetchone()
+        if row is None:
+            return None
+        db.execute("""
+            UPDATE jobs SET lease=?, lease_until=?, attempts=attempts+1
+            WHERE network=? AND account=? AND oid=?
+        """, (token, now + 120, row["network"], row["account"], row["oid"]))
+        return dict(row) | {"lease": token}
+
+
+def has_ready(path: Path) -> bool:
+    if not path.exists():
+        return False
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2)
+    try:
+        return db.execute("""SELECT 1 FROM jobs WHERE done=0 AND next_at<=?
+            AND lease_until<=? LIMIT 1""", (time.time(), time.time())).fetchone() is not None
+    finally:
+        db.close()
+
+
+def settle(path: Path, job: dict[str, Any], *, done: bool, delay: float = 0, error: str | None = None) -> None:
+    with connect(path) as db:
+        # A new event received during processing must remain eligible.
+        db.execute("""
+            UPDATE jobs SET done=CASE WHEN revision=? THEN ? ELSE 0 END,
+                next_at=CASE WHEN revision=? THEN ? ELSE 0 END,
+                lease=NULL, lease_until=0, last_error=?
+            WHERE network=? AND account=? AND oid=? AND lease=?
+        """, (job["revision"], int(done), job["revision"], time.time() + delay,
+              error, job["network"], job["account"], job["oid"], job["lease"]))
+
+
+def fills_for(path: Path, job: dict[str, Any]) -> list[dict[str, Any]]:
+    with connect(path) as db:
+        rows = db.execute("""
+            SELECT payload FROM events WHERE network=? AND account=? AND oid=? AND kind='fill'
+        """, (job["network"], job["account"], job["oid"])).fetchall()
+    return [json.loads(row["payload"]) for row in rows]
+
+
+def aggregate_fills(fills: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return a volume-weighted order fill, deduplicating exchange trade IDs."""
+    unique: dict[str, dict[str, Any]] = {}
+    for fill in fills:
+        if isinstance(fill, dict):
+            unique[event_identity("fill", fill)] = fill
+    try:
+        ordered = sorted(unique.values(), key=lambda f: int(f.get("time") or 0))
+        valid = [(f, Decimal(str(f["px"])), Decimal(str(f["sz"]))) for f in ordered]
+        if not valid or any(not p.is_finite() or not s.is_finite() or p <= 0 or s <= 0 for _, p, s in valid):
+            return None
+        size = sum((s for _, _, s in valid), Decimal(0))
+        price = sum((p * s for _, p, s in valid), Decimal(0)) / size
+        result = dict(ordered[0])
+        result.update(px=str(price), sz=str(size), time=max(int(f.get("time") or 0) for f in ordered))
+        if all(f.get("fee") is not None for f in ordered) and len({f.get("feeToken") for f in ordered}) <= 1:
+            result["fee"] = str(sum((Decimal(str(f["fee"])) for f in ordered), Decimal(0)))
+        return result
+    except (KeyError, ValueError, TypeError, InvalidOperation):
+        return None

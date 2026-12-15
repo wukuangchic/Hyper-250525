@@ -1,0 +1,27 @@
+[Unit]
+Description=Simple-Hyper real-time P2 fill listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=simplehyper
+Group=simplehyper
+WorkingDirectory=/opt/simple-hyper
+Environment=SIMPLE_HYPER_STATE_DIR=/var/lib/simple-hyper
+EnvironmentFile=-/opt/simple-hyper/simple-hyper.env
+EnvironmentFile=-/etc/simple-hyper.env
+ExecStart=/opt/simple-hyper/.venv/bin/python /opt/simple-hyper/p2_stream_worker.py --workers 3
+Restart=always
+RestartSec=5s
+UMask=0027
+StateDirectory=simple-hyper
+StateDirectoryMode=0750
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/simple-hyper
+
+[Install]
+WantedBy=multi-user.target

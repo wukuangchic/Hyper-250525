@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh unified account leverage every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:15
+AccuracySec=1s
+Persistent=false
+Unit=simple-hyper-p2-leverage.service
+
+[Install]
+WantedBy=timers.target

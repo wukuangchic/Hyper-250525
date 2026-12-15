@@ -223,7 +223,7 @@ sudo -u simplehyper /opt/simple-hyper/p3_queue_add.py \
 
 - P0 `panic`：`panic_ratio = 清算价与中间价距离 ÷ 最近减仓方向活跃挂单与中间价距离`；当比例 `<= 1` 时触发。P0 按当前仓位的减仓方向寻找经济链：先从 P3 中选择 `p3_queue_seq` 最小、且按实际 IOC 滑点保护价计算的订单名义金额严格大于 `10 USDC` 的链，原 size 和经济链不变；不满足最低金额的链跳过。若没有合格的 P3 链，再选择名义金额严格大于 `10 USDC`、距离中间价最远的活跃减仓单，确认撤单后按原 size 转为 reduce-only IOC；两类都没有合格订单时忽略本轮 P0。最低金额拒单（包括 `minTradeNtlRejected`）按确定失败处理，将原链和原 seq 恢复到 P3，避免留下待核对状态。IOC 成交后沿用 P2 replacement 流程，保留经济链；增仓 replacement 的动态 Gap 规则同 P2。
 - P1 `terminal`：当账户 `withdrawable < 10` 时，每个账户（跨 DEX 合并计算）每轮最多撤一张真正占用保证金的非 reduce-only、净成交数量为 0（leg=0）的 active 单，并按交易所订单时间从旧到新选择。账本无法确认净成交数量时跳过。reduce-only 挂单不占用保证金，P1 不撤；交易所确认撤单后，保留原数量、经济链和订单属性，将原单改为 P3 债务并分配队列 seq，之后按 P3 的资金门槛恢复。
-- P2 `replacement + anomaly recovery`：处理确认成交的 active 格子单，以实际成交价为锚点在反方向提交 ALO。减仓 replacement 使用基础 Gap；当当前仓位价值严格大于 `10 USDC` 且 replacement 会增仓时，Gap 为 `基础 Gap × ln(仓位价值) × max(1, 0.62 × 统一账户杠杆)`。统一账户杠杆按所有 perp DEX 的 `totalNtlPos` 总和除以所有 DEX 去重后的抵押币种现货余额计算，USDC、USDT、USD 按 1:1:1 计；本轮只读取和缓存一次。杠杆读取失败时杠杆因子按 `1` 继续使用 `基础 Gap × ln(仓位价值)`，不阻塞 replacement，并在审计中标记回退。部分成交还要先看成交前经济链状态：净成交数量非零（leg=1）且余单被交易所取消时，已成交部分不衍生下一腿，未成交部分进入 P6；净成交数量为 0（leg=0）时，按实际成交量衍生新的反向单。每次成交对账后按账本净成交数量同步 `grid_leg`。衍生单提交前按实际成交量和衍生价格预判订单价值；严格 `< 10 USDC` 时，按该币种数量精度向上扩充到可提交的最小 size，使订单价值至少达到 `10 USDC`，然后正常提交；等于 `10 USDC` 时不扩充。提交前仍按当前仓位判断 reduce-only。raw deficit `< -100` 时，P2 还会扫描异常消失的 OID：只依据同 OID 成交记录确认部分成交；未闭合链（净成交数量不为 0）保留并进入 P3，链净成交数量为 0 且按中间价链盈亏 `>= 0` 才终结。该异常恢复不提交订单。
+- P2 `replacement + anomaly recovery`：处理确认成交的 active 格子单，以实际成交价为锚点在反方向提交 ALO。减仓 replacement 使用基础 Gap；当当前仓位价值严格大于 `10 USDC` 且 replacement 会增仓时，Gap 为 `基础 Gap × ln(仓位价值) × max(1, 0.62 × 统一账户杠杆)`。统一账户杠杆按所有 perp DEX 的 `totalNtlPos` 总和除以所有 DEX 去重后的抵押币种现货余额计算，USDC、USDT、USD 按 1:1:1 计；独立定时器每分钟刷新一次共享快照，P2 按当前仓位价值实时计算动态 Gap。快照超过 120 秒或缺失时，杠杆因子按 `1` 继续使用 `基础 Gap × ln(仓位价值)`，不阻塞 replacement，并在审计中标记回退。部分成交还要先看成交前经济链状态：净成交数量非零（leg=1）且余单被交易所取消时，已成交部分不衍生下一腿，未成交部分进入 P6；净成交数量为 0（leg=0）时，按实际成交量衍生新的反向单。每次成交对账后按账本净成交数量同步 `grid_leg`。衍生单提交前按实际成交量和衍生价格预判订单价值；严格 `< 10 USDC` 时，按该币种数量精度向上扩充到可提交的最小 size，使订单价值至少达到 `10 USDC`，然后正常提交；等于 `10 USDC` 时不扩充。提交前仍按当前仓位判断 reduce-only。raw deficit `< -100` 时，P2 还会扫描异常消失的 OID：只依据同 OID 成交记录确认部分成交；未闭合链（净成交数量不为 0）保留并进入 P3，链净成交数量为 0 且按中间价链盈亏 `>= 0` 才终结。该异常恢复不提交订单。
 - P3 `debt queue`：所有未能挂出的订单，以及未闭合链或链盈亏为负/未确认的订单，都是必须重试的债务队列项；链是否闭合按经济链净成交数量是否为 0 判断。只有交易所明确返回保证金不足时状态才记为 `margin`，超时、限流、网络或其他提交失败记为 `chain_debt`。交易所明确返回最低成交金额不足（包括 `minTradeNtlRejected`）时，按该币种 `szDecimals` 将 size 增加一个最小单位并立即重提一次，例如 BTC `0.00023 → 0.00024`；若仍被拒，作为独立 `chain_debt` 保留在 P3，后续再次遇到最低金额拒绝时再递增一个单位，不迁入 P6 聚合。每轮 P3 根据当前快照构建队列，按 `p3_queue_seq` 从大到小（后进先出）逐项恢复；保留所有已有队列号，不重编号。同一轮使用固定快照，重新入队项不会在该轮再次处理，进入 P3 时读取 `withdrawable` 并锁定本轮额度：`withdrawable > 1` 可处理 1 笔、`> 2` 可处理 2 笔，依此递增，`> 10` 时封顶 10 笔；等于整数门槛时不进入下一档。旧记录上的 `p9_restore_not_before` 不再参与资格判断。交易所每轮元数据标记 `isDelisted=true` 的品种不进入可恢复候选池，不占扫描位或恢复额度；其原记录、状态、size、经济链和 seq 全部保留，每轮审计 `grid_p3_delisted_skipped`。提交路径也检查该标记，后续新一轮元数据确认可交易后才重新具备候选资格，不写死币种黑名单。P3 成功提交后会从本轮预计余额中扣除该单按当前杠杆估算的保证金。若预计提交后会触发 P7，则先用 P7 同一套“预计保证金 × 相对 mid 偏离率”给新单和现有 active 非 reduce-only 单评分：新单会成为 P7 第一撤单目标时不请求交易所，保留原队列号并继续检查下一项；若另一张现有订单得分更高，则允许提交，让后续 P7 完成从远单到近单的资金重排。P3 仍要求 raw deficit `< 0` 才提交，成功提交后退出 P3 队列（通常回到 active，若立即成交则交由 P2）；提交前若本单按当前持仓方向被判为 reduce-only、但数量超过当前持仓扣除同方向已有 reduce-only 挂单后的可减仓容量，则改为非 reduce-only，允许按 P3 风险门槛穿过零；若交易所仍明确返回“会增加仓位”，同一笔继续保留即时非 reduce-only fallback；未知失败移到队尾，已知可重试失败保留原队列号。P3 的链盈亏按中间价计算；仅当净成交数量为 0 且链盈亏 `>= 0` 时允许终结。P6 聚合产生的订单以 `chain_debt` 写入，等下一轮进入同一队列；P6 债务保持原累计 size，若向外移价后 value 回落到 `<= 10 USDC`，不扩量并退回 P6 继续累计。标记为零目标减仓的债务保留只减仓属性。
 - P4 `zero-target`：预计净敞口只计入当前 mid ±10×该币种 Gap 范围内的同币种活跃限价单；计算可减持仓时，也只扣除该范围内的减仓挂单。当绝对预计净敞口严格大于 10 USDC 且实际仍有同方向仓位时，先将 10×Gap 内最新可用的 P3 减仓债务分配全局最大 seq + 1。若没有可提级订单，只有当前重新计算的 `panic_ratio` 有效且严格小于 10、并且该币种距离上次 P4 出生至少 24 小时，才会按 mid ±10×Gap 出生一张只减仓阶梯单进入 P3；成功入队时持久化出生时间。冷却期间不新建 P4 单；若有 P3 减仓债务，则仍将距 mid 最近且不超过可减仓容量的一单提到队首。出生门槛不满足时也按此方式提级，不会因此新建订单。升级时从现存 P4 出生单的创建时间恢复冷却。P10 保护单不作为候选。P3 在下一轮按降序恢复。
 - P5 `debt-restructure`（历史状态字段仍保留 `p7_` 前缀）：仅在 `raw deficit < -100` 且 `withdrawable < 5` 时运行。只处理同一币种 P3 队列中的 BUY/SELL 单，不限制订单阶段 `leg`，但两单必须来自不同经济链且 `abs(size)` 完全相等；每轮每币种最多重排一对。参与重组的两个 P3 seq 各自持久化最后重组时间，24 小时内不能再次参与 P5 重组；其他未冷却 seq 仍可参与候选配对。两链账本需能追溯到所需成交，且都能按当前中间价计算链盈亏，即视为已确认，不要求净成交数量先归零。链盈亏为“净成交数量 × 当前中间价 + 累计成交现金流 − 累计手续费 + 累计债务转移净额”。以 mid 为中心、按两单原跨度对称平移，只改价格，保留 seq、size 和经济链。若两链估值盈亏不同，记录一笔可追溯、零和的债务转移，使两链调整后盈亏相等；每条链的债务转移按有符号金额累计。P5 不筛选、撤销或重挂任何 active 单；没有可重组队列对时，该币种本轮跳过 P5。历史遗留的 active 撤单意图不会继续执行，会保留原记录并写审计事件。
@@ -302,9 +302,36 @@ BTC --cancel trail
 - `systemd/simple-hyper-trail-worker.timer` 默认每分钟触发一次 `trail_worker.py`。
 - `trail_worker.py` 是 one-shot：每次处理当前 `active` trail/grid 任务，处理完即退出。
 - 如果上一轮运行超过 1 分钟，文件锁会让下一轮直接跳过，避免并发改同一批订单。
-- 单轮运行超过 3 分钟时，systemd 会终止本轮；之后的定时轮次会继续正常运行。
+- 单轮运行超过 10 分钟时，systemd 会终止本轮；之后的定时轮次会继续正常运行。
 - 没有 `active` 任务时，worker 只打印 `trail_worker: no active trail/grid orders`，不会查询价格或订单。
-- 当前同一个 worker 同时维护 trail 和 grid。实际耗时主要取决于 Hyperliquid API 网络等待；近期 4 个 grid 同时维护时，每轮墙钟约 10-30 秒，CPU 通常约 1 秒。
+- 定时 Worker 继续维护 trail 和 grid。实际耗时取决于 Hyperliquid API 网络等待。
+
+### P2 实时监听
+
+`p2_stream_worker.py` 订阅 `userFills` 和 `orderUpdates`，将事件写入运行目录的
+`p2-events.sqlite3`。默认三个线程并发预查订单状态。交易状态写入和 replacement
+提交共用 `server_batch.lock`，同一时刻仅一个写入者。定时 Worker 持锁期间会在安全检查点
+处理待办事件，避免覆盖账本。部分成交的活跃订单继续等待终态。
+
+独立的 `simple-hyper-p2-leverage.timer` 每分钟第 15 秒刷新统一账户杠杆快照。
+P2 使用当前仓位价值和快照杠杆计算每笔动态 Gap，不为每笔订单重新抓取全部 DEX。
+快照超过 120 秒时使用杠杆因子 1，并记录审计。
+
+成交量完整核对并写入经济台账后才提交 replacement。提交结果不明确时保留客户端订单号，
+先向交易所核对。无法确认时保留待处理状态。监听健康且账户匹配时，定时 Worker 每五分钟
+执行一次完整 P2 补查。监听断开或健康信息过期时恢复每分钟补查。
+
+安装服务文件后可手动启用监听。原有定时器继续运行。
+
+```bash
+sudo install -o root -g root -m 0644 systemd/simple-hyper-p2-stream.service systemd/simple-hyper-p2-leverage.service systemd/simple-hyper-p2-leverage.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start simple-hyper-p2-leverage.service
+sudo systemctl enable --now simple-hyper-p2-leverage.timer simple-hyper-p2-stream.service
+sudo journalctl -u simple-hyper-p2-stream.service -n 50 --no-pager
+```
+
+停止该服务后，定时 Worker 会恢复完整 P2 扫描。
 
 查询和取消：
 

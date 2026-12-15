@@ -9,6 +9,7 @@ import random
 import secrets
 import signal
 import sqlite3
+import sys
 import threading
 import time
 import uuid
@@ -2888,7 +2889,9 @@ def recent_fills_by_oid(
     if fills is None:
         fills = info.user_fills_by_time(account, start_ms, end_ms)
         log_event("grid_user_fills_by_time", {"coin": coin, "start_ms": start_ms, "end_ms": end_ms, "count": len(fills)})
-    by_oid: dict[int, dict[str, Any]] = {}
+    from simple_hyper.p2_events import aggregate_fills
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
     for fill in fills:
         if not isinstance(fill, dict) or not fill_matches_coin(str(fill.get("coin", "")), coin):
             continue
@@ -2899,10 +2902,13 @@ def recent_fills_by_oid(
             continue
         if fill_time < start_ms or fill_time > end_ms:
             continue
-        old = by_oid.get(oid)
-        if old is None or fill_time >= int(old.get("time") or 0):
-            by_oid[oid] = fill
-    return by_oid
+        grouped.setdefault(oid, []).append(fill)
+    return {oid: merged for oid, items in grouped.items()
+            if (merged := aggregate_fills(items)) is not None}
+
+
+class P2SubmissionUncertain(RuntimeError):
+    """A P2 order may have reached the exchange. Reconcile before retrying."""
 
 
 def submit_grid_child_order(
@@ -2926,14 +2932,26 @@ def submit_grid_child_order(
                     allocation["iteration"] = max(0, int(allocation.get("iteration") or 0)) + 1
                 except (TypeError, ValueError):
                     allocation["iteration"] = 1
-    result = exchange.order(
-        coin,
-        bool(plan["is_buy"]),
-        float(plan["size"]),
-        float(plan["limit_px"]),
-        plan["order_type"],
-        reduce_only=bool(plan.get("reduce_only", False)),
-    )
+    source = (cache or {}).get("p2_submission_source")
+    cloid = None
+    if isinstance(source, dict):
+        cloid = Cloid.from_int(uuid.uuid4().int)
+        source["p2_replacement_intent"] = {
+            "cloid": str(cloid), "created_at": int(time.time()), "child": deepcopy(order),
+        }
+        persist_lifecycle_intent(cache)
+    kwargs = {"reduce_only": bool(plan.get("reduce_only", False))}
+    if cloid is not None:
+        kwargs["cloid"] = cloid
+    try:
+        result = exchange.order(
+            coin, bool(plan["is_buy"]), float(plan["size"]),
+            float(plan["limit_px"]), plan["order_type"], **kwargs,
+        )
+    except Exception as exc:
+        if cloid is not None:
+            raise P2SubmissionUncertain(f"P2 submission requires reconciliation: {cloid}") from exc
+        raise
     audit_grid_action(
         "grid_order_submit",
         coin=coin,
@@ -2976,6 +2994,8 @@ def submit_grid_child_order(
     )
     log_event("grid_child_order", {"side": "buy" if plan["is_buy"] else "sell", "result": result})
     if result.get("status") != "ok":
+        if cloid is not None:
+            raise P2SubmissionUncertain(f"P2 submission requires reconciliation: {cloid}")
         if is_post_only_reject_text(str(result)):
             raise GridPostOnlyRejected(str(result))
         raise RuntimeError(f"Failed to submit grid child order: {result}")
@@ -2984,13 +3004,24 @@ def submit_grid_child_order(
         if not isinstance(status, dict):
             continue
         if status.get("error"):
+            if cloid is not None:
+                source.pop("p2_replacement_intent", None)
+                persist_lifecycle_intent(cache)
             if is_post_only_reject_text(str(status["error"])):
                 raise GridPostOnlyRejected(str(status["error"]))
             raise RuntimeError(f"Failed to submit grid child order: {status['error']}")
         if isinstance(status.get("resting"), dict):
-            return int(status["resting"]["oid"]), "active", status
+            oid = int(status["resting"]["oid"])
+            if cloid is not None and oid <= 0:
+                raise P2SubmissionUncertain("P2 submission requires reconciliation")
+            return oid, "active", status
         if isinstance(status.get("filled"), dict):
-            return int(status["filled"].get("oid", 0)), "filled", status
+            oid = int(status["filled"].get("oid", 0))
+            if cloid is not None and oid <= 0:
+                raise P2SubmissionUncertain("P2 submission requires reconciliation")
+            return oid, "filled", status
+    if cloid is not None:
+        raise P2SubmissionUncertain(f"P2 submission requires reconciliation: {cloid}")
     raise RuntimeError(f"Grid child order response did not include an order id: {result}")
 
 
@@ -7025,6 +7056,16 @@ def lifecycle_unified_account_leverage(
     if cache_key in values:
         return decimal_or_none(values[cache_key])
 
+    if cache.get("p2_shared_leverage"):
+        from simple_hyper.p2_leverage_cache import read_snapshot
+
+        leverage = read_snapshot(SERVER_BATCH_PATH.parent, network, account)
+        values[cache_key] = decimal_to_plain(leverage) if leverage is not None else None
+        if leverage is None:
+            audit_grid_action("grid_p2_unified_leverage_unavailable",
+                              network=network, error_type="missing_or_stale_shared_snapshot")
+        return leverage
+
     info = ctx.get("info")
     if info is None or not account:
         values[cache_key] = None
@@ -7573,6 +7614,9 @@ def lifecycle_submit_order(
         else GRID_ALO_PRICE_ATTEMPT_LIMIT
     )
     for attempt in range(max_submit_attempts):
+        deadline = cache.get("p2_submit_deadline")
+        if deadline is not None and time.monotonic() >= deadline:
+            return defer("P2 realtime submission time budget reached")
         price = decimal_or_none(order.get("price", order.get("limit_px")))
         side = str(order.get("side") or "")
         if price is None or price <= 0 or side not in {"buy", "sell"}:
@@ -7688,12 +7732,18 @@ def lifecycle_submit_order(
             continue
         except GridActionBudgetUnavailable as exc:
             return defer(str(exc))
+        except P2SubmissionUncertain:
+            raise
         except RuntimeError as exc:
+            if isinstance((cache.get("p2_submission_source") or {}).get("p2_replacement_intent"), dict):
+                raise P2SubmissionUncertain("P2 submission requires reconciliation") from exc
             fallback_result = retry_without_reduce_only(str(exc))
             if fallback_result is not None:
                 return fallback_result
             return defer(str(exc))
         except Exception as exc:
+            if isinstance((cache.get("p2_submission_source") or {}).get("p2_replacement_intent"), dict):
+                raise P2SubmissionUncertain("P2 submission requires reconciliation") from exc
             fallback_result = retry_without_reduce_only(str(exc))
             if fallback_result is not None:
                 return fallback_result
@@ -7859,13 +7909,16 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
     common_start_ms = (now - GRID_FILL_LOOKBACK_SECONDS) * 1000
     fills_by_oid: dict[int, dict[str, Any]] = {}
     if needs_fills:
-        fills_key = (network, account, common_start_ms, now_ms)
-        fills_cache = cache.setdefault("fills", {})
-        if fills_key not in fills_cache:
-            fills_cache[fills_key] = info.user_fills_by_time(account, common_start_ms, now_ms)
-        fills_by_oid = recent_fills_by_oid(
-            info, account, coin, common_start_ms, now_ms, fills_cache[fills_key]
-        )
+        if "p2_event_fills" in cache:
+            fills_by_oid = cache["p2_event_fills"]
+        else:
+            fills_key = (network, account, common_start_ms, now_ms)
+            fills_cache = cache.setdefault("fills", {})
+            if fills_key not in fills_cache:
+                fills_cache[fills_key] = info.user_fills_by_time(account, common_start_ms, now_ms)
+            fills_by_oid = recent_fills_by_oid(
+                info, account, coin, common_start_ms, now_ms, fills_cache[fills_key]
+            )
     position_leverage = decimal_or_none(
         (position.get("leverage") or {}).get("value")
     ) if isinstance(position, dict) else None
@@ -9090,17 +9143,106 @@ def lifecycle_order_status_by_oid(ctx: dict[str, Any], oid: int) -> Any:
     return cache[oid]
 
 
+def lifecycle_reconcile_p2_intents(
+    row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any],
+    target_oids: set[int] | None = None,
+) -> bool:
+    """Recover a submitted replacement without sending a second order."""
+    levels = row.setdefault("levels", [])
+    changed = False
+    for source in list(levels):
+        if not isinstance(source, dict):
+            continue
+        if target_oids is not None and str(source.get("oid")) not in {str(x) for x in target_oids}:
+            continue
+        intent = source.get("p2_replacement_intent")
+        if not isinstance(intent, dict) or not intent.get("cloid"):
+            continue
+        try:
+            response = ctx["info"].query_order_by_cloid(
+                ctx["account"], Cloid.from_str(str(intent["cloid"]))
+            )
+        except Exception:
+            continue
+        status = grid_order_status_name(response).lower()
+        wrapper = response.get("order") if isinstance(response, dict) else None
+        data = wrapper.get("order") if isinstance(wrapper, dict) else None
+        child = intent.get("child")
+        if not isinstance(data, dict) or not data.get("oid") or not isinstance(child, dict):
+            continue  # Unknown is never proof that the order was not accepted.
+        if status in {"rejected", "mintradentlrejected"}:
+            source.pop("p2_replacement_intent", None)
+            changed = True
+            continue
+        if status not in {"open", "resting", "filled"} and not grid_order_status_is_cancelled(response):
+            continue
+        child = deepcopy(child)
+        child.update(oid=int(data["oid"]), status="active", submitted_at=ctx["now"])
+        audit_grid_action(
+            "grid_order_submit", coin=ctx["coin"], oid=child["oid"],
+            economic_chain_id=child.get("economic_chain_id"), grid_id=row.get("id"),
+            source_oid=child.get("source_oid"), grid_leg=child.get("grid_leg"),
+            iteration=child.get("iteration"), p8_chain_allocations=child.get("p8_chain_allocations"),
+            recovered_p2_cloid=intent["cloid"],
+        )
+        # A filled or canceled child is reconciled through the normal P2 path.
+        levels.remove(source)
+        levels.append(child)
+        changed = True
+    if changed:
+        persist_lifecycle_intent(cache)
+    return changed
+
+
+def lifecycle_record_p2_fill(
+    row: dict[str, Any], source: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
+) -> bool:
+    """Require complete exchange fills and a committed ledger entry before replacement."""
+    from p2_stream_worker import expected_fill_size, record_fills_in_ledger
+    from simple_hyper.p2_events import aggregate_fills
+
+    try:
+        oid = int(source["oid"])
+        response = lifecycle_order_status_by_oid(ctx, oid)
+        expected = expected_fill_size(sys.modules[__name__], response)
+        if expected is None or expected <= 0:
+            return False
+        if "p2_event_raw_fills" in cache:
+            raw = cache["p2_event_raw_fills"]
+        else:
+            raw = [fill for page in cache.get("fills", {}).values() for fill in page
+                   if isinstance(fill, dict) and str(fill.get("oid")) == str(oid)
+                   and fill_matches_coin(str(fill.get("coin") or ""), ctx["coin"])]
+        merged = aggregate_fills(raw)
+        if not merged or decimal_or_none(merged.get("sz")) != expected:
+            return False
+        economic_chain_id(row, source)
+        record_fills_in_ledger(sys.modules[__name__], source, raw)
+        source["fill"] = merged
+        cache.pop("lifecycle_economic_chain_accounting", None)
+        cache.pop("lifecycle_economic_chain_fill_oids", None)
+        return True
+    except Exception as exc:
+        print(f"trail_worker: p2 ledger oid={source.get('oid')} retry={type(exc).__name__}")
+        return False
+
+
 def lifecycle_process_fills(
     row: dict[str, Any],
     ctx: dict[str, Any],
     cache: dict[str, Any],
+    target_oids: set[int] | None = None,
 ) -> tuple[int, bool]:
     levels = row.setdefault("levels", [])
     newly_filled: list[dict[str, Any]] = []
     net_size_before_by_entry: dict[int, Decimal | None] = {}
-    changed = False
+    changed = lifecycle_reconcile_p2_intents(row, ctx, cache, target_oids)
     for entry in list(levels):
         if not isinstance(entry, dict) or not entry.get("side"):
+            continue
+        if target_oids is not None and str(entry.get("oid")) not in {str(x) for x in target_oids}:
+            continue
+        if entry.get("p2_replacement_intent"):
             continue
         if is_reconciled_history(entry):
             continue
@@ -9174,6 +9316,13 @@ def lifecycle_process_fills(
     submitted = 0
     isolated_ready: set[str] = cache.setdefault("lifecycle_isolated_ready", set())
     for source in newly_filled:
+        if cache.get("p2_durable_submissions") and not lifecycle_record_p2_fill(row, source, ctx, cache):
+            continue
+        if cache.get("p2_durable_submissions"):
+            before = lifecycle_chain_net_size_before_order(source, cache)
+            net_size_before_by_entry[id(source)] = before
+            if before is not None:
+                source["grid_leg"] = 0 if abs(before) <= Decimal("0.000000000001") else 1
         chain_id = economic_chain_id(row, source)
         if not source.get("economic_fill_audited_at"):
             fill_price, fill_size = lifecycle_fill_price_size(source)
@@ -9305,12 +9454,17 @@ def lifecycle_process_fills(
         if replacement_reduces_position:
             child["zero_target_reduce_only"] = True
         lifecycle_ensure_context_book(ctx, cache)
-        result = lifecycle_submit_order(
-            ctx["exchange"], ctx["coin"], child, ctx["now"], row, ctx["asset"],
-            ctx["position_size"], ctx["current_mid"], ctx["best_bid"], ctx["best_ask"],
-            isolated_ready, ctx["open_orders"], cache, search_outward=True,
-            allow_non_reduce_only_fallback=not replacement_reduces_position,
-        )
+        if cache.get("p2_durable_submissions"):
+            cache["p2_submission_source"] = source
+        try:
+            result = lifecycle_submit_order(
+                ctx["exchange"], ctx["coin"], child, ctx["now"], row, ctx["asset"],
+                ctx["position_size"], ctx["current_mid"], ctx["best_bid"], ctx["best_ask"],
+                isolated_ready, ctx["open_orders"], cache, search_outward=True,
+                allow_non_reduce_only_fallback=not replacement_reduces_position,
+            )
+        finally:
+            cache.pop("p2_submission_source", None)
         if source in levels:
             levels.remove(source)
         if result in {
@@ -9329,6 +9483,8 @@ def lifecycle_process_fills(
         source["replacement_processed_at"] = ctx["now"]
         submitted += int(result == "submitted")
         changed = True
+        if cache.get("p2_durable_submissions"):
+            persist_lifecycle_intent(cache)
     return submitted, changed
 
 
@@ -11923,6 +12079,8 @@ def run_once(*, discover_positions: bool = False) -> None:
     mids_cache: dict[tuple[str, str], dict[str, Any]] = {}
     grid_cache: dict[str, Any] = {
         "grid_rows": rows,
+        "p2_durable_submissions": True,
+        "p2_shared_leverage": True,
         "apply_fixed_grid_gap": discover_positions,
         "run_started_at": int(time.time()),
         "run_monotonic_started_at": time.monotonic(),
@@ -11982,6 +12140,25 @@ def run_once(*, discover_positions: bool = False) -> None:
             changed = True
             changed = save_worker_progress(rows, changed)
 
+    def pump_p2_events() -> None:
+        # The periodic worker already owns the batch lock. Drain only at
+        # boundaries where no P3 pool or P5 pair is being iterated.
+        from p2_stream_worker import inbox_path, process_one_locked
+        from simple_hyper.p2_events import has_ready
+
+        path = inbox_path()
+        try:
+            processed = has_ready(path) and process_one_locked(rows, sys.modules[__name__], path)
+        except Exception as exc:
+            print(f"trail_worker: p2 inbox deferred={type(exc).__name__}")
+            return
+        if processed:
+            for name in ("open_orders", "user_states", "spot_user_states", "fills", "books", "mids",
+                         "lifecycle_economic_chain_accounting", "lifecycle_economic_chain_fill_oids"):
+                grid_cache.pop(name, None)
+            for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
+                clear_info_cache(info)
+
     def process_grid_index(index: int, label: str) -> None:
         nonlocal changed
         row = rows[index]
@@ -11996,7 +12173,14 @@ def run_once(*, discover_positions: bool = False) -> None:
                 f"open={len(grid_batch_open_oids(rows[index]))} elapsed={elapsed:.2f}s"
             )
             changed = save_worker_progress(rows, changed)
+        except P2SubmissionUncertain as exc:
+            grid_cache["p2_scan_failed"] = True
+            print(f"trail_worker: {label} {row.get('coin')} {exc}")
+            save_server_batch(rows)
+            changed = False
         except Exception as exc:
+            if grid_cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P2:
+                grid_cache["p2_scan_failed"] = True
             transient_status = transient_error_status(exc)
             if transient_status is None:
                 row["status"] = "error"
@@ -12011,8 +12195,18 @@ def run_once(*, discover_positions: bool = False) -> None:
             changed = True
             changed = save_worker_progress(rows, changed)
 
+    p2_accounts = {
+        (str(rows[i].get("network") or "mainnet"), str(rows[i].get("account") or "").lower())
+        for i in active_grid_indexes
+    }
     for phase in GRID_LIFECYCLE_PHASES:
         grid_cache["grid_action_phase"] = phase
+        if phase == GRID_LIFECYCLE_PHASE_P2:
+            from p2_stream_worker import inbox_path
+            from simple_hyper.p2_events import scan_can_wait
+            if scan_can_wait(inbox_path(), p2_accounts):
+                print("trail_worker: p2 full scan deferred while stream is healthy")
+                continue
         if phase == GRID_LIFECYCLE_PHASE_P3:
             for index in sorted(active_grid_indexes):
                 if lifecycle_p3_market_delisted(rows[index], grid_cache):
@@ -12045,6 +12239,18 @@ def run_once(*, discover_positions: bool = False) -> None:
             # P5 only recenters queued P3 pairs; it has no active-order selection.
             for index in active_grid_indexes:
                 process_grid_index(index, f"grid {phase}")
+                if phase in {GRID_LIFECYCLE_PHASE_P2, GRID_LIFECYCLE_PHASE_P4,
+                             GRID_LIFECYCLE_PHASE_P7, GRID_LIFECYCLE_PHASE_P8}:
+                    pump_p2_events()
+        if phase != GRID_LIFECYCLE_PHASE_P0:
+            pump_p2_events()
+        if phase == GRID_LIFECYCLE_PHASE_P2 and not grid_cache.get("p2_scan_failed"):
+            from p2_stream_worker import inbox_path
+            from simple_hyper.p2_events import mark_full_scan
+            try:
+                mark_full_scan(inbox_path(), p2_accounts)
+            except Exception as exc:
+                print(f"trail_worker: p2 scan marker deferred={type(exc).__name__}")
         if phase != GRID_LIFECYCLE_PHASE_P6:
             reconcile_cached_grid_open_orders(rows, active_grid_indexes, grid_cache)
         for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
@@ -12129,12 +12335,15 @@ def run_once(*, discover_positions: bool = False) -> None:
 
 
 def main() -> None:
+    from simple_hyper.p2_coordination import periodic_gate
+
     SERVER_BATCH_PATH.touch(exist_ok=True)
-    with server_batch_lock(blocking=False) as acquired:
-        if not acquired:
-            print("trail_worker: previous run still active, skipping")
+    with periodic_gate(SERVER_BATCH_PATH.parent / "p2-periodic.lock") as priority:
+        if not priority:
+            print("trail_worker: previous periodic run still active, skipping")
             return
-        run_once(discover_positions=True)
+        with server_batch_lock(blocking=True):
+            run_once(discover_positions=True)
 
 
 if __name__ == "__main__":
