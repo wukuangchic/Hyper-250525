@@ -91,6 +91,14 @@ class InboxTests(unittest.TestCase):
                 self.assertFalse(second)
         self.assertFalse(periodic_waiting(gate))
 
+    def test_consumer_leaves_jobs_available_during_periodic_run(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        with patch("simple_hyper.p2_coordination.periodic_waiting", return_value=True), \
+             patch.object(inbox, "claim") as claim:
+            stream.consumer(stop, self.path, {}, Mock())
+        claim.assert_not_called()
+
 
 class DurableSubmissionTests(unittest.TestCase):
     def setUp(self):

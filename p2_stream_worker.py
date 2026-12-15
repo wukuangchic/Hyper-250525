@@ -169,6 +169,11 @@ def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: t
     while not stop.is_set():
         job = None
         try:
+            # Leave jobs available for the periodic worker's safe checkpoints
+            # while it owns the priority gate.
+            if periodic_waiting(path.parent / "p2-periodic.lock"):
+                stop.wait(0.5)
+                continue
             if inbox.has_ready(path):
                 job = inbox.claim(path)
                 if job is None:
