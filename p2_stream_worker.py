@@ -12,6 +12,8 @@ from typing import Any
 
 from simple_hyper import p2_events as inbox
 
+P2_REALTIME_SUBMISSION_BUDGET_SECONDS = 20
+
 
 def inbox_path() -> Path:
     from hl_order import RUNTIME_DIR
@@ -120,7 +122,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     cache["p2_event_raw_fills"] = fills
     if oid in ctx["open_oids"]:
         return False
-    cache["p2_submit_deadline"] = time.monotonic() + 8
+    cache["p2_submit_deadline"] = time.monotonic() + P2_REALTIME_SUBMISSION_BUDGET_SECONDS
     worker.lifecycle_process_fills(row, ctx, cache, {oid})
     worker.save_server_batch(rows)
     return not any(

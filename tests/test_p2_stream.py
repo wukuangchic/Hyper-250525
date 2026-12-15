@@ -162,6 +162,9 @@ class DurableSubmissionTests(unittest.TestCase):
 
 
 class LedgerAndDispatchTests(unittest.TestCase):
+    def test_realtime_submission_budget_is_twenty_seconds(self):
+        self.assertEqual(stream.P2_REALTIME_SUBMISSION_BUDGET_SECONDS, 20)
+
     def test_real_p2_commits_ledger_before_replacement(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = Path(directory) / "ledger.sqlite3"
