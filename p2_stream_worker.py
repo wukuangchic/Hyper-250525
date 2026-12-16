@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,88 @@ from typing import Any
 from simple_hyper import p2_events as inbox
 
 P2_REALTIME_SUBMISSION_BUDGET_SECONDS = 20
+P2_REPAIR_CACHE_SECONDS = 30
+_repair_lock = threading.Lock()
+_repair_cache: dict[tuple, tuple[float, int, list]] = {}
+
+
+def local_ledger_fills(worker: Any, oid: int, coin: str) -> list[dict[str, Any]]:
+    """Read only actual fills. Missing or unavailable ledgers supply no evidence."""
+    path = worker.ECONOMIC_LEDGER_DB_PATH
+    if not path.is_file():
+        return []
+    try:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+        try:
+            rows = db.execute("SELECT raw_json FROM fills WHERE oid=?", (str(oid),)).fetchall()
+        finally:
+            db.close()
+        result = [json.loads(row[0]) for row in rows]
+        return [f for f in result if isinstance(f, dict)
+                and worker.fill_matches_coin(str(f.get("coin") or ""), coin)]
+    except (sqlite3.Error, ValueError, TypeError):
+        return []
+
+
+def repair_window(response: dict, source: dict, attempts: int, now_ms: int) -> tuple[int, int]:
+    """Start near the terminal event, widening on repeated incomplete evidence."""
+    wrapper = response.get("order") if isinstance(response, dict) else None
+    wrapper = wrapper if isinstance(wrapper, dict) else {}
+    data = order_data(response)
+    try:
+        terminal = int(wrapper.get("statusTimestamp") or 0)
+    except (TypeError, ValueError, OverflowError):
+        terminal = 0
+    end = min(now_ms, ((terminal + 60_000 + 899_999) // 900_000) * 900_000) if 0 < terminal <= now_ms else now_ms
+    hours = (0.25, 1, 6, 24)[min(max(0, attempts), 3)]
+    # Align windows so nearby orders share the same repair response.
+    start = max(0, (end // 900_000) * 900_000 - int(hours * 3_600_000))
+    try:
+        created = int(data.get("timestamp") or 0)
+        if not created:
+            created = int(source.get("timestamp") or 0)
+        if not created and source.get("submitted_at"):
+            created = int(float(source["submitted_at"]) * 1000)
+    except (TypeError, ValueError, OverflowError):
+        created = 0
+    if 0 < created <= end:
+        start = max(start, max(0, created - 60_000))
+    return start, end
+
+
+def shared_repair_fills(ctx: dict, start: int, end: int, network: str) -> list:
+    key = (network, str(ctx["account"]).lower(), start, end // 900_000)
+    with _repair_lock:
+        now = time.monotonic()
+        cached = _repair_cache.get(key)
+        if cached and now - cached[0] < P2_REPAIR_CACHE_SECONDS and cached[1] >= end:
+            return cached[2]
+        result = ctx["info"].user_fills_by_time(ctx["account"], start, end)
+        if len(_repair_cache) >= 128:
+            _repair_cache.clear()
+        _repair_cache[key] = (now, end, result)
+        return result
+
+
+def retry_delay(exc: BaseException, attempts: int) -> float:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    if status == 429:
+        headers = getattr(exc, "header", None) or getattr(exc, "headers", None) or {}
+        try:
+            retry_after = float(headers.get("Retry-After") or 0)
+        except (ValueError, TypeError):
+            retry_after = 0
+        return max(1, min(300, max(retry_after, 5 * 2 ** min(max(attempts - 1, 0), 6))))
+    return 5
+
+
+def retry_label(exc: BaseException) -> str:
+    status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+    return f"{type(exc).__name__}:http_{status}" if isinstance(status, int) and 400 <= status <= 599 else type(exc).__name__
+
+
+def incomplete_delay(attempts: int) -> float:
+    return min(300, 3 * 2 ** min(max(0, attempts - 1), 7))
 
 
 def inbox_path() -> Path:
@@ -106,14 +190,17 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     if expected == 0:
         return True  # Cancellation handling remains with the periodic P2 scan.
     fills = inbox.fills_for(path, job)
+    fills += local_ledger_fills(worker, oid, ctx["coin"])
     aggregate = inbox.aggregate_fills(fills)
     actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
     if actual != expected:
-        # Reconnects can miss fills. Bound the repair read and require complete size.
-        end = int(time.time() * 1000)
-        recent = ctx["info"].user_fills_by_time(ctx["account"], end - 24 * 60 * 60 * 1000, end)
-        fills = [f for f in recent if isinstance(f, dict) and str(f.get("oid")) == str(oid)
-                 and worker.fill_matches_coin(str(f.get("coin") or ""), ctx["coin"])]
+        # Reconnects can miss fills. Widen only when the smaller window
+        # cannot prove the full executed size. Never submit on partial evidence.
+        start, end = repair_window(response, source, int(job.get("attempts") or 0),
+                                   int(time.time() * 1000))
+        recent = shared_repair_fills(ctx, start, end, job["network"])
+        fills += [f for f in recent if isinstance(f, dict) and str(f.get("oid")) == str(oid)
+                  and worker.fill_matches_coin(str(f.get("coin") or ""), ctx["coin"])]
         aggregate = inbox.aggregate_fills(fills)
         actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
     if aggregate is None or actual != expected:
@@ -143,11 +230,12 @@ def process_one_locked(
         return False
     try:
         done = process_job_locked(rows, worker, path, job)
-        inbox.settle(path, job, done=done, delay=0 if done else 3)
+        inbox.settle(path, job, done=done, delay=0 if done else incomplete_delay(int(job.get("attempts") or 0)))
     except Exception as exc:
         # Do not include payloads, credentials or signed requests in errors.
-        inbox.settle(path, job, done=False, delay=5, error=type(exc).__name__)
-        print(f"p2-stream: oid={job['oid']} retry={type(exc).__name__}", flush=True)
+        label = retry_label(exc)
+        inbox.settle(path, job, done=False, delay=retry_delay(exc, int(job.get("attempts") or 0) + 1), error=label)
+        print(f"p2-stream: oid={job['oid']} retry={label}", flush=True)
     return True
 
 
@@ -199,8 +287,8 @@ def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: t
                 inbox.settle(path, job, done=False, delay=0.5)
         except Exception as exc:
             if job is not None:
-                inbox.settle(path, job, done=False, delay=5, error=type(exc).__name__)
-            print(f"p2-stream: consumer retry={type(exc).__name__}", flush=True)
+                inbox.settle(path, job, done=False, delay=retry_delay(exc, int(job.get("attempts") or 0) + 1), error=retry_label(exc))
+            print(f"p2-stream: consumer retry={retry_label(exc)}", flush=True)
         stop.wait(0.5)
 
 

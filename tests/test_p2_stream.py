@@ -162,6 +162,45 @@ class DurableSubmissionTests(unittest.TestCase):
 
 
 class LedgerAndDispatchTests(unittest.TestCase):
+    def test_repair_window_widens_and_respects_order_creation(self):
+        now = 100_000_000
+        response = status()
+        response["order"]["statusTimestamp"] = now - 120_000
+        response["order"]["order"]["timestamp"] = now - 2_000_000
+        first = stream.repair_window(response, {}, 0, now)
+        later = stream.repair_window(response, {}, 3, now)
+        self.assertLess(later[0], first[0])
+        self.assertEqual(later[0], now - 2_060_000)
+        self.assertEqual(first[1], later[1])
+
+    def test_local_ledger_and_shared_repair_cache(self):
+        from grid_economic_ledger import ingest_fills
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ledger.sqlite3"
+            db = connect_db(path)
+            ingest_fills(db, [fill()])
+            db.commit()
+            db.close()
+            config = SimpleNamespace(ECONOMIC_LEDGER_DB_PATH=path, fill_matches_coin=worker.fill_matches_coin)
+            self.assertEqual(stream.local_ledger_fills(config, 9, "BTC")[0]["tid"], 1)
+            self.assertEqual(stream.local_ledger_fills(config, 9, "ETH"), [])
+        stream._repair_cache.clear()
+        info = Mock()
+        info.user_fills_by_time.return_value = [fill()]
+        ctx = {"account": "a", "info": info}
+        self.assertEqual(stream.shared_repair_fills(ctx, 100, 200, "mainnet"), [fill()])
+        stream.shared_repair_fills(ctx, 100, 200, "mainnet")
+        info.user_fills_by_time.assert_called_once()
+        stream._repair_cache.clear()
+
+    def test_rate_limit_backoff_and_status(self):
+        class Limited(Exception):
+            status_code = 429
+            header = {"Retry-After": "45"}
+        self.assertEqual(stream.retry_delay(Limited(), 2), 45)
+        self.assertEqual(stream.retry_label(Limited()), "Limited:http_429")
+        self.assertEqual(stream.retry_delay(Limited(), 20), 300)
+
     def test_realtime_submission_budget_is_twenty_seconds(self):
         self.assertEqual(stream.P2_REALTIME_SUBMISSION_BUDGET_SECONDS, 20)
 
