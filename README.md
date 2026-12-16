@@ -231,11 +231,12 @@ sudo -u simplehyper /opt/simple-hyper/p3_queue_add.py \
 - P7 `withdrawable-tail`（历史恢复字段仍保留 `p9_` 前缀）：P0-P6 全部完成后，清除账户余额缓存并重新读取一次 withdrawable；严格 `< 1 USDC` 时，每个账户每轮从全部 Grid、DEX、币种的 active 非 reduce-only 单中最多撤一张。排序分数为 `(订单价格 × size ÷ 当前杠杆) × abs(mid - 订单价格) ÷ mid`，即预估占用保证金乘以相对盘口偏离率；选择最高分，交易所确认撤单后保留原 `grid_leg`，以新的队列 seq 重新进入 P3，恢复不设冷却。新入队项在下一次 P3 阶段按 seq 降序及原有资金/最低金额门槛处理；旧记录中的 `p9_restore_not_before` 不生效。`withdrawable = 1` 不触发。
 - P8 `per-side order-value cap`：按账户、币种和方向分别统计活跃的非 reduce-only 挂单名义价值；每边上限为 `max(100 USDC, withdrawable × 100)`。某边超限时，选择离中间价最远的一张非 reduce-only 单；每轮每个币种每边最多撤一张。交易所确认撤单后，根据交易所当前剩余 `sz` 将该单写回 P3；若是 P6 合单，还按同一比例缩小每条链的分配数量，避免把已成交部分再次排队。seq 小于当前队尾，按 P3 降序恢复时排在后面。
 - P9 扫描尚在 P3 的队列项，复用本轮 P8 的中间价。买价严格高于中间价或卖价严格低于中间价，且 `leg=0`、账本确认该链净成交数量为 0、计入手续费和债务转移后的链盈亏 `>= 0` 时，该 seq 自然退出。等于中间价、缺少中间价或账本无法确认时继续保留。退出只更新本地队列，审计事件 `grid_p9_p3_chain_natural_exit` 记录原 seq、链 ID、价格和盈亏。P9 同时接管交易所已有的无归属活跃挂单，之后导入手动 P3 收件请求。
-- P10 晋级和 legacy-pause 自动恢复逻辑已取消。历史 P10 标记只保留保护作用，避免 P1/P7/P8 撤销已有受保护订单；不再执行 P10 晋级或意图恢复。原 P7/P8/P9 的持久化字段前缀保留，兼容服务器历史记录。
-- 每轮严格按 `P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8 → P9` 执行。P0/P1/P2 必须扫描；P3 仅在 raw deficit `< 0` 时执行；P4 更新本地队列；P2 的异常 OID 扫描仅在 raw deficit `< -100` 时执行；P5 只受自己的债务重组条件控制；P6 无余额和 action-limit 门槛，只做本地累计与入队；P7 在重新读取的 withdrawable 严格 `< 1` 时执行；P8 检查每个币种每边的非 reduce-only 挂单名义价值。
+- 历史 P10 晋级和 legacy-pause 自动恢复逻辑已取消；历史 P10 订单标记仍用于保护既有订单，避免 P1/P7/P8 撤销它们。原 P7/P8/P9 持久化字段前缀保留以兼容旧记录。
+- P10 `isolated margin floor`：P0-P9 完成后，按账户和 DEX 重新读取逐仓持仓。只处理实际非零仓位且 `leverage.type=isolated` 的币种；当交易所 position `marginUsed < 1 USDC`、该 DEX 的 perp `withdrawable >= 1 USDC` 且 action-limit 至少剩 1 个请求时，向该仓位增加固定 `1 USDC` 保证金。每币种每轮最多一次；不读取 spot 余额、不自动补充账户资金。余额或保证金字段缺失时跳过。调用前先把币种、调用前 `marginUsed`/`leverage.rawUsd` 和金额写入 Grid 状态；若交易所结果不明确，保留意图并在后续轮次用 `rawUsd` 增量对账，未确认前不重试，避免重复转入。已确认一次补足后，即使该仓位仍低于门槛，也等下一轮再评估。
+- 每轮严格按 `P0 → P1 → P2 → P3 → P4 → P5 → P6 → P7 → P8 → P9 → P10` 执行。P0/P1/P2 必须扫描；P3 仅在 raw deficit `< 0` 时执行；P4 更新本地队列；P2 的异常 OID 扫描仅在 raw deficit `< -100` 时执行；P5 只受自己的债务重组条件控制；P6 无余额和 action-limit 门槛，只做本地累计与入队；P7 在重新读取的 withdrawable 严格 `< 1` 时执行；P8 检查每个币种每边的非 reduce-only 挂单名义价值；P10 是最后的逐仓保证金补足阶段。
 - P2/P3 的限价单使用 ALO。若价格已经穿盘、ALO 被 post-only 拒绝，或与同侧已有 active 单距离不足，会沿远离盘口方向每次外移 `1 * gap` 后继续尝试；P2 replacement 每次下单最多累计外移 100 次，其他阶段沿用原重试上限。距离检查只看真实 active 单，不把旧 paused 记录当占位。P3 每次只处理当前队列目标，下一项等待后续队列处理。
 - 旧 P0/P4 市价意图用 cloid 对账，确保已成交数量及已生成的 near/far 子单得到完整衔接。
-- v2 生命周期不再执行 top-up、每侧固定数量 16 张的 active 单上限、dense regrid、ROE/risk-density 暂停、普通 pause/recovery 或保活单逻辑；P8 的每侧名义价值上限仍生效。
+- 除 P10 的逐仓保证金补足外，v2 生命周期不再执行订单 top-up、每侧固定数量 16 张的 active 单上限、dense regrid、ROE/risk-density 暂停、普通 pause/recovery 或保活单逻辑；P8 的每侧名义价值上限仍生效。
 - Worker 继续输出 Info/Exchange/API 初始化调用的耗时统计，并把完整明细追加到 `logs/trail-api-timing.jsonl`。
 
 ### 查询和取消

@@ -186,6 +186,7 @@ GRID_LIFECYCLE_PHASE_P5 = "p5"  # debt restructure (historically P7)
 GRID_LIFECYCLE_PHASE_P6 = "p6"  # partial-debt accumulator (historically P8)
 GRID_LIFECYCLE_PHASE_P7 = "p7"  # withdrawable tail (historically P9)
 GRID_LIFECYCLE_PHASE_P8 = "p8"  # per-coin, per-side active notional cap
+GRID_LIFECYCLE_PHASE_P10 = "p10"  # terminal stage after P9; not a per-row lifecycle pass
 GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P0,
     GRID_LIFECYCLE_PHASE_P1,
@@ -198,6 +199,8 @@ GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P8,
 )
 GRID_P8_REACCUMULATE_STATUS = "p8_reaccumulate"
+GRID_P10_ISOLATED_MARGIN_FLOOR = Decimal("1")
+GRID_P10_ISOLATED_MARGIN_INCREMENT = Decimal("1")
 GRID_MAX_LEVELS_PER_SIDE = 1024
 GRID_MAX_ACTIVE_ORDERS_PER_SIDE = 16
 GRID_PAUSED_STATUSES = {
@@ -12030,6 +12033,313 @@ def lifecycle_ingest_manual_p3_inbox(
     return changed, imported, rejected, retry_errors, details
 
 
+def lifecycle_p10_grid_row_for_position(
+    rows: list[dict[str, Any]], grid_indexes: list[int],
+    network: str, account: str, dex: str, coin: str,
+) -> tuple[int | None, int]:
+    matches: list[int] = []
+    for index in grid_indexes:
+        row = rows[index]
+        if (
+            str(row.get("network") or "mainnet") != network
+            or str(row.get("dex") or "") != dex
+            or not grid_row_recoverable_from_error(row)
+        ):
+            continue
+        row_account = str(row.get("account") or "").strip().lower()
+        if row_account and row_account != account.lower():
+            continue
+        row_coin = str(row.get("coin") or row.get("raw_coin") or "")
+        if dex and ":" not in row_coin:
+            row_coin = f"{dex}:{row_coin}"
+        if position_matches_coin(row_coin, coin):
+            matches.append(index)
+    return (matches[0] if len(matches) == 1 else None), len(matches)
+
+
+def lifecycle_p10_topup_isolated_margin(
+    rows: list[dict[str, Any]], grid_indexes: list[int], cache: dict[str, Any]
+) -> tuple[int, bool]:
+    """Add one USDC to each open isolated position below $1, at most once per round.
+
+    Persist an intent before the signed exchange action. If the result is
+    uncertain, the next round reconciles against isolated leverage.rawUsd and
+    will not blindly submit the non-idempotent margin transfer again.
+    """
+    groups: dict[tuple[str, str, str], int] = {}
+    for index in grid_indexes:
+        row = rows[index]
+        if not grid_row_recoverable_from_error(row):
+            continue
+        key = (
+            str(row.get("network") or "mainnet"),
+            str(row.get("account") or "").strip().lower(),
+            str(row.get("dex") or ""),
+        )
+        groups.setdefault(key, index)
+
+    added = 0
+    changed = False
+    scanned_isolated = 0
+    pending_count = 0
+    skipped_balance = 0
+    skipped_budget = 0
+    skipped_grid = 0
+    errors = 0
+    seen_dex_accounts: set[tuple[str, str, str]] = set()
+    now = int(cache.get("run_started_at") or time.time())
+
+    for (network, stored_account, dex), sample_index in groups.items():
+        sample_row = rows[sample_index]
+        cache["api_stat_context"] = f"{dex or 'default'}:isolated-margin"
+        try:
+            info, exchange, account, _signer, _role = build_worker_clients(
+                cache,
+                network,
+                float(sample_row.get("timeout") or 20),
+                batch_row_raw_coin(sample_row),
+            )
+            if exchange is None:
+                raise RuntimeError("exchange client is unavailable")
+            if stored_account and stored_account != account.lower():
+                raise RuntimeError("configured account differs from Grid account")
+            account_dex_key = (network, account.lower(), dex)
+            if account_dex_key in seen_dex_accounts:
+                continue
+            seen_dex_accounts.add(account_dex_key)
+            clear_info_cache(info)
+            state = info.user_state(account, dex=dex)
+            if not isinstance(state, dict):
+                raise RuntimeError("clearinghouse state is unavailable")
+        except Exception as exc:
+            errors += 1
+            print(
+                f"trail_worker: p10 {network}:{dex or 'default'} "
+                f"isolated-margin state unavailable={type(exc).__name__}"
+            )
+            continue
+
+        withdrawable = decimal_or_none(state.get("withdrawable"))
+        projected_withdrawable = withdrawable
+        positions_by_coin: dict[str, dict[str, Any]] = {}
+        for item in state.get("assetPositions") or []:
+            position = item.get("position") if isinstance(item, dict) else None
+            if not isinstance(position, dict):
+                continue
+            coin = str(position.get("coin") or "").strip()
+            if coin and dex and ":" not in coin:
+                coin = f"{dex}:{coin}"
+            if coin:
+                positions_by_coin[coin.upper()] = position
+
+        # Resolve any crash-left intent before considering another transfer.
+        attempted_coins: set[str] = set()
+        for index in grid_indexes:
+            row = rows[index]
+            if (
+                str(row.get("network") or "mainnet") != network
+                or str(row.get("dex") or "") != dex
+                or not grid_row_recoverable_from_error(row)
+            ):
+                continue
+            row_account = str(row.get("account") or "").strip().lower()
+            if row_account and row_account != account.lower():
+                continue
+            intent = row.get("p10_isolated_margin_intent")
+            if not isinstance(intent, dict):
+                continue
+            intent_coin = str(intent.get("coin") or row.get("coin") or "").strip()
+            if intent_coin and dex and ":" not in intent_coin:
+                intent_coin = f"{dex}:{intent_coin}"
+            position = positions_by_coin.get(intent_coin.upper())
+            reason = None
+            if position is None or (decimal_or_none(position.get("szi")) or Decimal("0")) == 0:
+                reason = "position_closed"
+            else:
+                leverage = position.get("leverage") if isinstance(position.get("leverage"), dict) else {}
+                margin_used = decimal_or_none(position.get("marginUsed"))
+                current_raw_usd = decimal_or_none(leverage.get("rawUsd"))
+                before_raw_usd = decimal_or_none(intent.get("before_raw_usd"))
+                amount = decimal_or_none(intent.get("amount_usdc")) or GRID_P10_ISOLATED_MARGIN_INCREMENT
+                if str(leverage.get("type") or "").lower() != "isolated":
+                    reason = "position_no_longer_isolated"
+                elif (
+                    margin_used is not None
+                    and margin_used.is_finite()
+                    and margin_used >= GRID_P10_ISOLATED_MARGIN_FLOOR
+                ):
+                    reason = "margin_now_at_floor"
+                elif (
+                    current_raw_usd is not None
+                    and current_raw_usd.is_finite()
+                    and before_raw_usd is not None
+                    and before_raw_usd.is_finite()
+                    and current_raw_usd - before_raw_usd >= amount - Decimal("0.01")
+                ):
+                    reason = "raw_usd_delta_confirmed"
+                    if projected_withdrawable is not None:
+                        projected_withdrawable = max(Decimal("0"), projected_withdrawable - amount)
+            if reason is not None:
+                row.pop("p10_isolated_margin_intent", None)
+                attempted_coins.add(intent_coin.upper())
+                audit_grid_action(
+                    "grid_p10_isolated_margin_intent_reconciled",
+                    network=network, coin=intent_coin, grid_id=row.get("id"),
+                    reason=reason, created_at=int(intent.get("created_at") or 0),
+                )
+                save_server_batch(rows)
+                changed = True
+            else:
+                attempted_coins.add(intent_coin.upper())
+                pending_count += 1
+                amount = decimal_or_none(intent.get("amount_usdc")) or GRID_P10_ISOLATED_MARGIN_INCREMENT
+                if projected_withdrawable is not None:
+                    projected_withdrawable = max(Decimal("0"), projected_withdrawable - amount)
+
+        for coin_key, position in positions_by_coin.items():
+            position_size = decimal_or_none(position.get("szi"))
+            if position_size is None or not position_size.is_finite() or position_size == 0:
+                continue
+            leverage = position.get("leverage") if isinstance(position.get("leverage"), dict) else {}
+            if str(leverage.get("type") or "").strip().lower() != "isolated":
+                continue
+            scanned_isolated += 1
+            coin = str(position.get("coin") or coin_key)
+            if dex and ":" not in coin:
+                coin = f"{dex}:{coin}"
+            coin_key = coin.upper()
+            if coin_key in attempted_coins:
+                continue
+            margin_used = decimal_or_none(position.get("marginUsed"))
+            raw_usd = decimal_or_none(leverage.get("rawUsd"))
+            if margin_used is None or not margin_used.is_finite() or raw_usd is None or not raw_usd.is_finite():
+                continue
+            if margin_used >= GRID_P10_ISOLATED_MARGIN_FLOOR:
+                continue
+            row_index, match_count = lifecycle_p10_grid_row_for_position(
+                rows, grid_indexes, network, account, dex, coin
+            )
+            if row_index is None:
+                skipped_grid += 1
+                continue
+            row = rows[row_index]
+            existing_intent = row.get("p10_isolated_margin_intent")
+            if isinstance(existing_intent, dict):
+                attempted_coins.add(coin_key)
+                continue
+            if match_count != 1:
+                skipped_grid += 1
+                continue
+            if projected_withdrawable is None or projected_withdrawable < GRID_P10_ISOLATED_MARGIN_INCREMENT:
+                skipped_balance += 1
+                continue
+
+            try:
+                action_error = precheck_action_limit(info, account, cache, network, now)
+            except Exception as exc:
+                errors += 1
+                print(
+                    f"trail_worker: p10 {network}:{coin} "
+                    f"action-limit check failed={type(exc).__name__}"
+                )
+                continue
+            headroom = cache.get("action_limit_headroom")
+            if (
+                action_error
+                or not isinstance(headroom, int)
+                or headroom < 1
+            ):
+                skipped_budget += 1
+                continue
+
+            intent = {
+                "coin": coin,
+                "amount_usdc": decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
+                "before_margin_used": decimal_to_plain(margin_used),
+                "before_raw_usd": decimal_to_plain(raw_usd),
+                "created_at": now,
+                "status": "pending",
+            }
+            row["p10_isolated_margin_intent"] = intent
+            # If the process stops after the signed action, the next round
+            # must have its baseline to reconcile rather than add twice.
+            save_server_batch(rows)
+            changed = True
+            attempted_coins.add(coin_key)
+            reserve_grid_exchange_actions(cache, 1)
+            try:
+                result = exchange.update_isolated_margin(
+                    float(GRID_P10_ISOLATED_MARGIN_INCREMENT), coin
+                )
+            except Exception as exc:
+                intent["status"] = "unknown"
+                intent["error_type"] = type(exc).__name__
+                save_server_batch(rows)
+                audit_grid_action(
+                    "grid_p10_isolated_margin_unknown",
+                    network=network, coin=coin, grid_id=row.get("id"),
+                    amount_usdc=decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
+                    margin_used_before=decimal_to_plain(margin_used),
+                    error_type=type(exc).__name__,
+                )
+                pending_count += 1
+                projected_withdrawable = max(
+                    Decimal("0"), projected_withdrawable - GRID_P10_ISOLATED_MARGIN_INCREMENT
+                )
+                continue
+
+            response_status = result.get("status") if isinstance(result, dict) else None
+            if response_status == "ok":
+                row.pop("p10_isolated_margin_intent", None)
+                row["p10_isolated_margin_last_at"] = now
+                row["p10_isolated_margin_last_before"] = decimal_to_plain(margin_used)
+                audit_grid_action(
+                    "grid_p10_isolated_margin_added",
+                    network=network, coin=coin, grid_id=row.get("id"),
+                    amount_usdc=decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
+                    margin_used_before=decimal_to_plain(margin_used),
+                    perp_withdrawable_before=decimal_to_plain(projected_withdrawable),
+                )
+                save_server_batch(rows)
+                added += 1
+                projected_withdrawable = max(
+                    Decimal("0"), projected_withdrawable - GRID_P10_ISOLATED_MARGIN_INCREMENT
+                )
+            elif response_status == "err":
+                row.pop("p10_isolated_margin_intent", None)
+                reason = str(result.get("response") or result.get("error") or "exchange_rejected")[:160]
+                audit_grid_action(
+                    "grid_p10_isolated_margin_rejected",
+                    network=network, coin=coin, grid_id=row.get("id"),
+                    amount_usdc=decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
+                    margin_used_before=decimal_to_plain(margin_used), reason=reason,
+                )
+                save_server_batch(rows)
+            else:
+                intent["status"] = "unknown"
+                save_server_batch(rows)
+                pending_count += 1
+                projected_withdrawable = max(
+                    Decimal("0"), projected_withdrawable - GRID_P10_ISOLATED_MARGIN_INCREMENT
+                )
+                audit_grid_action(
+                    "grid_p10_isolated_margin_unknown",
+                    network=network, coin=coin, grid_id=row.get("id"),
+                    amount_usdc=decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
+                    margin_used_before=decimal_to_plain(margin_used),
+                    response_status=str(response_status or "missing_status"),
+                )
+
+    if groups:
+        print(
+            "trail_worker: p10 isolated_margin "
+            f"dex_groups={len(groups)} isolated_positions={scanned_isolated} added={added} "
+            f"pending={pending_count} skipped_balance={skipped_balance} "
+            f"skipped_budget={skipped_budget} skipped_grid={skipped_grid} errors={errors}"
+        )
+    return added, changed
+
+
 def run_once(*, discover_positions: bool = False) -> None:
     rows = load_server_batch()
     recovered_manual_p3 = lifecycle_reconcile_manual_p3_inbox(rows)
@@ -12293,6 +12603,15 @@ def run_once(*, discover_positions: bool = False) -> None:
         lifecycle_ingest_manual_p3_inbox(rows, grid_cache)
     )
     changed = changed or inbox_changed
+
+    # P10 runs after all P0-P9 order and queue work. It only transfers available
+    # perp collateral into an already-open isolated position; it sends no order.
+    grid_cache["grid_action_phase"] = GRID_LIFECYCLE_PHASE_P10
+    grid_cache["api_stat_context"] = "isolated_margin_topup"
+    _p10_added, p10_changed = lifecycle_p10_topup_isolated_margin(
+        rows, active_grid_indexes, grid_cache
+    )
+    changed = changed or p10_changed
 
     rows, pruned = prune_done_rows(rows)
     grid_history_pruned = prune_grid_level_history(rows)
