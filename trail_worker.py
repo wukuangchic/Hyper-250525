@@ -12082,7 +12082,6 @@ def lifecycle_p10_topup_isolated_margin(
     changed = False
     scanned_isolated = 0
     pending_count = 0
-    skipped_balance = 0
     skipped_budget = 0
     skipped_grid = 0
     errors = 0
@@ -12119,8 +12118,6 @@ def lifecycle_p10_topup_isolated_margin(
             )
             continue
 
-        withdrawable = decimal_or_none(state.get("withdrawable"))
-        projected_withdrawable = withdrawable
         positions_by_coin: dict[str, dict[str, Any]] = {}
         for item in state.get("assetPositions") or []:
             position = item.get("position") if isinstance(item, dict) else None
@@ -12177,8 +12174,6 @@ def lifecycle_p10_topup_isolated_margin(
                     and current_raw_usd - before_raw_usd >= amount - Decimal("0.01")
                 ):
                     reason = "raw_usd_delta_confirmed"
-                    if projected_withdrawable is not None:
-                        projected_withdrawable = max(Decimal("0"), projected_withdrawable - amount)
             if reason is not None:
                 row.pop("p10_isolated_margin_intent", None)
                 attempted_coins.add(intent_coin.upper())
@@ -12192,9 +12187,6 @@ def lifecycle_p10_topup_isolated_margin(
             else:
                 attempted_coins.add(intent_coin.upper())
                 pending_count += 1
-                amount = decimal_or_none(intent.get("amount_usdc")) or GRID_P10_ISOLATED_MARGIN_INCREMENT
-                if projected_withdrawable is not None:
-                    projected_withdrawable = max(Decimal("0"), projected_withdrawable - amount)
 
         for coin_key, position in positions_by_coin.items():
             position_size = decimal_or_none(position.get("szi"))
@@ -12229,9 +12221,6 @@ def lifecycle_p10_topup_isolated_margin(
                 continue
             if match_count != 1:
                 skipped_grid += 1
-                continue
-            if projected_withdrawable is None or projected_withdrawable < GRID_P10_ISOLATED_MARGIN_INCREMENT:
-                skipped_balance += 1
                 continue
 
             try:
@@ -12272,6 +12261,18 @@ def lifecycle_p10_topup_isolated_margin(
                     float(GRID_P10_ISOLATED_MARGIN_INCREMENT), coin
                 )
             except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409):
+                    row.pop("p10_isolated_margin_intent", None)
+                    save_server_batch(rows)
+                    audit_grid_action(
+                        "grid_p10_isolated_margin_rejected",
+                        network=network, coin=coin, grid_id=row.get("id"),
+                        amount_usdc=decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
+                        margin_used_before=decimal_to_plain(margin_used),
+                        reason=f"http_{status}",
+                    )
+                    continue
                 intent["status"] = "unknown"
                 intent["error_type"] = type(exc).__name__
                 save_server_batch(rows)
@@ -12283,9 +12284,6 @@ def lifecycle_p10_topup_isolated_margin(
                     error_type=type(exc).__name__,
                 )
                 pending_count += 1
-                projected_withdrawable = max(
-                    Decimal("0"), projected_withdrawable - GRID_P10_ISOLATED_MARGIN_INCREMENT
-                )
                 continue
 
             response_status = result.get("status") if isinstance(result, dict) else None
@@ -12298,13 +12296,9 @@ def lifecycle_p10_topup_isolated_margin(
                     network=network, coin=coin, grid_id=row.get("id"),
                     amount_usdc=decimal_to_plain(GRID_P10_ISOLATED_MARGIN_INCREMENT),
                     margin_used_before=decimal_to_plain(margin_used),
-                    perp_withdrawable_before=decimal_to_plain(projected_withdrawable),
                 )
                 save_server_batch(rows)
                 added += 1
-                projected_withdrawable = max(
-                    Decimal("0"), projected_withdrawable - GRID_P10_ISOLATED_MARGIN_INCREMENT
-                )
             elif response_status == "err":
                 row.pop("p10_isolated_margin_intent", None)
                 reason = str(result.get("response") or result.get("error") or "exchange_rejected")[:160]
@@ -12319,9 +12313,6 @@ def lifecycle_p10_topup_isolated_margin(
                 intent["status"] = "unknown"
                 save_server_batch(rows)
                 pending_count += 1
-                projected_withdrawable = max(
-                    Decimal("0"), projected_withdrawable - GRID_P10_ISOLATED_MARGIN_INCREMENT
-                )
                 audit_grid_action(
                     "grid_p10_isolated_margin_unknown",
                     network=network, coin=coin, grid_id=row.get("id"),
@@ -12334,7 +12325,7 @@ def lifecycle_p10_topup_isolated_margin(
         print(
             "trail_worker: p10 isolated_margin "
             f"dex_groups={len(groups)} isolated_positions={scanned_isolated} added={added} "
-            f"pending={pending_count} skipped_balance={skipped_balance} "
+            f"pending={pending_count} "
             f"skipped_budget={skipped_budget} skipped_grid={skipped_grid} errors={errors}"
         )
     return added, changed
