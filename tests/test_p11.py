@@ -71,7 +71,7 @@ class P11Tests(unittest.TestCase):
         db.close()
         with p2_events.connect(self.inbox) as db:
             db.execute("INSERT INTO stream_health VALUES(?,?,?,?)",
-                       ("mainnet", "abc", self.now, self.now))
+                       ("mainnet", "abc", self.now, 0))
         with patch.object(w, "ECONOMIC_LEDGER_DB_PATH", self.ledger), \
              patch("p2_stream_worker.inbox_path", return_value=self.inbox):
             self.assertTrue(w.lifecycle_p11_no_recent_fills("BTC", "mainnet", "abc", self.now))

@@ -1924,7 +1924,9 @@ def lifecycle_p11_no_recent_fills(coin: str, network: str, account: str, now: in
         with closing(sqlite3.connect(inbox_path().resolve().as_uri() + "?mode=ro", uri=True)) as db:
             health = db.execute("SELECT last_seen,last_scan FROM stream_health "
                                 "WHERE network=? AND account=?", (network, account.lower())).fetchone()
-            if not health or not 0 <= now - health[0] < 50 or not 0 <= now - health[1] < 300:
+            # The ledger coverage watermark already verifies the REST scan.
+            # A healthy fill subscription covers the interval since that scan.
+            if not health or not 0 <= now - health[0] < 50:
                 return False
             for (payload,) in db.execute(
                 "SELECT payload FROM events WHERE network=? AND account=? AND kind='fill' "
