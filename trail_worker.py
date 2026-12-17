@@ -1912,7 +1912,7 @@ def lifecycle_p11_no_recent_fills(coin: str, network: str, account: str, now: in
             scan_start = int(meta.get("fills_scan_start_ms") or 0)
             scan_end = int(meta.get("fills_scan_end_ms") or 0)
             if (not account or meta.get("fills_scan_account") != account.lower()
-                or not 0 < scan_start <= start or not 0 <= end - scan_end <= 300000):
+                or not 0 < scan_start <= start or not -1000 <= end - scan_end <= 300000):
                 return False
             if db.execute("SELECT 1 FROM fills WHERE coin=? AND time_ms>=? LIMIT 1",
                           (coin, start)).fetchone():
@@ -1926,7 +1926,7 @@ def lifecycle_p11_no_recent_fills(coin: str, network: str, account: str, now: in
                                 "WHERE network=? AND account=?", (network, account.lower())).fetchone()
             # The ledger coverage watermark already verifies the REST scan.
             # A healthy fill subscription covers the interval since that scan.
-            if not health or not 0 <= now - health[0] < 50:
+            if not health or not -1 <= now - health[0] < 50:
                 return False
             for (payload,) in db.execute(
                 "SELECT payload FROM events WHERE network=? AND account=? AND kind='fill' "
@@ -7965,7 +7965,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         clients[client_key] = build_worker_clients(cache, network, timeout, raw_coin)
     info, exchange, account, _signer, _role = clients[client_key]
     coin, asset = lifecycle_resolve_perp_asset(row, cache, info, network, dex)
-    now = int(cache.setdefault("now", int(time.time())))
+    now = int(time.time()) if phase == GRID_LIFECYCLE_PHASE_P11 else int(cache.setdefault("now", int(time.time())))
     precheck_action_limit(info, account, cache, network, now)
     needs_mid = phase in {
         GRID_LIFECYCLE_PHASE_P0,
