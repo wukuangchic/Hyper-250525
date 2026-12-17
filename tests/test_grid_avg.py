@@ -2039,17 +2039,80 @@ class GridAvgTests(unittest.TestCase):
             patch("trail_worker.audit_grid_action"),
             patch("trail_worker.persist_lifecycle_intent"),
         ):
-            blocked, changed = lifecycle_p0_reconcile_existing_chain_reductions(
+            changed = lifecycle_p0_reconcile_existing_chain_reductions(
                 row, ctx, ctx["cache"]
             )
 
-        self.assertTrue(blocked)
         self.assertTrue(changed)
         restored = row["levels"][0]
         self.assertEqual(restored["status"], "chain_debt")
         self.assertEqual(restored["p3_queue_seq"], 123)
         self.assertEqual(restored["economic_chain_id"], "source-chain")
         self.assertNotIn("p0_market_intent", restored)
+
+    def test_p0_old_filled_and_unknown_intents_do_not_block_other_chains(self) -> None:
+        class FakeExchange:
+            def _slippage_price(self, coin, is_buy, slippage, reference_price):
+                return reference_price
+
+        class FakeInfo:
+            def query_order_by_cloid(self, account, cloid):
+                raise TimeoutError()
+
+        filled = {
+            "side": "buy", "size": "0.3", "status": "filled", "oid": 777,
+            "replacement_pending": True, "economic_chain_id": "filled-chain",
+            "p0_market_intent": {"stage": "filled", "oid": 777},
+        }
+        unknown = {
+            "side": "buy", "size": "0.3", "status": "p0_market_pending",
+            "economic_chain_id": "unknown-chain",
+            "p0_market_intent": {
+                "stage": "awaiting_reconcile", "cloid": "0x00000000000000000000000000000001",
+            },
+        }
+        available = {
+            "side": "buy", "is_buy": True, "size": "0.3", "price": "99",
+            "status": "chain_debt", "p3_queue_seq": 5,
+            "economic_chain_id": "available-chain",
+        }
+        row = {
+            "type": "grid", "status": "active", "grid_lifecycle_version": 2,
+            "gap_rate": "0.01", "sz_decimals": 2,
+            "levels": [filled, unknown, available],
+        }
+        ctx = {
+            "network": "mainnet", "account": "0xabc", "coin": "BTC",
+            "asset": {"szDecimals": 2, "maxLeverage": 20},
+            "exchange": FakeExchange(), "info": FakeInfo(), "now": 123,
+            "now_ms": 123000, "position_size": Decimal("-1"),
+            "position_value": Decimal("-100"), "current_mid": Decimal("100"),
+            "best_bid": Decimal("99.9"), "best_ask": Decimal("100.1"),
+            "withdrawable": Decimal("10"), "liquidation_px": Decimal("120"),
+            "open_orders": [], "open_oids": set(), "fills_by_oid": {},
+        }
+        def fake_submit(exchange, coin, order, now, submitted_row, cache, **kwargs):
+            order.update({"status": "filled", "oid": 778, "filled_avg_px": "100",
+                          "filled_size": "0.3",
+                          "last_submit_status": {"filled": {"oid": 778, "avgPx": "100", "totalSz": "0.3"}}})
+            self.assertEqual(order["economic_chain_id"], "available-chain")
+            return True
+
+        cache = {"grid_action_phase": "p0", "grid_rows": [row], "action_limit_headroom": 200}
+        with (
+            patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
+            patch("trail_worker.grid_panic_ratio", return_value=Decimal("0.5")),
+            patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
+            patch("trail_worker.submit_grid_panic_reduce", side_effect=fake_submit) as submit,
+            patch("trail_worker.persist_lifecycle_intent"),
+            patch("trail_worker.audit_grid_action"),
+        ):
+            maintain_grid(row, cache)
+        self.assertEqual(submit.call_count, 1)
+        self.assertTrue(filled["replacement_pending"])
+        self.assertEqual(filled["p0_market_intent"]["stage"], "filled")
+        self.assertEqual(unknown["p0_market_intent"]["stage"], "awaiting_reconcile")
 
     def test_p0_active_fallback_cancels_farthest_reduction_and_keeps_size(self) -> None:
         class FakeExchange:

@@ -10310,6 +10310,7 @@ def lifecycle_p0_reduce_candidate(
     for entry in levels:
         if (
             not isinstance(entry, dict)
+            or isinstance(entry.get("p0_market_intent"), dict)
             or str(entry.get("status") or "") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
             or str(entry.get("side") or "") != reduce_side
             or not grid_order_reduces_position(entry, position_size)
@@ -10330,6 +10331,7 @@ def lifecycle_p0_reduce_candidate(
     for entry in levels:
         if (
             not isinstance(entry, dict)
+            or isinstance(entry.get("p0_market_intent"), dict)
             or str(entry.get("status") or "") != "active"
             or str(entry.get("side") or "") != reduce_side
             or not grid_order_reduces_position(entry, position_size)
@@ -10729,10 +10731,9 @@ def lifecycle_p0_cancel_unexpected_market_order(
 
 def lifecycle_p0_reconcile_existing_chain_reductions(
     row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
-) -> tuple[bool, bool]:
-    """Reconcile P0's same-chain market conversion before considering another trigger."""
+) -> bool:
+    """Reconcile each existing P0 intent without blocking other eligible chains."""
     changed = False
-    blocked = False
     ctx["row"] = row
     ctx["cache"] = cache
     for entry in list(row.get("levels") or []):
@@ -10741,7 +10742,10 @@ def lifecycle_p0_reconcile_existing_chain_reductions(
         intent = entry.get("p0_market_intent")
         if not isinstance(intent, dict):
             continue
-        blocked = True
+        # P2 owns the confirmed fill. Keep its state and audit intact; it must
+        # not prevent P0 from selecting another available reduction.
+        if str(intent.get("stage") or "") == "filled":
+            continue
         changed = True
         stage = str(intent.get("stage") or "")
         if stage == "cancel_pending":
@@ -10804,14 +10808,10 @@ def lifecycle_p0_reconcile_existing_chain_reductions(
                 continue
             intent["stage"] = "awaiting_reconcile"
             continue
-        if stage == "filled":
-            # A crash between P0 submission and the normal P2 pass leaves the
-            # filled source in state; let P2 consume it before another P0 action.
-            continue
         lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
     if changed:
         persist_lifecycle_intent(cache)
-    return blocked, changed
+    return changed
 
 
 def lifecycle_p0_trigger_existing_chain_reduce(
@@ -10952,15 +10952,10 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         if cache.get("apply_fixed_grid_gap"):
             changed = lifecycle_use_fixed_fee_gap(row, ctx) or changed
         changed = lifecycle_reconcile_birth_intents(row, ctx, cache) or changed
-        pending_p0, p0_reconciled = lifecycle_p0_reconcile_existing_chain_reductions(
+        p0_reconciled = lifecycle_p0_reconcile_existing_chain_reductions(
             row, ctx, cache
         )
         changed = changed or p0_reconciled
-        if pending_p0:
-            account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
-            cache.setdefault("lifecycle_p0_attempted_coins", set()).add(
-                (*account_key, ctx["coin"])
-            )
         ratio = grid_panic_ratio(row, ctx["position_size"], ctx["current_mid"], ctx["liquidation_px"])
         threshold = grid_panic_ratio_threshold(row)
         row["panic_ratio"] = decimal_to_plain(ratio) if ratio is not None else None
@@ -10968,8 +10963,6 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         if (
             ratio is not None
             and ratio <= threshold
-            and not pending_p0
-            and not lifecycle_has_birth_intent(row, "panic")
         ):
             if lifecycle_p0_trigger_existing_chain_reduce(row, ctx, cache, ratio, threshold):
                 account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
