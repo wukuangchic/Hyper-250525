@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from argparse import Namespace
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
@@ -187,6 +187,8 @@ GRID_LIFECYCLE_PHASE_P6 = "p6"  # partial-debt accumulator (historically P8)
 GRID_LIFECYCLE_PHASE_P7 = "p7"  # withdrawable tail (historically P9)
 GRID_LIFECYCLE_PHASE_P8 = "p8"  # per-coin, per-side active notional cap
 GRID_LIFECYCLE_PHASE_P10 = "p10"  # terminal stage after P9; not a per-row lifecycle pass
+GRID_LIFECYCLE_PHASE_P11 = "p11"
+GRID_P11_COOLDOWN_SECONDS = 3600
 GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P0,
     GRID_LIFECYCLE_PHASE_P1,
@@ -1896,6 +1898,120 @@ def lifecycle_p4_projected_signed_value(ctx: dict[str, Any], gap_rate: Decimal) 
         notional = price * size
         projected += notional if is_buy else -notional
     return projected
+
+
+def lifecycle_p11_no_recent_fills(coin: str, network: str, account: str, now: int) -> bool:
+    """Require covered local ledger history and a healthy fill stream."""
+    from p2_stream_worker import inbox_path
+    start = (now - 3600) * 1000
+    end = now * 1000
+    try:
+        with closing(sqlite3.connect(ECONOMIC_LEDGER_DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            meta = dict(db.execute("SELECT key,value FROM meta WHERE key IN "
+                                   "('fills_scan_start_ms','fills_scan_end_ms','fills_scan_account')"))
+            scan_start = int(meta.get("fills_scan_start_ms") or 0)
+            scan_end = int(meta.get("fills_scan_end_ms") or 0)
+            if (not account or meta.get("fills_scan_account") != account.lower()
+                or not 0 < scan_start <= start or not 0 <= end - scan_end <= 300000):
+                return False
+            if db.execute("SELECT 1 FROM fills WHERE coin=? AND time_ms>=? LIMIT 1",
+                          (coin, start)).fetchone():
+                return False
+            if db.execute("SELECT 1 FROM actions WHERE coin=? AND ts>=? AND "
+                          "action IN ('grid_fill_confirmed','grid_p0_pool_recorded',"
+                          "'grid_p0_chain_reduce_filled') LIMIT 1", (coin, start // 1000)).fetchone():
+                return False
+        with closing(sqlite3.connect(inbox_path().resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            health = db.execute("SELECT last_seen,last_scan FROM stream_health "
+                                "WHERE network=? AND account=?", (network, account.lower())).fetchone()
+            if not health or not 0 <= now - health[0] < 50 or not 0 <= now - health[1] < 300:
+                return False
+            for (payload,) in db.execute(
+                "SELECT payload FROM events WHERE network=? AND account=? AND kind='fill' "
+                "AND received_at>=?", (network, account.lower(), start / 1000)
+            ):
+                fill = json.loads(payload)
+                if fill.get("coin") == coin and int(fill.get("time") or 0) >= start:
+                    return False
+        pool = ECONOMIC_LEDGER_DB_PATH.parent / "p0-pool.sqlite3"
+        if pool.is_file():
+            with closing(sqlite3.connect(pool.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                if db.execute("SELECT 1 FROM executions WHERE coin=? AND time_ms>=? LIMIT 1",
+                              (coin, start)).fetchone():
+                    return False
+        return True
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return False
+
+
+def lifecycle_p11_refresh(row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]) -> bool:
+    """Promote one in-spread P3 order or enqueue a midpoint pair."""
+    now = int(ctx["now"])
+    coin = ctx["coin"]
+    if ctx["position_size"] == 0 or ctx["current_mid"] is None or ctx["current_mid"] <= 0:
+        return False
+    for other in cache.get("grid_rows") or [row]:
+        last = int(other.get("p11_last_at") or 0)
+        if (str(other.get("coin") or "").lower() == str(row.get("coin") or "").lower()
+            and last > 0 and now - last < GRID_P11_COOLDOWN_SECONDS):
+            return False
+    if not lifecycle_p11_no_recent_fills(coin, ctx["network"], ctx["account"], now):
+        return False
+    buys, sells = [], []
+    for order in ctx.get("open_orders") or []:
+        if order.get("coin") != coin:
+            continue
+        side = {"B": "buy", "A": "sell"}.get(str(order.get("side")))
+        price = decimal_or_none(order.get("limitPx"))
+        size = decimal_or_none(order.get("sz"))
+        if side and price and price > 0 and size and size > 0:
+            (buys if side == "buy" else sells).append((price, size))
+    if not buys or not sells:
+        return False
+    bid, bid_size = max(buys, key=lambda item: item[0])
+    ask, ask_size = min(sells, key=lambda item: item[0])
+    mid = ctx["current_mid"]
+    if not bid < mid < ask:
+        return False
+    candidates = []
+    for entry in row.get("levels") or []:
+        if not isinstance(entry, dict) or entry.get("status") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}:
+            continue
+        px = decimal_or_none(entry.get("price", entry.get("limit_px")))
+        if px is not None and (bid < px < mid or mid < px < ask):
+            candidates.append((abs(px - mid), entry))
+    seq = lifecycle_p4_p3_max_seq(cache, row) + 1
+    if candidates:
+        entry = min(candidates, key=lambda item: item[0])[1]
+        old_seq = entry.get("p3_queue_seq")
+        entry["p3_queue_seq"] = seq
+        lifecycle_record_p3_queue_reason(entry, "P11 无成交，提级价差内最近订单")
+        audit_grid_action("grid_p11_promoted", coin=coin, old_p3_queue_seq=old_seq,
+                          p3_queue_seq=seq, price=entry.get("price"))
+    else:
+        decimals = int(row.get("sz_decimals") or ctx["asset"]["szDecimals"])
+        buy_px = rounded_perp_price_outward((mid + bid) / 2, decimals, is_buy=True)
+        sell_px = rounded_perp_price_outward((mid + ask) / 2, decimals, is_buy=False)
+        minimum = max(MIN_NOTIONAL, decimal_or_none(row.get("min_order_value")) or MIN_NOTIONAL)
+        if not bid < buy_px < mid < sell_px < ask or min(buy_px * bid_size, sell_px * ask_size) < minimum:
+            return False
+        entries = []
+        for is_buy, price, size in ((True, buy_px, bid_size), (False, sell_px, ask_size)):
+            entry = grid_order_entry(row, coin, ctx["asset"], is_buy, price, False,
+                                     size=size, preserve_size=True)
+            entry.update(status=GRID_CHAIN_DEBT_STATUS, economic_chain_id=new_economic_chain_id(),
+                         grid_leg=0, created_at=now, chain_debt_at=now,
+                         birth_source="p11", p3_queue_seq=seq)
+            lifecycle_record_p3_queue_reason(entry, "P11 无成交，中间价差内新建")
+            entries.append(entry)
+            seq += 1
+        row.setdefault("levels", []).extend(entries)
+        audit_grid_action("grid_p11_pair_enqueued", coin=coin,
+                          orders=[{k: e.get(k) for k in ("side","price","size","p3_queue_seq","economic_chain_id")}
+                                  for e in entries])
+    cache["lifecycle_p3_next_seq"] = (seq + 1 if candidates else seq)
+    row["p11_last_at"] = now
+    return True
 
 
 def lifecycle_p4_p3_max_seq(cache: dict[str, Any], fallback_row: dict[str, Any]) -> int:
@@ -7856,6 +7972,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P4,
         GRID_LIFECYCLE_PHASE_P5,
         GRID_LIFECYCLE_PHASE_P8,
+        GRID_LIFECYCLE_PHASE_P11,
     }
     # P0/P4 submit IOC actions from the fresh mid, then fixed-price GTC
     # children without outward ALO search. P2 needs the book only after it has
@@ -7867,8 +7984,9 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P2,
         GRID_LIFECYCLE_PHASE_P3,
         GRID_LIFECYCLE_PHASE_P4,
+        GRID_LIFECYCLE_PHASE_P11,
     }
-    needs_withdrawable = phase != GRID_LIFECYCLE_PHASE_P4
+    needs_withdrawable = phase not in {GRID_LIFECYCLE_PHASE_P4, GRID_LIFECYCLE_PHASE_P11}
     needs_open_orders = phase in {
         GRID_LIFECYCLE_PHASE_P0,
         GRID_LIFECYCLE_PHASE_P2,
@@ -7877,6 +7995,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P5,
         GRID_LIFECYCLE_PHASE_P7,
         GRID_LIFECYCLE_PHASE_P8,
+        GRID_LIFECYCLE_PHASE_P11,
     }
     needs_fills = phase in {
         GRID_LIFECYCLE_PHASE_P0,
@@ -11456,6 +11575,11 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
         counters["p8_capped_orders"] = int(counters.get("p8_capped_orders") or 0) + count
         changed = changed or phase_changed
 
+    elif phase == GRID_LIFECYCLE_PHASE_P11:
+        if not cache.get("p11_executed") and lifecycle_p11_refresh(row, ctx, cache):
+            cache["p11_executed"] = True
+            changed = True
+
     row["legacy_pause_remaining"] = sum(
         1 for entry in levels if isinstance(entry, dict) and str(entry.get("status") or "") == GRID_LEGACY_PAUSE_STATUS
     )
@@ -12865,6 +12989,16 @@ def run_once(*, discover_positions: bool = False) -> None:
         rows, active_grid_indexes, grid_cache
     )
     changed = changed or p10_changed
+
+    grid_cache["grid_action_phase"] = GRID_LIFECYCLE_PHASE_P11
+    for key in ("mids", "user_states", "open_orders"):
+        grid_cache.pop(key, None)
+    for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
+        clear_info_cache(info)
+    for index in sorted(active_grid_indexes, key=lambda i: str(rows[i].get("coin") or "")):
+        process_grid_index(index, "grid p11")
+        if grid_cache.get("p11_executed"):
+            break
 
     rows, pruned = prune_done_rows(rows)
     grid_history_pruned = prune_grid_level_history(rows)

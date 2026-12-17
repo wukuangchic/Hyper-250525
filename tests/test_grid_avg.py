@@ -3135,6 +3135,8 @@ class GridAvgTests(unittest.TestCase):
                 ("BTC", "p7"),
                 ("ETH", "p8"),
                 ("BTC", "p8"),
+                ("BTC", "p11"),
+                ("ETH", "p11"),
             ],
         )
         save_server_batch.assert_called_once()
@@ -4220,8 +4222,8 @@ class GridAvgTests(unittest.TestCase):
         first_p6 = next(item for item in seen if item[0] == "p6")
         self.assertEqual(first_p5[:3], ("p5", None, {"shared": True}))
         self.assertEqual(first_p6[:3], ("p6", None, None))
-        self.assertEqual(seen[-1][:3], ("p8", None, None))
-        self.assertEqual(info.clear_calls, 9)
+        self.assertEqual(seen[-1][:3], ("p11", None, None))
+        self.assertEqual(info.clear_calls, 10)
 
     def test_lifecycle_context_fetches_only_phase_required_data_and_keeps_asset_metadata(self) -> None:
         class FakeInfo:

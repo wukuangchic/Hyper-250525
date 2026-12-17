@@ -139,7 +139,7 @@ class P9OrphanOrderAdoptionTests(unittest.TestCase):
         ):
             trail_worker.run_once(discover_positions=True)
 
-        self.assertEqual(phases[-3:], ["p8", "p9", "adopt"])
+        self.assertEqual(phases[-4:], ["p8", "p9", "adopt", "p11"])
 
     def test_p9_retires_only_crossed_flat_nonnegative_queue_entries(self) -> None:
         row = self.existing_grid("xyz:NEW", "xyz")

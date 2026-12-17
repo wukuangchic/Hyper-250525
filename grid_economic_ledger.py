@@ -125,7 +125,9 @@ def paged_history(kind: str, account: str, start_ms: int, end_ms: int) -> list[d
         if kind == "userFillsByTime":
             payload["aggregateByTime"] = False
         page = request_info(payload)
-        if not isinstance(page, list) or not page:
+        if not isinstance(page, list):
+            raise RuntimeError(f"{kind} returned an invalid page")
+        if not page:
             break
         max_time = cursor
         for row in page:
@@ -1038,10 +1040,16 @@ def run_locked(args: argparse.Namespace) -> dict[str, Any]:
             fill_cursor = int(meta_get(connection, "fills_cursor_ms") or configured_start)
             funding_cursor = int(meta_get(connection, "funding_cursor_ms") or configured_start)
             account = resolve_main_account(load_account(args.env_path))
+            scan_start = max(configured_start, fill_cursor - OVERLAP_MS)
+            previous_scan_end = int(meta_get(connection, "fills_scan_end_ms") or 0)
+            if meta_get(connection, "fills_scan_account") != account.lower():
+                previous_scan_end = 0
+            if not previous_scan_end:
+                scan_start = max(configured_start, min(scan_start, now_ms - 3600000))
             fills = paged_history(
                 "userFillsByTime",
                 account,
-                max(configured_start, fill_cursor - OVERLAP_MS),
+                scan_start,
                 now_ms,
             )
             funding = paged_history(
@@ -1051,6 +1059,12 @@ def run_locked(args: argparse.Namespace) -> dict[str, Any]:
                 now_ms,
             )
             fills_inserted = ingest_fills(connection, fills)
+            previous_scan_start = int(meta_get(connection, "fills_scan_start_ms") or 0)
+            coverage_start = (previous_scan_start if previous_scan_end >= scan_start
+                              and previous_scan_start else scan_start)
+            meta_set(connection, "fills_scan_start_ms", coverage_start)
+            meta_set(connection, "fills_scan_end_ms", now_ms)
+            meta_set(connection, "fills_scan_account", account.lower())
             funding_inserted = ingest_funding(connection, funding)
             meta_set(
                 connection,
