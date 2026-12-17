@@ -1953,6 +1953,7 @@ class GridAvgTests(unittest.TestCase):
 
         with (
             patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_p0_pool_reduce", side_effect=__import__("trail_worker").lifecycle_p0_trigger_existing_chain_reduce),
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
@@ -2101,6 +2102,7 @@ class GridAvgTests(unittest.TestCase):
         cache = {"grid_action_phase": "p0", "grid_rows": [row], "action_limit_headroom": 200}
         with (
             patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_p0_pool_reduce", side_effect=__import__("trail_worker").lifecycle_p0_trigger_existing_chain_reduce),
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0.5")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
@@ -2157,6 +2159,7 @@ class GridAvgTests(unittest.TestCase):
 
         with (
             patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_p0_pool_reduce", side_effect=__import__("trail_worker").lifecycle_p0_trigger_existing_chain_reduce),
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0.5")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("1")),
@@ -2207,6 +2210,7 @@ class GridAvgTests(unittest.TestCase):
 
         with (
             patch("trail_worker.lifecycle_context", return_value=ctx),
+            patch("trail_worker.lifecycle_p0_pool_reduce", return_value=True) as pool_reduce,
             patch("trail_worker.lifecycle_reconcile_birth_intents", return_value=False),
             patch("trail_worker.grid_panic_ratio", return_value=Decimal("0")),
             patch("trail_worker.grid_panic_ratio_threshold", return_value=Decimal("100")),
@@ -2219,17 +2223,12 @@ class GridAvgTests(unittest.TestCase):
         self.assertFalse(p10_changed)
         self.assertNotIn("p10_status", updated)
         self.assertNotIn("p0_wrong_direction_waiting_for_p10", updated)
-        self.assertNotIn(
+        self.assertIn(
             ("mainnet", "0xabc", "BTC"),
             cache.get("lifecycle_p0_attempted_coins", set()),
         )
-        audit_mock.assert_called_once_with(
-            "grid_p0_no_reduction_order",
-            coin="BTC",
-            grid_id=row.get("id"),
-            panic_ratio="0",
-            panic_ratio_threshold="100",
-        )
+        pool_reduce.assert_called_once()
+        audit_mock.assert_not_called()
 
     def test_p2_runs_p5_anomaly_scan_under_original_deficit_gate(self) -> None:
         row = {
@@ -5247,6 +5246,14 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in rows], ["active", "paused_account_margin", "paused_roe"])
         self.assertNotIn("skipped_account_margin", [item["status"] for item in rows])
         self.assertNotIn("legacy_pause", [item["status"] for item in rows])
+
+    def test_panic_ratio_without_active_reduce_uses_ten_percent_of_mid(self) -> None:
+        row = {"levels": []}
+        self.assertEqual(grid_panic_ratio(row, Decimal("-1"), Decimal("100"), Decimal("108")), Decimal("0.8"))
+        self.assertEqual(grid_panic_ratio(row, Decimal("1"), Decimal("100"), Decimal("90")), Decimal("1"))
+        self.assertIsNone(grid_panic_ratio(row, Decimal("0"), Decimal("100"), Decimal("90")))
+        self.assertIsNone(grid_panic_ratio(row, Decimal("1"), Decimal("100"), None))
+        self.assertIsNone(grid_panic_ratio(row, Decimal("1"), Decimal("100"), Decimal("110")))
 
     def test_panic_ratio_short_uses_liq_above_mid_and_buy_below_mid(self) -> None:
         row = {

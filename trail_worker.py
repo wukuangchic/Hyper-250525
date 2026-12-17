@@ -3983,18 +3983,26 @@ def grid_panic_ratio(
     if reduce_side is None:
         return None
     nearest_reduce_px = nearest_active_price(row, reduce_side)
-    if nearest_reduce_px is None or nearest_reduce_px <= 0:
-        return None
     if position_size < 0:
-        if liquidation_px <= current_mid or nearest_reduce_px >= current_mid:
+        if liquidation_px <= current_mid:
             return None
         liquidation_distance = liquidation_px - current_mid
-        reduce_distance = current_mid - nearest_reduce_px
+        if nearest_reduce_px is None:
+            reduce_distance = current_mid * Decimal("0.10")
+        else:
+            if nearest_reduce_px >= current_mid:
+                return None
+            reduce_distance = current_mid - nearest_reduce_px
     else:
-        if liquidation_px >= current_mid or nearest_reduce_px <= current_mid:
+        if liquidation_px >= current_mid:
             return None
         liquidation_distance = current_mid - liquidation_px
-        reduce_distance = nearest_reduce_px - current_mid
+        if nearest_reduce_px is None:
+            reduce_distance = current_mid * Decimal("0.10")
+        else:
+            if nearest_reduce_px <= current_mid:
+                return None
+            reduce_distance = nearest_reduce_px - current_mid
     if liquidation_distance <= 0 or reduce_distance <= 0:
         return None
     return liquidation_distance / reduce_distance
@@ -7222,6 +7230,23 @@ def lifecycle_chain_accounting_for_order(
                         }
                         for summary in summaries
                     }
+                    from simple_hyper.p0_pool import chain_allocations, amount as pool_amount
+                    pool_allocations = chain_allocations(
+                        ECONOMIC_LEDGER_DB_PATH.parent / "p0-pool.sqlite3"
+                    )
+                    for pool_chain_id, qty, side, price, fee, total, _oid, time_ms in pool_allocations:
+                        # Pool executions are deliberately not mapped to a chain in
+                        # the ordinary fill ledger. Only claimed quantities count.
+                        summary = metrics_map.setdefault(pool_chain_id, {
+                            "net_size": Decimal("0"), "cash_flow": Decimal("0"),
+                            "fees": Decimal("0"), "debt_transfer_net": Decimal("0"),
+                            "last_fill_ms": 0, "p5_debt_transfer_ids": set(),
+                        })
+                        signed = pool_amount(qty) * (1 if side == "buy" else -1)
+                        summary["net_size"] += signed
+                        summary["cash_flow"] -= signed * pool_amount(price)
+                        summary["fees"] += pool_amount(fee) * pool_amount(qty) / pool_amount(total)
+                        summary["last_fill_ms"] = max(summary["last_fill_ms"], int(time_ms))
                     database_transfer_ids = {
                         transfer_id
                         for summary in metrics_map.values()
@@ -7258,6 +7283,8 @@ def lifecycle_chain_accounting_for_order(
                                 str(allocation[1])
                             )
                     fill_oids_by_chain = {}
+                    for pool_chain_id, _qty, _side, _price, _fee, _total, oid, _time in pool_allocations:
+                        fill_oids_by_chain.setdefault(pool_chain_id, set()).add(str(oid))
                     for fill in connection.execute(
                         "SELECT oid, economic_chain_id FROM fills WHERE oid IS NOT NULL"
                     ):
@@ -10903,6 +10930,226 @@ def lifecycle_p0_trigger_existing_chain_reduce(
     return True
 
 
+def lifecycle_p0_pool_reconcile(row, ctx, cache):
+    """Resolve a durable IOC intent and ingest only identified exchange fills."""
+    from simple_hyper.p0_pool import record_execution
+    intent = row.get("p0_pool_intent")
+    if not isinstance(intent, dict):
+        return False
+    oid = int(intent.get("oid") or 0)
+    expected = decimal_or_none(intent.get("filled_size"))
+    if not oid or expected is None:
+        try:
+            response = ctx["info"].query_order_by_cloid(ctx["account"], Cloid.from_str(intent["cloid"]))
+            status = grid_order_status_name(response).lower()
+            wrapper = response.get("order") or {}
+            data = wrapper.get("order") or {}
+            oid = int(data.get("oid") or 0)
+            original = decimal_or_none(data.get("origSz"))
+            remaining = decimal_or_none(data.get("sz"))
+            if status == "filled" and original is not None:
+                expected = original
+            elif grid_order_status_is_cancelled(response) and original is not None and remaining is not None:
+                expected = original - remaining
+            elif status in {"rejected", "mintradentlrejected", "margincanceled"} and not oid:
+                expected = Decimal("0")
+            else:
+                return False
+            intent.update(oid=oid, filled_size=decimal_to_plain(expected))
+            persist_lifecycle_intent(cache)
+        except Exception as exc:
+            intent["last_error"] = type(exc).__name__
+            return False
+    if expected == 0:
+        row.pop("p0_pool_intent", None)
+        persist_lifecycle_intent(cache)
+        return True
+    if expected < 0 or not oid:
+        return False
+    try:
+        raw = ctx["info"].user_fills_by_time(
+            ctx["account"], max(0, int(intent["created_at"]) * 1000 - 60000),
+            (int(intent["created_at"]) + 600) * 1000)
+        fills = {str(f["tid"]): f for f in raw if isinstance(f, dict)
+                 and str(f.get("oid")) == str(oid) and f.get("coin") == ctx["coin"]
+                 and f.get("tid") is not None}
+        if sum((decimal_or_none(f.get("sz")) or Decimal("0") for f in fills.values()), Decimal("0")) != expected:
+            return False
+        for tid, fill in fills.items():
+            side = {"B": "buy", "A": "sell"}.get(str(fill.get("side")))
+            if side != intent["side"] or fill.get("fee") is None:
+                return False
+        for tid, fill in fills.items():
+            record_execution(ECONOMIC_LEDGER_DB_PATH.parent / "p0-pool.sqlite3",
+                             f'{ctx["coin"]}:{oid}:{tid}', ctx["coin"], oid, intent["side"],
+                             fill["time"], fill["sz"], fill["px"], fill["fee"])
+    except Exception as exc:
+        intent["last_error"] = type(exc).__name__
+        return False
+    audit_grid_action("grid_p0_pool_recorded", coin=ctx["coin"], oid=oid,
+                      size=decimal_to_plain(expected))
+    row.pop("p0_pool_intent", None)
+    persist_lifecycle_intent(cache)
+    return True
+
+
+def lifecycle_p0_pool_reduce(row, ctx, cache, ratio, threshold):
+    """Submit at most one position-sized IOC per round, with a durable CLOID."""
+    if row.get("p0_pool_intent"):
+        return False
+    order = build_grid_panic_reduce_order(ctx["exchange"], row, ctx["coin"], ctx["asset"],
+                                          ctx["current_mid"], ctx["position_size"])
+    if order is None:
+        return False
+    cloid = str(Cloid.from_int(uuid.uuid4().int))
+    intent = {"cloid": cloid, "created_at": ctx["now"], "side": order["side"],
+              "size": order["size"], "stage": "submitting"}
+    row["p0_pool_intent"] = intent
+    persist_lifecycle_intent(cache)
+    plan = order["plan"]
+    try:
+        reserve_grid_exchange_actions(cache)
+        result = ctx["exchange"].order(ctx["coin"], plan["is_buy"], float(plan["size"]),
+                                       float(plan["limit_px"]), plan["order_type"],
+                                       reduce_only=True, cloid=Cloid.from_str(cloid))
+        statuses = (result.get("response") or {}).get("data", {}).get("statuses", [])
+        filled = next((s["filled"] for s in statuses if isinstance(s, dict)
+                       and isinstance(s.get("filled"), dict)), None)
+        if filled:
+            intent.update(oid=int(filled["oid"]), filled_size=str(filled["totalSz"]), stage="filled")
+        elif result.get("status") == "err" or any(
+            isinstance(s, dict) and s.get("error") for s in statuses
+        ):
+            row.pop("p0_pool_intent", None)
+        else:
+            intent["stage"] = "awaiting_reconcile"
+        audit_grid_action("grid_p0_pool_submit", coin=ctx["coin"], cloid=cloid,
+                          size=order["size"], panic_ratio=decimal_to_plain(ratio),
+                          panic_ratio_threshold=decimal_to_plain(threshold), result=result)
+    except Exception as exc:
+        intent.update(stage="awaiting_reconcile", last_error=type(exc).__name__)
+    persist_lifecycle_intent(cache)
+    return True
+
+
+def lifecycle_p0_pool_claim(row, ctx, cache):
+    """Allocate confirmed pool fills to reducing P3 chains and queue replacements."""
+    import hashlib
+    from simple_hyper.p0_pool import (
+        acknowledge_claim, amount, available_executions, claim_execution, pending_claims,
+    )
+    path = ECONOMIC_LEDGER_DB_PATH.parent / "p0-pool.sqlite3"
+    coin = ctx["coin"]
+    applied = row.setdefault("p0_applied_claims", [])
+
+    def apply_pending():
+        groups = {}
+        for claim in pending_claims(path):
+            if claim["coin"] != coin or claim["source_seq"] is None:
+                continue
+            if claim["claim_id"] in applied:
+                acknowledge_claim(path, claim["claim_id"], ctx["now"])
+                continue
+            groups.setdefault((claim["chain_id"], claim["source_seq"]), []).append(claim)
+        for (chain, seq), claims in groups.items():
+            source = next((e for e in row.get("levels", []) if isinstance(e, dict)
+                           and e.get("economic_chain_id") == chain
+                           and e.get("p3_queue_seq") == seq
+                           and e.get("status") in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}), None)
+            if source is None:
+                continue
+            qty = sum((amount(c["size"]) for c in claims), Decimal("0"))
+            source_size = decimal_or_none(source.get("size")) or Decimal("0")
+            if qty > source_size:
+                continue
+            price = sum((amount(c["size"]) * amount(c["price"]) for c in claims), Decimal("0")) / qty
+            if qty * price < MIN_NOTIONAL:
+                continue
+            virtual = deepcopy(source)
+            virtual.update(oid=int(claims[-1]["oid"]), size=decimal_to_plain(qty),
+                           fill={"px": decimal_to_plain(price), "sz": decimal_to_plain(qty),
+                                 "time": max(int(c["time_ms"]) for c in claims)})
+            cache.pop("lifecycle_economic_chain_accounting", None)
+            cache.pop("lifecycle_economic_chain_fill_oids", None)
+            net_after = lifecycle_chain_net_size(virtual, cache)
+            if net_after is None:
+                continue
+            child = lifecycle_replacement_from_fill(
+                row, coin, ctx["asset"], virtual, ctx["position_size"],
+                ctx["position_value"], net_after,
+                decimal_or_none(ctx.get("unified_account_leverage")),
+            )
+            # Never expand a pool allocation into a larger economic obligation.
+            if child is None or decimal_or_none(child.get("size")) != qty:
+                continue
+            child["status"] = GRID_CHAIN_DEBT_STATUS
+            child["oid"] = None
+            child["p0_claim_ids"] = [c["claim_id"] for c in claims]
+            lifecycle_assign_p3_queue_seq_by_position(
+                child, cache, ctx["position_size"], row, reason="P0 成交池认领后 replacement"
+            )
+            if qty == source_size:
+                row["levels"].remove(source)
+            else:
+                set_grid_order_size_exact(source, source_size - qty)
+            row["levels"].append(child)
+            applied.extend(c["claim_id"] for c in claims)
+            # The state marker and P3 entry are saved together before acknowledging.
+            persist_lifecycle_intent(cache)
+            for c in claims:
+                acknowledge_claim(path, c["claim_id"], ctx["now"])
+
+    apply_pending()
+    executions_by_side = {
+        side: available_executions(path, coin, side) for side in ("buy", "sell")
+    }
+    candidates = sorted(
+        (e for e in row.get("levels", []) if isinstance(e, dict)
+         and e.get("side") in executions_by_side
+         and e.get("status") in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
+         and e.get("p3_queue_seq") is not None and not e.get("p0_market_intent")),
+        key=lambda e: int(e["p3_queue_seq"]),
+    )
+    for source in candidates:
+        side = source["side"]
+        executions = executions_by_side[side]
+        chain = str(source.get("economic_chain_id") or "")
+        net = lifecycle_chain_net_size(source, cache)
+        if not chain or net is None or (side == "buy" and net >= 0) or (side == "sell" and net <= 0):
+            continue
+        reserved = [c for c in pending_claims(path) if c["coin"] == coin
+                    and c["chain_id"] == chain and c["source_seq"] == source["p3_queue_seq"]
+                    and c["claim_id"] not in applied]
+        reserved_size = sum((amount(c["size"]) for c in reserved), Decimal("0"))
+        capacity = min(abs(net), (decimal_or_none(source.get("size")) or Decimal("0")) - reserved_size)
+        if capacity <= 0:
+            continue
+        pieces = []
+        value = sum((amount(c["size"]) * amount(c["price"]) for c in reserved), Decimal("0"))
+        for execution in executions:
+            available = amount(execution["remaining"])
+            take = min(capacity, available)
+            if take <= 0:
+                continue
+            pieces.append((execution, take))
+            value += take * amount(execution["price"])
+            capacity -= take
+            if capacity <= 0:
+                break
+        if not pieces or value < MIN_NOTIONAL:
+            continue
+        for execution, take in pieces:
+            offset = amount(execution["size"]) - amount(execution["remaining"])
+            identity = f'{execution["execution_id"]}:{chain}:{source["p3_queue_seq"]}:{offset}'
+            claim_id = hashlib.sha256(identity.encode()).hexdigest()
+            claim_execution(path, claim_id, execution["execution_id"], chain, take,
+                            source_seq=source["p3_queue_seq"])
+            execution["remaining"] = str(amount(execution["remaining"]) - take)
+        cache.pop("lifecycle_economic_chain_accounting", None)
+        cache.pop("lifecycle_economic_chain_fill_oids", None)
+    apply_pending()
+
+
 def maintain_grid_p8(row: dict[str, Any], cache: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     """Run the local-only P8 accumulator without refreshing exchange context."""
     now = int(cache.setdefault("now", int(time.time())))
@@ -10956,15 +11203,23 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
             row, ctx, cache
         )
         changed = changed or p0_reconciled
+        changed = lifecycle_p0_pool_reconcile(row, ctx, cache) or changed
         ratio = grid_panic_ratio(row, ctx["position_size"], ctx["current_mid"], ctx["liquidation_px"])
         threshold = grid_panic_ratio_threshold(row)
         row["panic_ratio"] = decimal_to_plain(ratio) if ratio is not None else None
         row["panic_ratio_threshold"] = decimal_to_plain(threshold)
+        legacy_submitted_this_round = any(
+            isinstance(e, dict) and isinstance(e.get("p0_market_intent"), dict)
+            and (e["p0_market_intent"].get("submit_started_at") == ctx["now"]
+                 or e["p0_market_intent"].get("filled_at") == ctx["now"])
+            for e in levels
+        )
         if (
             ratio is not None
             and ratio <= threshold
+            and not legacy_submitted_this_round
         ):
-            if lifecycle_p0_trigger_existing_chain_reduce(row, ctx, cache, ratio, threshold):
+            if lifecycle_p0_pool_reduce(row, ctx, cache, ratio, threshold):
                 account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
                 p0_attempt_key = (*account_key, ctx["coin"])
                 # A persisted same-chain P0 intent commits this worker round
@@ -10972,6 +11227,12 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 cache.setdefault("lifecycle_p0_attempted_coins", set()).add(p0_attempt_key)
                 counters["p0_attempted"] = int(counters.get("p0_attempted") or 0) + 1
                 changed = True
+        # Recover reservations before any later phase can promote their
+        # source orders. P2 also retries this when its full scan runs.
+        try:
+            lifecycle_p0_pool_claim(row, ctx, cache)
+        except Exception as exc:
+            audit_grid_action("grid_p0_pool_claim_retry", coin=ctx["coin"], error=type(exc).__name__)
 
     elif phase == GRID_LIFECYCLE_PHASE_P1:
         account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
@@ -10995,6 +11256,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     changed = True
 
     elif phase == GRID_LIFECYCLE_PHASE_P2:
+        lifecycle_p0_pool_claim(row, ctx, cache)
         count, phase_changed = lifecycle_process_fills(row, ctx, cache)
         counters["p2_replacements"] = int(counters.get("p2_replacements") or 0) + count
         changed = changed or phase_changed
@@ -11008,6 +11270,12 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
             changed = changed or anomaly_changed
 
     elif phase == GRID_LIFECYCLE_PHASE_P3:
+        from simple_hyper.p0_pool import pending_claims
+        reserved_seqs = {
+            c["source_seq"] for c in pending_claims(ECONOMIC_LEDGER_DB_PATH.parent / "p0-pool.sqlite3")
+            if c["coin"] == ctx["coin"] and c["source_seq"] is not None
+            and c["claim_id"] not in (row.get("p0_applied_claims") or [])
+        }
         account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
         projected_by_account = cache.setdefault(
             "lifecycle_p3_projected_withdrawable_by_account", {}
@@ -11033,6 +11301,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 if (
                     not isinstance(entry, dict)
                     or not any(candidate is entry for candidate in levels)
+                    or entry.get("p3_queue_seq") in reserved_seqs
                     or str(entry.get("status") or "") not in {GRID_MARGIN_STATUS, GRID_CHAIN_DEBT_STATUS}
                     or ctx["asset"].get("isDelisted") is True
                 ):

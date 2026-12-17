@@ -27,6 +27,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from simple_hyper.order_specs import coin_dex
+from simple_hyper.p0_pool import pool_view
 
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -1609,7 +1610,7 @@ INDEX_HTML = r"""<!doctype html>
         <p class="metric-label">自定义查询包含起止日期的全天。交易 PnL 只计算区间内成交。合集 PnL 以各币种首笔成交前的仓位和首笔成交价作为期初估值。盈亏扣除成交手续费，未计资金费。最新中间价取自刷新时的行情。</p>
         <div id="trade-pnl" class="empty" aria-live="polite">正在读取…</div>
       </section>
-      <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P0 View</h2><div id="positions" class="empty">正在读取…</div><h3 class="subpanel-title">P0 pool View</h3><div id="p0-pool" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P0 触发记录</h3><div id="p0-history" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P1 View</h2><div class="p1-metrics"><div class="metric-block"><span class="metric-label">Withdrawable</span><strong id="withdrawable" class="metric empty">正在读取…</strong></div><div class="metric-block"><span class="metric-label">raw deficit</span><strong id="raw-deficit" class="metric empty">正在读取…</strong></div></div></section>
       <section class="panel"><h2>P2 View</h2><div id="active-orders" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
@@ -1633,6 +1634,7 @@ INDEX_HTML = r"""<!doctype html>
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.ok === false) throw new Error(data.error || `HTTP ${response.status}`);
         renderPositions(data.positions || []);
+        renderP0Pool(data.p0_pool || []);
         renderP0Triggers(data.p0_triggers || []);
         renderP1(data.withdrawable, data.raw_deficit);
         renderOrders(data.active_orders_by_coin || []);
@@ -1643,7 +1645,7 @@ INDEX_HTML = r"""<!doctype html>
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
+        for (const id of ["positions", "p0-pool", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1816,6 +1818,20 @@ INDEX_HTML = r"""<!doctype html>
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       mountCopyableTable(wrap, makeTable(columns, rows, "direction"));
+      mount.appendChild(wrap);
+    }
+    function renderP0Pool(rows) {
+      const mount = $("p0-pool");
+      mount.replaceChildren();
+      const pending = rows.filter(r => Number(r.remaining) > 0);
+      mount.classList.toggle("empty", !pending.length);
+      if (!pending.length) { mount.textContent = "暂无未认领的 P0 成交。"; return; }
+      const columns = [["coin","币种"],["oid","OID"],["side","方向"],["price","成交价"],
+        ["size","成交数量"],["claimed","已认领数量"],["remaining","未认领数量"],
+        ["remaining_value","未认领价值"]];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      mountCopyableTable(wrap, makeTable(columns, pending, "side"));
       mount.appendChild(wrap);
     }
     function renderP0Triggers(rows) {
@@ -2762,6 +2778,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "trade_pnl": load_trade_pnl(*trade_pnl_window({}, int(time.time() * 1000))),
                     "positions": view_data.get("positions", []),
                     "p0_triggers": view_data.get("p0_triggers", []),
+                    "p0_pool": pool_view(RUNTIME_DIR / "p0-pool.sqlite3"),
                     "withdrawable": view_data.get("withdrawable"),
                     "raw_deficit": view_data.get("raw_deficit", "-"),
                     "active_orders_by_coin": view_data.get("active_orders_by_coin", []),
