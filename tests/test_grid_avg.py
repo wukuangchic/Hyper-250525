@@ -4284,7 +4284,7 @@ class GridAvgTests(unittest.TestCase):
             lifecycle_context(row, cache)
             self.assertEqual(
                 info.calls,
-                {"meta": 1, "mids": 1, "book": 0, "state": 1, "spot": 1, "open": 1, "fills": 1, "rate": 1},
+                {"meta": 1, "mids": 1, "book": 0, "state": 1, "spot": 1, "open": 1, "fills": 0, "rate": 1},
             )
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
@@ -4297,7 +4297,7 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(info.calls["state"], 1)
             self.assertEqual(info.calls["spot"], 2)
             self.assertEqual(info.calls["open"], 1)
-            self.assertEqual(info.calls["fills"], 1)
+            self.assertEqual(info.calls["fills"], 0)
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
@@ -4309,7 +4309,7 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(info.calls["state"], 1)
             self.assertEqual(info.calls["spot"], 3)
             self.assertEqual(info.calls["open"], 1)
-            self.assertEqual(info.calls["fills"], 1)
+            self.assertEqual(info.calls["fills"], 0)
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
@@ -4321,7 +4321,7 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(info.calls["state"], 2)
             self.assertEqual(info.calls["spot"], 4)
             self.assertEqual(info.calls["open"], 1)
-            self.assertEqual(info.calls["fills"], 2)
+            self.assertEqual(info.calls["fills"], 0)
 
             for name in ("mids", "books", "user_states", "spot_user_states", "fills"):
                 cache.pop(name, None)
@@ -4348,7 +4348,7 @@ class GridAvgTests(unittest.TestCase):
             self.assertEqual(info.calls["state"], 4)
             self.assertEqual(info.calls["spot"], 6)
             self.assertEqual(info.calls["open"], 2)
-            self.assertEqual(info.calls["fills"], 2)
+            self.assertEqual(info.calls["fills"], 0)
 
     def test_limit_chase_p3_waits_every_ten_seconds_for_market_and_replacement_capacity(self) -> None:
         class FakeInfo:

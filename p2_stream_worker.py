@@ -9,6 +9,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,78 @@ def local_ledger_fills(worker: Any, oid: int, coin: str) -> list[dict[str, Any]]
                 and worker.fill_matches_coin(str(f.get("coin") or ""), coin)]
     except (sqlite3.Error, ValueError, TypeError):
         return []
+
+
+def local_event_fills(path: Path, network: str, account: str, oid: int) -> list[dict[str, Any]]:
+    """Read persisted WebSocket fills without creating or modifying the inbox."""
+    if not path.is_file():
+        return []
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            rows = db.execute(
+                "SELECT payload FROM events WHERE network=? AND account=? AND oid=? AND kind='fill'",
+                (network, account.lower(), oid),
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+    except (sqlite3.Error, ValueError, TypeError):
+        return []
+
+
+def targeted_order_fills(worker: Any, ctx: dict, oid: int, response: dict, cache: dict) -> list[dict]:
+    """Resolve one terminal order, widening exchange windows only if evidence is incomplete."""
+    expected = expected_fill_size(worker, response)
+    if expected is None or expected <= 0:
+        return []
+    network = str(ctx.get("network") or "mainnet")
+    account = str(ctx["account"])
+    coin = str(ctx["coin"])
+    key = (network, account.lower(), coin, oid, str(expected))
+    resolved = cache.setdefault("targeted_order_fills", {})
+    if key in resolved:
+        return resolved[key]
+
+    def matching(items):
+        return [f for f in items if isinstance(f, dict) and str(f.get("oid")) == str(oid)
+                and worker.fill_matches_coin(str(f.get("coin") or ""), coin)]
+
+    def unique(items):
+        trades = {}
+        for fill in items:
+            if fill.get("tid") is None:
+                continue
+            key = str(fill["tid"])
+            if key not in trades or (trades[key].get("fee") is None and fill.get("fee") is not None):
+                trades[key] = fill
+        return list(trades.values())
+
+    def complete(items):
+        trades = unique(items)
+        if any(f.get("fee") is None for f in trades):
+            return False
+        merged = inbox.aggregate_fills(trades)
+        return merged is not None and worker.decimal_or_none(merged.get("sz")) == expected
+
+    fills = matching(local_ledger_fills(worker, oid, coin))
+    fills += matching(local_event_fills(inbox_path(), network, account, oid))
+    if not complete(fills):
+        now_ms = int(time.time() * 1000)
+        previous_window = None
+        for attempt in range(4):
+            start, end = repair_window(response, {}, attempt, now_ms)
+            if (start, end) == previous_window:
+                break
+            previous_window = (start, end)
+            try:
+                fills += matching(shared_repair_fills(ctx, start, end, network))
+            except Exception as exc:
+                print(f"trail_worker: targeted fills oid={oid} retry={retry_label(exc)}")
+                break
+            if complete(fills):
+                break
+    # Incomplete evidence must never authorize a replacement or a chain close.
+    result = unique(fills) if complete(fills) else []
+    resolved[key] = result
+    return result
 
 
 def repair_window(response: dict, source: dict, attempts: int, now_ms: int) -> tuple[int, int]:

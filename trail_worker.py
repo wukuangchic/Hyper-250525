@@ -89,7 +89,6 @@ API_TIMING_LOG_PATH = SERVER_BATCH_PATH.parent / "logs" / "trail-api-timing.json
 DONE_RETENTION_DAYS = 7
 DONE_RETENTION_MAX = 500
 GRID_LEVEL_HISTORY_MAX = 120
-GRID_FILL_LOOKBACK_SECONDS = 24 * 60 * 60
 GRID_USER_FILLS_HARD_TIMEOUT_SECONDS = 30.0
 GRID_MAX_SUBMISSIONS_PER_SIDE_PER_RUN = 1
 GRID_ADD_RISK_BRAKE_STREAK = 2
@@ -8038,11 +8037,6 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         GRID_LIFECYCLE_PHASE_P8,
         GRID_LIFECYCLE_PHASE_P11,
     }
-    needs_fills = phase in {
-        GRID_LIFECYCLE_PHASE_P0,
-        GRID_LIFECYCLE_PHASE_P2,
-    }
-
     mids: dict[str, Any] = {}
     current_mid: Decimal | None = None
     if needs_mid:
@@ -8096,19 +8090,9 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         open_oids = open_order_oids(info, account, dex, coin, open_orders)
 
     now_ms = now * 1000
-    common_start_ms = (now - GRID_FILL_LOOKBACK_SECONDS) * 1000
     fills_by_oid: dict[int, dict[str, Any]] = {}
-    if needs_fills:
-        if "p2_event_fills" in cache:
-            fills_by_oid = cache["p2_event_fills"]
-        else:
-            fills_key = (network, account, common_start_ms, now_ms)
-            fills_cache = cache.setdefault("fills", {})
-            if fills_key not in fills_cache:
-                fills_cache[fills_key] = info.user_fills_by_time(account, common_start_ms, now_ms)
-            fills_by_oid = recent_fills_by_oid(
-                info, account, coin, common_start_ms, now_ms, fills_cache[fills_key]
-            )
+    if "p2_event_fills" in cache:
+        fills_by_oid = cache["p2_event_fills"]
     position_leverage = decimal_or_none(
         (position.get("leverage") or {}).get("value")
     ) if isinstance(position, dict) else None
@@ -8140,6 +8124,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
     row["lifecycle_leverage_mode"] = position_leverage_mode or None
     row["raw_deficit"] = raw_action_limit_deficit(cache)
     return {
+        "cache": cache,
         "network": network,
         "dex": dex,
         "info": info,
@@ -9345,6 +9330,25 @@ def lifecycle_order_status_by_oid(ctx: dict[str, Any], oid: int) -> Any:
     return cache[oid]
 
 
+def lifecycle_targeted_fill(
+    ctx: dict[str, Any], oid: int, status: dict[str, Any], cache: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Load only the terminal OID's fills, retaining raw trades for ledger ingestion."""
+    from p2_stream_worker import expected_fill_size, targeted_order_fills
+    from simple_hyper.p2_events import aggregate_fills
+
+    raw = targeted_order_fills(sys.modules[__name__], ctx, oid, status, cache)
+    merged = aggregate_fills(raw)
+    expected = expected_fill_size(sys.modules[__name__], status)
+    if merged is None and expected is not None and expected > 0:
+        if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P2:
+            cache["p2_scan_failed"] = True
+    if merged is not None:
+        ctx.setdefault("fills_by_oid", {})[oid] = merged
+        ctx.setdefault("targeted_raw_fills", {})[oid] = raw
+    return merged
+
+
 def lifecycle_reconcile_p2_intents(
     row: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any],
     target_oids: set[int] | None = None,
@@ -9411,10 +9415,15 @@ def lifecycle_record_p2_fill(
             return False
         if "p2_event_raw_fills" in cache:
             raw = cache["p2_event_raw_fills"]
+        elif oid in ctx.get("targeted_raw_fills", {}):
+            raw = ctx["targeted_raw_fills"][oid]
         else:
             raw = [fill for page in cache.get("fills", {}).values() for fill in page
                    if isinstance(fill, dict) and str(fill.get("oid")) == str(oid)
                    and fill_matches_coin(str(fill.get("coin") or ""), ctx["coin"])]
+            if not raw:
+                lifecycle_targeted_fill(ctx, oid, response, cache)
+                raw = ctx.get("targeted_raw_fills", {}).get(oid, [])
         merged = aggregate_fills(raw)
         if not merged or decimal_or_none(merged.get("sz")) != expected:
             return False
@@ -9484,6 +9493,12 @@ def lifecycle_process_fills(
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
             order_status = lifecycle_order_status_by_oid(ctx, oid)
+        if fill is None and order_status is not None and cache.get("p2_durable_submissions"):
+            fill = lifecycle_targeted_fill(ctx, oid, order_status, cache)
+            from p2_stream_worker import expected_fill_size
+            expected = expected_fill_size(sys.modules[__name__], order_status)
+            if expected is not None and expected > 0 and fill is None:
+                continue
         # ``origSz > sz`` can also be caused by an in-place resize.  In P2,
         # only a fill record keyed by this OID authorizes the partial-fill
         # bookkeeping and P8 remainder path; otherwise leave the order for
@@ -9709,6 +9724,12 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
             order_status = lifecycle_order_status_by_oid(ctx, oid)
+        if fill is None and order_status is not None and cache.get("p2_durable_submissions"):
+            fill = lifecycle_targeted_fill(ctx, oid, order_status, cache)
+            from p2_stream_worker import expected_fill_size
+            expected = expected_fill_size(sys.modules[__name__], order_status)
+            if expected is not None and expected > 0 and fill is None:
+                continue
         status_name = grid_order_status_name(order_status)
         if status_name == "filled" or (fill is not None and not status_name):
             entry["status"] = "filled"
@@ -10365,6 +10386,8 @@ def lifecycle_reconcile_birth_intents(
             intent["market_oid"] = oid
         if status_name == "filled" and oid is not None:
             fill = ctx["fills_by_oid"].get(oid)
+            if fill is None and cache.get("p2_durable_submissions"):
+                fill = lifecycle_targeted_fill(ctx, oid, order_status, cache)
             fill_price = decimal_or_none(fill.get("px")) if isinstance(fill, dict) else None
             fill_size = decimal_or_none(fill.get("sz")) if isinstance(fill, dict) else None
             if fill_price is not None and fill_size is not None:
@@ -10376,6 +10399,23 @@ def lifecycle_reconcile_birth_intents(
             continue
         lowered = status_name.lower()
         if grid_order_status_is_cancelled(order_status) or lowered in {"rejected", "margincanceled"}:
+            # An IOC may be canceled after a partial fill. Do not discard the
+            # intent until its executed quantity is accounted for.
+            if oid is not None and cache.get("p2_durable_submissions"):
+                from p2_stream_worker import expected_fill_size
+                expected = expected_fill_size(sys.modules[__name__], order_status)
+                if expected is not None and expected > 0:
+                    fill = lifecycle_targeted_fill(ctx, oid, order_status, cache)
+                    if fill is None:
+                        intent["status"] = "filled_waiting_for_fill_details"
+                        changed = True
+                        continue
+                    price = decimal_or_none(fill.get("px"))
+                    size = decimal_or_none(fill.get("sz"))
+                    if price is not None and size is not None:
+                        lifecycle_materialize_birth_intent(row, ctx, cache, intent, price, size)
+                        changed = True
+                        continue
             lifecycle_remove_birth_intent(row, intent, cache)
             changed = True
             continue
@@ -10607,6 +10647,13 @@ def lifecycle_p0_fill_for_oid(ctx: dict[str, Any], oid: int) -> dict[str, Any] |
         fill = (ctx.get("fills_by_oid") or {}).get(oid)
         if isinstance(fill, dict):
             matches = [fill]
+    if not matches and isinstance(cache, dict) and cache.get("p2_durable_submissions"):
+        try:
+            status = lifecycle_order_status_by_oid(ctx, oid)
+            return lifecycle_targeted_fill(ctx, oid, status, cache)
+        except Exception as exc:
+            print(f"trail_worker: p0 fill lookup oid={oid} retry={type(exc).__name__}")
+            return None
     if not matches:
         return None
     total_size = Decimal("0")
@@ -10649,7 +10696,12 @@ def lifecycle_p0_mark_market_fill(
     *,
     filled_status: dict[str, Any] | None = None,
 ) -> bool:
-    fill = lifecycle_p0_fill_for_oid(ctx, oid)
+    status_has_execution = bool(
+        filled_status
+        and (decimal_or_none(filled_status.get("avgPx")) or Decimal("0")) > 0
+        and (decimal_or_none(filled_status.get("totalSz", filled_status.get("sz"))) or Decimal("0")) > 0
+    )
+    fill = None if status_has_execution else lifecycle_p0_fill_for_oid(ctx, oid)
     price = decimal_or_none(fill.get("px")) if fill else None
     size = decimal_or_none(fill.get("sz")) if fill else None
     if filled_status:
@@ -10799,6 +10851,17 @@ def lifecycle_p0_cancel_source(entry: dict[str, Any], intent: dict[str, Any], ct
             persist_lifecycle_intent(cache)
             return False
         if grid_order_status_is_cancelled(status) or status_name in {"rejected", "margincanceled"}:
+            if cache.get("p2_durable_submissions"):
+                from p2_stream_worker import expected_fill_size
+                expected = expected_fill_size(sys.modules[__name__], status)
+                if expected is not None and expected > 0:
+                    fill = lifecycle_targeted_fill(ctx, oid, status, cache)
+                    if fill is not None:
+                        lifecycle_p0_mark_market_fill(entry, intent, ctx, oid)
+                    else:
+                        intent["stage"] = "source_filled_waiting_for_fill_details"
+                    persist_lifecycle_intent(cache)
+                    return False
             intent["stage"] = "market_ready"
             entry["oid"] = None
             persist_lifecycle_intent(cache)
@@ -10992,6 +11055,13 @@ def lifecycle_p0_reconcile_existing_chain_reductions(
                         continue
                     intent["stage"] = "filled_waiting_for_fill_details"
                     continue
+                if oid > 0 and cache.get("p2_durable_submissions"):
+                    from p2_stream_worker import expected_fill_size
+                    expected = expected_fill_size(sys.modules[__name__], status)
+                    if expected is not None and expected > 0:
+                        intent["stage"] = "filled_waiting_for_fill_details"
+                        intent["oid"] = oid
+                        continue
                 lifecycle_p0_restore_unfilled_entry(row, entry, intent, cache, ctx)
                 continue
             if status_name.lower() in {"open", "resting"} and oid > 0:
@@ -11139,9 +11209,18 @@ def lifecycle_p0_pool_reconcile(row, ctx, cache):
     if expected < 0 or not oid:
         return False
     try:
-        raw = ctx["info"].user_fills_by_time(
-            ctx["account"], max(0, int(intent["created_at"]) * 1000 - 60000),
-            (int(intent["created_at"]) + 600) * 1000)
+        if cache.get("p2_durable_submissions"):
+            from p2_stream_worker import targeted_order_fills
+            # The IOC's executed size was already confirmed by the exchange.
+            # Resolve only this OID's trade details and fees.
+            status = {"order": {"status": "filled",
+                                "statusTimestamp": int(intent["created_at"]) * 1000,
+                                "order": {"origSz": decimal_to_plain(expected), "sz": "0"}}}
+            raw = targeted_order_fills(sys.modules[__name__], ctx, oid, status, cache)
+        else:
+            raw = ctx["info"].user_fills_by_time(
+                ctx["account"], max(0, int(intent["created_at"]) * 1000 - 60000),
+                (int(intent["created_at"]) + 600) * 1000)
         fills = {str(f["tid"]): f for f in raw if isinstance(f, dict)
                  and str(f.get("oid")) == str(oid) and f.get("coin") == ctx["coin"]
                  and f.get("tid") is not None}
