@@ -17,6 +17,7 @@ from simple_hyper import p2_events as inbox
 
 P2_REALTIME_SUBMISSION_BUDGET_SECONDS = 20
 P2_REPAIR_CACHE_SECONDS = 30
+P2_DEFAULT_WORKERS = 6
 _repair_lock = threading.Lock()
 _repair_cache: dict[tuple, tuple[float, int, list]] = {}
 
@@ -453,7 +454,7 @@ def run_stream(network: str, workers: int, path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--network", choices=("mainnet", "testnet"), default="mainnet")
-    parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=P2_DEFAULT_WORKERS)
     args = parser.parse_args()
     if not 1 <= args.workers <= 16:
         parser.error("--workers must be between 1 and 16")
