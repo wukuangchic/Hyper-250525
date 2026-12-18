@@ -297,6 +297,7 @@ class WorkerApiProxy:
         def measured(*args: Any, **kwargs: Any) -> Any:
             started_at = time.monotonic()
             error = False
+            error_reason: str | None = None
             try:
                 if self._worker_api_client == "info" and name == "user_fills_by_time":
                     with worker_api_hard_timeout(
@@ -305,8 +306,9 @@ class WorkerApiProxy:
                     ):
                         return attribute(*args, **kwargs)
                 return attribute(*args, **kwargs)
-            except Exception:
+            except Exception as exc:
                 error = True
+                error_reason = worker_api_error_reason(exc)
                 raise
             finally:
                 record_worker_api_timing(
@@ -315,6 +317,7 @@ class WorkerApiProxy:
                     name,
                     time.monotonic() - started_at,
                     error,
+                    error_reason,
                 )
 
         return measured
@@ -326,12 +329,34 @@ def worker_api_stat_key(cache: dict[str, Any], client: str, method: str) -> str:
     return f"{phase}|{context}|{client}.{method}"
 
 
+def worker_api_error_reason(exc: BaseException) -> str:
+    """Return a safe exception label with HTTP status, without response data."""
+    pending: list[Any] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        candidates = [
+            getattr(current, "status_code", None),
+            getattr(current, "code", None),
+            getattr(getattr(current, "response", None), "status_code", None),
+        ]
+        for value in candidates:
+            if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+                return f"{type(current).__name__}:http_{value}"
+        pending.extend((getattr(current, "__cause__", None), getattr(current, "__context__", None)))
+    return type(exc).__name__
+
+
 def record_worker_api_timing(
     cache: dict[str, Any],
     client: str,
     method: str,
     elapsed: float,
     error: bool = False,
+    error_reason: str | None = None,
 ) -> None:
     stats = cache.setdefault("api_stats", {})
     key = worker_api_stat_key(cache, client, method)
@@ -343,6 +368,7 @@ def record_worker_api_timing(
             "method": f"{client}.{method}",
             "count": 0,
             "errors": 0,
+            "error_reasons": {},
             "total_ms": 0.0,
             "max_ms": 0.0,
         },
@@ -350,6 +376,10 @@ def record_worker_api_timing(
     elapsed_ms = max(0.0, elapsed * 1000)
     item["count"] += 1
     item["errors"] += int(error)
+    if error:
+        reasons = item.setdefault("error_reasons", {})
+        reason = error_reason or "unknown"
+        reasons[reason] = int(reasons.get(reason, 0)) + 1
     item["total_ms"] += elapsed_ms
     item["max_ms"] = max(float(item["max_ms"]), elapsed_ms)
 
@@ -392,11 +422,13 @@ def build_worker_clients(
         return shared[shared_key]
     started_at = time.monotonic()
     error = False
+    error_reason: str | None = None
     try:
         kwargs = {"perp_dexs": dex_names} if len(dex_names) > 1 else {}
         clients = build_clients(network, timeout, raw_coin, need_exchange=need_exchange, **kwargs)
-    except Exception:
+    except Exception as exc:
         error = True
+        error_reason = worker_api_error_reason(exc)
         raise
     finally:
         record_worker_api_timing(
@@ -405,6 +437,7 @@ def build_worker_clients(
             "build_clients",
             time.monotonic() - started_at,
             error,
+            error_reason,
         )
     result = instrument_worker_client_tuple(clients, cache)
     if len(dex_names) > 1:
