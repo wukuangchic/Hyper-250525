@@ -1520,7 +1520,7 @@ class GridAvgTests(unittest.TestCase):
         }
         cache = {
             "grid_rows": [row], "grid_action_phase": "p3",
-            "lifecycle_p3_target": debt, "action_limit_headroom": 200,
+            "lifecycle_p3_target": debt, "action_limit_headroom": 20000,
         }
 
         with patch("trail_worker.lifecycle_context", return_value=ctx):
@@ -1568,7 +1568,7 @@ class GridAvgTests(unittest.TestCase):
         }
         cache = {
             "grid_rows": [row], "grid_action_phase": "p3",
-            "lifecycle_p3_target": debt, "action_limit_headroom": 200,
+            "lifecycle_p3_target": debt, "action_limit_headroom": 20000,
         }
 
         with patch("trail_worker.lifecycle_context", return_value=ctx):
@@ -3083,6 +3083,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(action_limit_p1_budget_for_headroom(2), 1)
         self.assertEqual(action_limit_p1_budget_for_headroom(100), 99)
 
+    @patch("trail_worker.lifecycle_p3_restore_allowed", new=lambda _cache: True)
     def test_run_once_scans_all_grids_by_global_action_phase(self) -> None:
         rows = [
             {
@@ -3202,7 +3203,7 @@ class GridAvgTests(unittest.TestCase):
 
         rows = [make_row("BTC"), make_row("ETH"), make_row("SOL")]
         cache = {
-            "grid_action_phase": "p3", "action_limit_raw_deficit": -1,
+            "grid_action_phase": "p3", "action_limit_raw_deficit": -20000,
             "grid_rows": rows,
         }
         submitted = []
@@ -3344,7 +3345,7 @@ class GridAvgTests(unittest.TestCase):
 
         cache = {
             "grid_rows": [row], "grid_action_phase": "p3",
-            "action_limit_raw_deficit": -1, "lifecycle_p3_target": first,
+            "action_limit_raw_deficit": -20000, "lifecycle_p3_target": first,
         }
         with (
             patch("trail_worker.lifecycle_context", return_value=ctx),
@@ -3388,7 +3389,7 @@ class GridAvgTests(unittest.TestCase):
         ):
             maintain_grid(row, {
                 "grid_rows": [row], "grid_action_phase": "p3",
-                "action_limit_raw_deficit": -1, "lifecycle_p3_target": debt,
+                "action_limit_raw_deficit": -20000, "lifecycle_p3_target": debt,
             })
 
         self.assertTrue(submit_mock.call_args.kwargs["force_non_reduce_only"])
@@ -3421,7 +3422,7 @@ class GridAvgTests(unittest.TestCase):
         ):
             maintain_grid(row, {
                 "grid_rows": [row], "grid_action_phase": "p3",
-                "action_limit_raw_deficit": -1, "lifecycle_p3_target": debt,
+                "action_limit_raw_deficit": -20000, "lifecycle_p3_target": debt,
             })
 
         self.assertEqual(submit_mock.call_count, 1)
@@ -3458,7 +3459,7 @@ class GridAvgTests(unittest.TestCase):
         ):
             maintain_grid(row, {
                 "grid_action_phase": "p3",
-                "action_limit_raw_deficit": -1,
+                "action_limit_raw_deficit": -20000,
                 "lifecycle_p3_target": row["levels"][0],
             })
 
@@ -4086,6 +4087,7 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(hype_entry["status"], GRID_CHAIN_DEBT_STATUS)
         self.assertTrue(hype_entry["p9_restore"])
 
+    @patch("trail_worker.lifecycle_p3_restore_allowed", new=lambda _cache: True)
     def test_run_once_processes_p3_pending_pool_one_entry_at_a_time(self) -> None:
         rows = [
             {
@@ -4126,6 +4128,7 @@ class GridAvgTests(unittest.TestCase):
             [("ETH", "eth-second"), ("ETH", "eth-first"), ("BTC", "btc")],
         )
 
+    @patch("trail_worker.lifecycle_p3_restore_allowed", new=lambda _cache: True)
     def test_run_once_limits_p3_pending_pool_to_ten_entries_per_round(self) -> None:
         levels = [
             {"status": GRID_CHAIN_DEBT_STATUS, "id": f"debt-{index}"}
@@ -4151,6 +4154,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(p3_targets, [f"debt-{index}" for index in range(11, 1, -1)])
 
+    @patch("trail_worker.lifecycle_p3_restore_allowed", new=lambda _cache: True)
     def test_run_once_stops_p3_scan_when_snapshotted_budget_is_spent(self) -> None:
         levels = [
             {"status": GRID_CHAIN_DEBT_STATUS, "id": f"debt-{index}"}
@@ -4178,6 +4182,7 @@ class GridAvgTests(unittest.TestCase):
 
         self.assertEqual(p3_targets, ["debt-4", "debt-3"])
 
+    @patch("trail_worker.lifecycle_p3_restore_allowed", new=lambda _cache: True)
     def test_run_once_refreshes_position_and_market_caches_between_action_phases(self) -> None:
         rows = [{"type": "grid", "status": "active", "coin": "BTC", "levels": []}]
         seen = []

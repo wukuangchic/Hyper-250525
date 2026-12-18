@@ -201,6 +201,8 @@ GRID_LIFECYCLE_PHASES = (
     GRID_LIFECYCLE_PHASE_P8,
 )
 GRID_P8_REACCUMULATE_STATUS = "p8_reaccumulate"
+GRID_P8_RESTORE_BUDGET_FRACTION = Decimal("0.90")
+GRID_P3_MAX_RAW_DEFICIT = -10000
 GRID_P10_ISOLATED_MARGIN_FLOOR = Decimal("1")
 GRID_P10_ISOLATED_MARGIN_INCREMENT = Decimal("1")
 GRID_MAX_LEVELS_PER_SIDE = 1024
@@ -617,6 +619,10 @@ def raw_action_limit_deficit(cache: dict[str, Any] | None) -> int:
         return int(cache.get("action_limit_raw_deficit", cache.get("action_limit_deficit", 0)) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+def lifecycle_p3_restore_allowed(cache: dict[str, Any] | None) -> bool:
+    return raw_action_limit_deficit(cache) <= GRID_P3_MAX_RAW_DEFICIT
 
 
 
@@ -7647,27 +7653,6 @@ def lifecycle_submit_order(
         if (decimal_or_none(order.get("size")) or Decimal("0")) > available_size:
             return GRID_ZERO_TARGET_CAPACITY_DEFERRED_RESULT
 
-    if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3 and not reduce_only:
-        p8_context = {
-            "coin": coin,
-            "asset": asset,
-            "position_leverage": row.get("lifecycle_leverage"),
-            "position_leverage_mode": row.get("lifecycle_leverage_mode"),
-            "withdrawable": row.get("account_usdc_withdrawable"),
-            "open_orders": open_orders,
-        }
-        if lifecycle_p8_submission_would_exceed_cap(row, order, p8_context):
-            order["p8_budget_deferred_at"] = now
-            order["last_error"] = "P8 单边非减仓挂单预算不足，保留在 P3 队列"
-            audit_grid_action(
-                "grid_p3_p8_budget_deferred", coin=coin, grid_id=row.get("id"),
-                economic_chain_id=economic_chain_id(row, order),
-                p3_queue_seq=order.get("p3_queue_seq"), side=order.get("side"),
-                price=decimal_to_plain(order.get("price", order.get("limit_px"))),
-                size=decimal_to_plain(order.get("size")),
-            )
-            return GRID_P8_BUDGET_DEFERRED_RESULT
-
     def retry_without_reduce_only(error_text: str) -> str | None:
         if not (
             allow_non_reduce_only_fallback
@@ -7794,6 +7779,25 @@ def lifecycle_submit_order(
                 order["p8_reaccumulate_price"] = decimal_to_plain(price)
                 order["p8_reaccumulate_value"] = decimal_to_plain(size * price)
                 return GRID_P8_REACCUMULATE_STATUS
+        if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3 and not reduce_only:
+            p8_context = {
+                "coin": coin, "asset": asset,
+                "position_leverage": row.get("lifecycle_leverage"),
+                "position_leverage_mode": row.get("lifecycle_leverage_mode"),
+                "withdrawable": row.get("account_usdc_withdrawable"),
+                "open_orders": open_orders,
+            }
+            if lifecycle_p8_submission_would_exceed_cap(row, order, p8_context):
+                order["p8_budget_deferred_at"] = now
+                order["last_error"] = "P8 单边非减仓挂单预算不足，保留在 P3 队列"
+                audit_grid_action(
+                    "grid_p3_p8_budget_deferred", coin=coin, grid_id=row.get("id"),
+                    economic_chain_id=economic_chain_id(row, order),
+                    p3_queue_seq=order.get("p3_queue_seq"), side=order.get("side"),
+                    price=decimal_to_plain(order.get("price", order.get("limit_px"))),
+                    size=decimal_to_plain(order.get("size")),
+                )
+                return GRID_P8_BUDGET_DEFERRED_RESULT
         p3_p9_projection = None
         if cache.get("grid_action_phase") == GRID_LIFECYCLE_PHASE_P3:
             account_key = lifecycle_row_account_key(
@@ -7899,6 +7903,8 @@ def lifecycle_submit_order(
         order["oid"] = oid
         order["status"] = state
         order["submitted_at"] = now
+        if order.get("p8_restore_budget_pending") or order.get("p8_cancelled_at"):
+            order["p8_restore_budget_pending"] = False
         order["last_submit_status"] = submit_status
         if state == "active":
             record_submitted_open_grid_order(open_orders, coin, order, oid, now)
@@ -8512,8 +8518,10 @@ def lifecycle_p8_submission_would_exceed_cap(
                 Decimal("0"), withdrawable - candidate_margin
             )
     side_cap = lifecycle_p8_side_cap(row, projected_ctx)
+    p8_restore = bool(order.get("p8_restore_budget_pending",
+                               order.get("p8_cancelled_at") and not order.get("submitted_at")))
     if side_cap is None:
-        return False
+        return p8_restore
     current_notional = Decimal("0")
     existing_count = 0
     seen_oids: set[int] = set()
@@ -8562,12 +8570,17 @@ def lifecycle_p8_submission_would_exceed_cap(
         seen_oids.add(oid)
     projected_notional = current_notional + proposed_notional
     # P8 intentionally preserves the last active order on a side.
-    deferred = existing_count > 0 and projected_notional > side_cap
+    restore_cap = side_cap * GRID_P8_RESTORE_BUDGET_FRACTION if p8_restore else side_cap
+    deferred = (
+        projected_notional > restore_cap if p8_restore
+        else existing_count > 0 and projected_notional > side_cap
+    )
     audit_grid_action(
         "grid_p3_p8_budget_check", coin=coin, grid_id=row.get("id"), side=side,
         existing_orders=existing_count, side_notional=decimal_to_plain(current_notional),
         proposed_notional=decimal_to_plain(proposed_notional),
         projected_notional=decimal_to_plain(projected_notional), cap=decimal_to_plain(side_cap),
+        restore_cap=decimal_to_plain(restore_cap), p8_restore=p8_restore,
         deferred=deferred, withdrawable=decimal_to_plain(withdrawable),
         projected_withdrawable=decimal_to_plain(projected_ctx.get("withdrawable")),
         estimated_margin=decimal_to_plain(candidate_margin),
@@ -8740,6 +8753,10 @@ def lifecycle_enforce_p8_order_cap(
         chain_id = economic_chain_id(row, entry)
         entry["p8_source_oid"] = oid
         entry["p8_cancelled_at"] = int(ctx["now"])
+        entry["p8_restore_budget_pending"] = True
+        entry["p8_cancel_side_notional"] = decimal_to_plain(side_notional)
+        entry["p8_cancel_budget_cap"] = decimal_to_plain(side_cap)
+        entry["p8_cancel_budget_excess"] = decimal_to_plain(side_notional - side_cap)
         entry["oid"] = None
         entry["status"] = GRID_CHAIN_DEBT_STATUS
         entry["chain_debt_at"] = int(ctx["now"])
@@ -8759,6 +8776,7 @@ def lifecycle_enforce_p8_order_cap(
             economic_chain_id=chain_id, side=side, cancelled_oid=oid,
             p3_queue_seq=entry.get("p3_queue_seq"),
             side_notional=decimal_to_plain(side_notional),
+            budget_excess=decimal_to_plain(side_notional - side_cap),
             withdrawable=decimal_to_plain(withdrawable),
             margin_mode=("isolated" if isolated else "cross"),
             leverage=decimal_to_plain(leverage) if isolated else None,
@@ -11412,7 +11430,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
             cache["lifecycle_p3_restore_budget"] = lifecycle_p3_restore_budget(ctx["withdrawable"])
         restore_budget = int(cache.get("lifecycle_p3_restore_budget") or 0)
         restored_attempts = int(cache.get("lifecycle_p3_restore_attempts") or 0)
-        if raw_action_limit_deficit(cache) < 0 and restored_attempts < restore_budget:
+        if lifecycle_p3_restore_allowed(cache) and restored_attempts < restore_budget:
             isolated_ready = cache.setdefault("lifecycle_isolated_ready", set())
             target = cache.get("lifecycle_p3_target")
             pending_entries = [target] if isinstance(target, dict) else list(levels)
@@ -11512,7 +11530,7 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                     # unknown/unresolvable failures move behind other debts.
                     levels.remove(entry)
                     levels.append(entry)
-                if raw_action_limit_deficit(cache) >= 0:
+                if not lifecycle_p3_restore_allowed(cache):
                     break
 
     elif phase == GRID_LIFECYCLE_PHASE_P4:
@@ -12897,6 +12915,13 @@ def run_once(*, discover_positions: bool = False) -> None:
                 print("trail_worker: p2 full scan deferred while stream is healthy")
                 continue
         if phase == GRID_LIFECYCLE_PHASE_P3:
+            if not lifecycle_p3_restore_allowed(grid_cache):
+                print(
+                    "trail_worker: p3 restore skipped "
+                    f"raw_deficit={raw_action_limit_deficit(grid_cache)} "
+                    f"threshold={GRID_P3_MAX_RAW_DEFICIT}"
+                )
+                continue
             for index in sorted(active_grid_indexes):
                 if lifecycle_p3_market_delisted(rows[index], grid_cache):
                     audit_grid_action(

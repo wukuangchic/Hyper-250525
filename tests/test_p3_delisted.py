@@ -57,6 +57,7 @@ class P3DelistedTests(unittest.TestCase):
             self.assertFalse(worker.lifecycle_p3_market_delisted(row, second))
         self.assertEqual(resolve.call_count, 2)
 
+    @patch("trail_worker.lifecycle_p3_restore_allowed", new=lambda _cache: True)
     def test_run_skips_delisted_before_limit_and_ignores_legacy_cooldown(self):
         blocked = self.row("mkts:USTECH", "mkts", range(100, 111))
         normal = self.row("BTC", "", range(1, 13))

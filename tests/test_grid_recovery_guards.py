@@ -222,7 +222,7 @@ class GridRecoveryGuardTests(unittest.TestCase):
             "withdrawable": Decimal("2"), "liquidation_px": None,
             "open_orders": [], "open_oids": set(), "fills_by_oid": {},
         }
-        cache = {"grid_rows": [row], "grid_action_phase": "p3", "action_limit_headroom": 200}
+        cache = {"grid_rows": [row], "grid_action_phase": "p3", "action_limit_headroom": 20000}
         attempted = []
 
         def reject_first_debt(exchange, coin, submitted, *args, **kwargs):
