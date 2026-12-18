@@ -38,6 +38,90 @@ RUNTIME_DIR = Path(
         str(DEFAULT_RUNTIME_DIR if DEFAULT_RUNTIME_DIR.is_dir() and os.access(DEFAULT_RUNTIME_DIR, os.W_OK) else PROJECT_DIR),
     )
 )
+
+
+def load_recent_p11_pairs(limit: int = 10, runtime_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Read recent P11 births, including the unsynced tail of the action audit."""
+    root = runtime_dir or RUNTIME_DIR
+    if limit <= 0:
+        return []
+    events: dict[tuple, dict[str, Any]] = {}
+
+    def add(event: Any) -> bool:
+        if not isinstance(event, dict) or event.get("action") != "grid_p11_pair_enqueued":
+            return False
+        orders = event.get("orders")
+        if not isinstance(orders, list):
+            return False
+        sides = {o["side"]: o for o in orders if isinstance(o, dict) and o.get("side") in ("buy", "sell")}
+        if "buy" not in sides or "sell" not in sides:
+            return False
+        try:
+            ts = int(event["ts"])
+            timestamp = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return False
+        key = (str(event.get("coin")), str(sides["buy"].get("economic_chain_id")),
+               str(sides["sell"].get("economic_chain_id")))
+        events[key] = {"time": timestamp,
+                       "coin": str(event.get("coin") or "-"),
+                       "buy_price": str(sides["buy"].get("price", "-")),
+                       "buy_size": str(sides["buy"].get("size", "-")),
+                       "buy_seq": str(sides["buy"].get("p3_queue_seq", "-")),
+                       "sell_price": str(sides["sell"].get("price", "-")),
+                       "sell_size": str(sides["sell"].get("size", "-")),
+                       "sell_seq": str(sides["sell"].get("p3_queue_seq", "-")),
+                       "_ts": ts, "_seq": int(sides["buy"].get("p3_queue_seq") or 0)
+                       if str(sides["buy"].get("p3_queue_seq") or "").isdigit() else 0}
+        return True
+
+    ledger = root / "grid-economic-ledger.sqlite3"
+    if ledger.is_file():
+        try:
+            with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                for (payload,) in db.execute(
+                    "SELECT payload_json FROM actions WHERE action='grid_p11_pair_enqueued' "
+                    "ORDER BY ts DESC, source_offset DESC LIMIT ?", (limit,)
+                ):
+                    try:
+                        add(json.loads(payload))
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        continue
+        except sqlite3.Error:
+            pass
+    # Read backwards in chunks so a console refresh never scans the full log.
+    audit = root / "logs" / "trail-action-audit.jsonl"
+    try:
+        with audit.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            position = handle.tell()
+            scan_floor = max(0, position - 8 * 1024 * 1024)
+            carry = b""
+            found = 0
+            while position > scan_floor and found < limit:
+                count = min(position - scan_floor, 65536)
+                position -= count
+                handle.seek(position)
+                chunk = handle.read(count) + carry
+                lines = chunk.split(b"\n")
+                carry = lines.pop(0) if position else b""
+                for line in reversed(lines):
+                    if b'"grid_p11_pair_enqueued"' not in line:
+                        continue
+                    try:
+                        if add(json.loads(line)):
+                            found += 1
+                    except (ValueError, TypeError, OverflowError, OSError):
+                        continue
+    except OSError:
+        pass
+    result = sorted(events.values(), key=lambda item: (item["_ts"], item["_seq"]), reverse=True)[:limit]
+    for item in result:
+        item.pop("_ts")
+        item.pop("_seq")
+    return result
+
+
 ICON_FILES = {
     "/apple-touch-icon.png": PROJECT_DIR / "simple-hyper-icon-180.png",
     "/apple-touch-icon-180.png": PROJECT_DIR / "simple-hyper-icon-180.png",
@@ -1616,6 +1700,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P4 新出生单记录</h3><div id="p4-births" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P5 View</h2><h3 class="subpanel-title">最近100对处理结果</h3><div id="p5" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P11 View</h2><h3 class="subpanel-title">最近10对 P11 新建单</h3><div id="p11" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -1642,10 +1727,11 @@ INDEX_HTML = r"""<!doctype html>
         renderP4(data.p4_view || []);
         renderP4Births(data.p4_births || []);
         renderP5(data.p5_restructures || []);
+        renderP11(data.p11_pairs || []);
         $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
-        for (const id of ["positions", "p0-pool", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5"]) {
+        for (const id of ["positions", "p0-pool", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5", "p11"]) {
           $(id).textContent = error.message;
           $(id).classList.add("empty");
         }
@@ -1978,6 +2064,28 @@ INDEX_HTML = r"""<!doctype html>
       const wrap = document.createElement("div");
       wrap.className = "table-wrap";
       mountCopyableTable(wrap, makeTable(columns, rows, "direction"));
+      mount.appendChild(wrap);
+    }
+    function renderP11(rows) {
+      const mount = $("p11");
+      mount.replaceChildren();
+      mount.classList.toggle("empty", !rows.length);
+      if (!rows.length) {
+        mount.textContent = "暂无 P11 新建配对记录。";
+        return;
+      }
+      const columns = [
+        ["time", "时间"], ["coin", "币种"],
+        ["buy_price", "买价"], ["buy_size", "买单数量"], ["buy_seq", "买单 seq"],
+        ["sell_price", "卖价"], ["sell_size", "卖单数量"], ["sell_seq", "卖单 seq"],
+      ];
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      mountCopyableTable(wrap, makeTable(columns, rows, null, (cell, key, item) => {
+        cell.textContent = displayCellValue(key, item[key]);
+        if (key.startsWith("buy_")) cell.className = "long";
+        if (key.startsWith("sell_")) cell.className = "short";
+      }));
       mount.appendChild(wrap);
     }
     function renderP5(rows) {
@@ -2786,6 +2894,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "p4_view": view_data.get("p4_view", []),
                     "p4_births": view_data.get("p4_births", []),
                     "p5_restructures": view_data.get("p5_restructures", []),
+                    "p11_pairs": load_recent_p11_pairs(10),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }
             )
