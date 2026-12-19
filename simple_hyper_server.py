@@ -40,7 +40,10 @@ RUNTIME_DIR = Path(
 )
 
 
-def load_recent_p11_pairs(limit: int = 10, runtime_dir: Path | None = None) -> list[dict[str, Any]]:
+P11_VIEW_PAIR_LIMIT = 50
+
+
+def load_recent_p11_pairs(limit: int = P11_VIEW_PAIR_LIMIT, runtime_dir: Path | None = None) -> list[dict[str, Any]]:
     """Read recent P11 births, including the unsynced tail of the action audit."""
     root = runtime_dir or RUNTIME_DIR
     if limit <= 0:
@@ -1700,7 +1703,7 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel"><h2>P3 View <span id="p3-count" class="queue-count">队列数：—</span></h2><div id="p3" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P4 View</h2><div id="p4" class="empty">正在读取…</div><h3 class="subpanel-title">最近10笔 P4 新出生单记录</h3><div id="p4-births" class="empty">正在读取…</div></section>
       <section class="panel"><h2>P5 View</h2><h3 class="subpanel-title">最近100对处理结果</h3><div id="p5" class="empty">正在读取…</div></section>
-      <section class="panel"><h2>P11 View</h2><h3 class="subpanel-title">最近10对 P11 新建单</h3><div id="p11" class="empty">正在读取…</div></section>
+      <section class="panel"><h2>P11 View</h2><h3 class="subpanel-title">最近50对 P11 新建单</h3><div id="p11" class="empty">正在读取…</div></section>
     </div>
   </main>
   <script>
@@ -2894,7 +2897,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "p4_view": view_data.get("p4_view", []),
                     "p4_births": view_data.get("p4_births", []),
                     "p5_restructures": view_data.get("p5_restructures", []),
-                    "p11_pairs": load_recent_p11_pairs(10),
+                    "p11_pairs": load_recent_p11_pairs(),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
                 }
             )
