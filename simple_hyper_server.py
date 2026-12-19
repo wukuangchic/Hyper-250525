@@ -16,7 +16,7 @@ import sys
 import time
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,7 +61,7 @@ def load_recent_p11_pairs(limit: int = P11_VIEW_PAIR_LIMIT, runtime_dir: Path | 
             return False
         try:
             ts = int(event["ts"])
-            timestamp = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+            timestamp = ts * 1000
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             return False
         key = (str(event.get("coin")), str(sides["buy"].get("economic_chain_id")),
@@ -1688,8 +1688,8 @@ INDEX_HTML = r"""<!doctype html>
       <section class="panel pnl-panel">
         <h2>盈亏统计</h2>
         <form id="pnl-filter" class="pnl-filter">
-          <label>开始日期（UTC+8）<input id="pnl-start" type="date" required></label>
-          <label>结束日期（UTC+8）<input id="pnl-end" type="date" required></label>
+          <label>开始日期（浏览器时区）<input id="pnl-start" type="date" required></label>
+          <label>结束日期（浏览器时区）<input id="pnl-end" type="date" required></label>
           <label>估值价<select id="pnl-valuation"><option value="mid" selected>最新中间价</option><option value="last_fill">期间最后成交价</option></select></label>
           <button type="submit">查询</button>
           <button id="pnl-default" type="button">最近 7 天</button>
@@ -1731,7 +1731,7 @@ INDEX_HTML = r"""<!doctype html>
         renderP4Births(data.p4_births || []);
         renderP5(data.p5_restructures || []);
         renderP11(data.p11_pairs || []);
-        $("status").textContent = `更新于 ${data.updated_at || "刚刚"}`;
+        $("status").textContent = `更新于 ${data.updated_at ? browserTime(data.updated_at) : "刚刚"}`;
       } catch (error) {
         $("status").textContent = "读取失败";
         for (const id of ["positions", "p0-pool", "p0-history", "withdrawable", "raw-deficit", "active-orders", "p3", "p4", "p4-births", "p5", "p11"]) {
@@ -1775,6 +1775,7 @@ INDEX_HTML = r"""<!doctype html>
       return `${match[1]}${whole}.${cents.toString().padStart(2, "0")}${match[4] ?? ""}`;
     }
     function displayCellValue(key, value) {
+      if ((key === "time" || key === "updated") && typeof value === "number") return browserTime(value);
       const text = String(value ?? "-");
       return moneyColumns.has(key) ? formatMoney(text) : text;
     }
@@ -1830,8 +1831,18 @@ INDEX_HTML = r"""<!doctype html>
       scroll.appendChild(table);
       container.append(actions, scroll);
     }
-    const pnlLocalInput = (ms) => new Date(ms + 8 * 3_600_000).toISOString().slice(0, 19);
-    const pnlLocalDisplay = (ms) => pnlLocalInput(ms).replace("T", " ");
+    const localDate = (ms) => {
+      const date = new Date(ms);
+      const pad = n => String(n).padStart(2, "0");
+      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+    };
+    function browserTime(ms) {
+      const date = new Date(ms);
+      if (!Number.isFinite(date.getTime())) return "-";
+      const pad = n => String(n).padStart(2, "0");
+      return `${localDate(ms)} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+    }
+    const pnlLocalDisplay = browserTime;
     let pnlRange = {};
     let pnlRequest;
     async function refreshTradePnl() {
@@ -1852,9 +1863,9 @@ INDEX_HTML = r"""<!doctype html>
         const data = await response.json();
         if (request.signal.aborted) return;
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        if (!pnlRange.start) {
-          $("pnl-start").value = pnlLocalInput(data.start_ms).slice(0, 10);
-          $("pnl-end").value = pnlLocalInput(data.end_ms).slice(0, 10);
+        if (!pnlRange.start_ms) {
+          $("pnl-start").value = localDate(data.start_ms);
+          $("pnl-end").value = localDate(data.end_ms);
         }
         renderTradePnl(data);
       } catch (error) {
@@ -2126,10 +2137,11 @@ INDEX_HTML = r"""<!doctype html>
     }
     $("pnl-filter").addEventListener("submit", (event) => {
       event.preventDefault();
-      pnlRange = {
-        start: `${$("pnl-start").value}T00:00:00`,
-        end: `${$("pnl-end").value}T23:59:59`,
-      };
+      const start = new Date(`${$("pnl-start").value}T00:00:00`);
+      const nextDay = new Date(`${$("pnl-end").value}T00:00:00`);
+      nextDay.setDate(nextDay.getDate() + 1);
+      if (!Number.isFinite(start.getTime()) || !Number.isFinite(nextDay.getTime())) return;
+      pnlRange = { start_ms: start.getTime(), end_ms: nextDay.getTime() - 1 };
       refreshTradePnl();
     });
     $("pnl-default").addEventListener("click", () => {
@@ -2577,6 +2589,8 @@ def run_hl_order(args: list[str], account_address: str, secret_key: str) -> dict
         child_env = os.environ.copy()
         child_env["account_address"] = account_address
         child_env["secret_key"] = secret_key
+        if "--console-view-json" in args:
+            child_env["TZ"] = "UTC"
         completed = subprocess.run(
             command,
             cwd=PROJECT_DIR,
@@ -2618,21 +2632,29 @@ class TradePnlTotals:
     fees: Decimal = Decimal("0")
 
 
+def console_timestamps(value: Any) -> Any:
+    """Convert UTC console display timestamps to milliseconds for the browser."""
+    if isinstance(value, list):
+        return [console_timestamps(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key in ("time", "updated") and isinstance(item, str):
+                try:
+                    item = int(datetime.strptime(item, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp() * 1000)
+                except ValueError:
+                    pass
+            result[key] = console_timestamps(item)
+        return result
+    return value
+
+
 def trade_pnl_window(payload: dict[str, Any], now_ms: int) -> tuple[int, int]:
-    if "start" not in payload and "end" not in payload:
+    if "start_ms" not in payload and "end_ms" not in payload:
         return now_ms - 7 * 86_400_000, now_ms
-
-    def parse_local(value: Any) -> int:
-        if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?", value):
-            raise ValueError("请输入有效的开始和结束时间（UTC+8）。")
-        try:
-            local = datetime.fromisoformat(value).replace(tzinfo=timezone(timedelta(hours=8)))
-        except ValueError as exc:
-            raise ValueError("请输入有效的开始和结束时间（UTC+8）。") from exc
-        return int(local.timestamp()) * 1000
-
-    start_ms = parse_local(payload.get("start"))
-    end_ms = parse_local(payload.get("end")) + 999
+    start_ms, end_ms = payload.get("start_ms"), payload.get("end_ms")
+    if type(start_ms) is not int or type(end_ms) is not int or start_ms < 0:
+        raise ValueError("请输入有效的开始和结束日期。")
     if end_ms < start_ms:
         raise ValueError("结束时间不能早于开始时间。")
     return start_ms, end_ms
@@ -2879,7 +2901,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                 )
                 return
             try:
-                view_data = json.loads(result.get("output", ""))
+                view_data = console_timestamps(json.loads(result.get("output", "")))
             except json.JSONDecodeError:
                 self.send_json({"ok": False, "error": "read-only query returned invalid data"}, HTTPStatus.BAD_GATEWAY)
                 return
@@ -2898,7 +2920,7 @@ class SimpleHyperHandler(BaseHTTPRequestHandler):
                     "p4_births": view_data.get("p4_births", []),
                     "p5_restructures": view_data.get("p5_restructures", []),
                     "p11_pairs": load_recent_p11_pairs(),
-                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                    "updated_at": int(time.time() * 1000),
                 }
             )
         except subprocess.TimeoutExpired:

@@ -33,12 +33,24 @@ class P11Tests(unittest.TestCase):
         with patch.object(w, "lifecycle_p11_no_recent_fills", return_value=True), \
              patch.object(w, "audit_grid_action"):
             self.assertTrue(w.lifecycle_p11_refresh(self.row, self.ctx, self.cache))
+            self.assertGreater(self.row["levels"][1]["p3_queue_seq"], self.row["levels"][0]["p3_queue_seq"])
+            # A birth does not start the promotion cooldown.
+            self.assertTrue(w.lifecycle_p11_refresh(self.row, self.ctx, self.cache))
             self.assertFalse(w.lifecycle_p11_refresh(self.row, self.ctx, self.cache))
         entries = self.row["levels"]
         self.assertEqual([(e["side"], Decimal(e["price"]), Decimal(e["size"])) for e in entries],
                          [("buy", Decimal("99"), Decimal("1")), ("sell", Decimal("101"), Decimal("2"))])
         self.assertEqual(len({e["economic_chain_id"] for e in entries}), 2)
-        self.assertGreater(entries[1]["p3_queue_seq"], entries[0]["p3_queue_seq"])
+
+    def test_birth_cooldown_is_independent(self):
+        with patch.object(w, "lifecycle_p11_no_recent_fills", return_value=True), \
+             patch.object(w, "audit_grid_action"):
+            self.assertTrue(w.lifecycle_p11_refresh(self.row, self.ctx, self.cache))
+            self.row["levels"] = []
+            self.ctx["now"] += 3600
+            self.assertFalse(w.lifecycle_p11_refresh(self.row, self.ctx, self.cache))
+            self.ctx["now"] += 23 * 3600
+            self.assertTrue(w.lifecycle_p11_refresh(self.row, self.ctx, self.cache))
 
     def test_promotes_nearest_and_keeps_identity(self):
         self.row["levels"] = [
