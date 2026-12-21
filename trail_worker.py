@@ -8659,15 +8659,11 @@ def lifecycle_enforce_p8_order_cap(
         return 0, False
 
     levels = row.setdefault("levels", [])
-    attempted_sides = cache.setdefault("lifecycle_p8_attempted_sides", set())
     cancelled_count = 0
     changed = False
     coin = str(ctx["coin"])
-    account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
-
     for side, is_buy in (("buy", True), ("sell", False)):
-        claim_key = (*account_key, coin, side)
-        if claim_key in attempted_sides:
+        if cache.get("lifecycle_p8_cancel_attempted"):
             continue
         candidates: list[tuple[Decimal, int, dict[str, Any]]] = []
         side_notional = Decimal("0")
@@ -8694,9 +8690,9 @@ def lifecycle_enforce_p8_order_cap(
 
         if side_notional <= side_cap or len(candidates) <= 1:
             continue
-        # Claim before the API call so duplicate rows cannot exceed the
-        # one-cancel-per-coin-and-side quota in this worker round.
-        attempted_sides.add(claim_key)
+        # Reserve the single cancellation for the entire worker round,
+        # including failed or uncertain requests.
+        cache["lifecycle_p8_cancel_attempted"] = True
         _distance, oid, exchange_order = max(candidates, key=lambda item: (item[0], item[1]))
         request = {"coin": coin, "oid": oid}
         try:

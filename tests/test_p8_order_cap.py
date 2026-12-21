@@ -55,22 +55,22 @@ class P8OrderCapTests(unittest.TestCase):
         }
         self.cache = {"grid_rows": [self.row], "action_limit_headroom": 10}
 
-    def test_cancels_farthest_order_once_per_side_and_queues_at_smallest_seq(self):
+    def test_cancels_only_one_order_per_round_and_queues_at_smallest_seq(self):
         with patch("trail_worker.audit_grid_action"):
             count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
 
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 1)
         self.assertTrue(changed)
         self.assertEqual(
             [call.args[0] for call in self.exchange.bulk_cancel.call_args_list],
-            [[{"coin": "BTC", "oid": 102}], [{"coin": "BTC", "oid": 202}]],
+            [[{"coin": "BTC", "oid": 102}]],
         )
         self.assertEqual(self.buy_far["status"], worker.GRID_CHAIN_DEBT_STATUS)
-        self.assertEqual(self.sell_far["status"], worker.GRID_CHAIN_DEBT_STATUS)
+        self.assertEqual(self.sell_far["status"], "active")
         self.assertIsNone(self.buy_far["oid"])
-        self.assertIsNone(self.sell_far["oid"])
+        self.assertEqual(self.sell_far["oid"], 202)
         self.assertEqual(self.buy_far["p3_queue_seq"], 4)
-        self.assertEqual(self.sell_far["p3_queue_seq"], 3)
+        self.assertNotIn("p3_queue_seq", self.sell_far)
         self.assertEqual(self.buy_far["economic_chain_id"], "buy-far")
         self.assertEqual(self.sell_far["economic_chain_id"], "sell-far")
 
@@ -87,11 +87,23 @@ class P8OrderCapTests(unittest.TestCase):
         with patch("trail_worker.audit_grid_action"):
             count, changed = worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache)
 
-        self.assertEqual((count, changed), (2, True))
+        self.assertEqual((count, changed), (1, True))
         self.assertEqual(self.buy_far["size"], "0.5")
         self.assertEqual(self.buy_far["p8_chain_allocations"][0]["size"], "0.2")
         self.assertEqual(self.buy_far["p8_chain_allocations"][1]["size"], "0.3")
         self.assertEqual(self.buy_far["status"], worker.GRID_CHAIN_DEBT_STATUS)
+
+    def test_cancel_quota_is_shared_across_coins_and_survives_errors(self):
+        other_row = dict(self.row, id="grid-eth", coin="ETH", levels=[])
+        other_ctx = dict(self.ctx, coin="ETH", open_orders=[
+            {"coin": "ETH", "side": "B", "limitPx": "90", "sz": "1", "oid": 301},
+            {"coin": "ETH", "side": "B", "limitPx": "80", "sz": "1", "oid": 302},
+        ])
+        self.exchange.bulk_cancel.side_effect = TimeoutError()
+        with patch("trail_worker.audit_grid_action"):
+            self.assertEqual(worker.lifecycle_enforce_p8_order_cap(self.row, self.ctx, self.cache), (0, False))
+            self.assertEqual(worker.lifecycle_enforce_p8_order_cap(other_row, other_ctx, self.cache), (0, False))
+        self.exchange.bulk_cancel.assert_called_once_with([{"coin": "BTC", "oid": 102}])
 
     def test_dynamic_cap_uses_maximum_of_100_and_one_hundred_times_withdrawable(self):
         self.ctx["withdrawable"] = Decimal("3")
