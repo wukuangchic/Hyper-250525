@@ -282,6 +282,10 @@ def worker_api_hard_timeout(seconds: float, label: str):
             signal.setitimer(signal.ITIMER_REAL, *previous_timer)
 
 
+class WorkerRateLimited(BaseException):
+    """Stop at a saved worker checkpoint after repeated HTTP 429s."""
+
+
 class WorkerApiProxy:
     """Measure high-level SDK calls without changing their return values."""
 
@@ -305,11 +309,19 @@ class WorkerApiProxy:
                         GRID_USER_FILLS_HARD_TIMEOUT_SECONDS,
                         "info.user_fills_by_time",
                     ):
-                        return attribute(*args, **kwargs)
-                return attribute(*args, **kwargs)
+                        result = attribute(*args, **kwargs)
+                else:
+                    result = attribute(*args, **kwargs)
+                guard = self._worker_api_cache.get("rate_guard")
+                if guard:
+                    guard.record(False)
+                return result
             except Exception as exc:
                 error = True
                 error_reason = worker_api_error_reason(exc)
+                guard = self._worker_api_cache.get("rate_guard")
+                if guard:
+                    guard.record(error_reason.endswith(":http_429"))
                 raise
             finally:
                 record_worker_api_timing(
@@ -12863,6 +12875,7 @@ def lifecycle_p10_topup_isolated_margin(
 
 
 def run_once(*, discover_positions: bool = False) -> None:
+    from simple_hyper.rate_guard import RateGuard
     rows = load_server_batch()
     recovered_manual_p3 = lifecycle_reconcile_manual_p3_inbox(rows)
     if recovered_manual_p3:
@@ -12910,6 +12923,7 @@ def run_once(*, discover_positions: bool = False) -> None:
 
     mids_cache: dict[tuple[str, str], dict[str, Any]] = {}
     grid_cache: dict[str, Any] = {
+        "rate_guard": RateGuard(),
         "grid_rows": rows,
         "p2_durable_submissions": True,
         "p2_shared_leverage": True,
@@ -13005,6 +13019,7 @@ def run_once(*, discover_positions: bool = False) -> None:
                 f"open={len(grid_batch_open_oids(rows[index]))} elapsed={elapsed:.2f}s"
             )
             changed = save_worker_progress(rows, changed)
+
         except P2SubmissionUncertain as exc:
             grid_cache["p2_scan_failed"] = True
             print(f"trail_worker: {label} {row.get('coin')} {exc}")
@@ -13026,6 +13041,10 @@ def run_once(*, discover_positions: bool = False) -> None:
             rows[index] = row
             changed = True
             changed = save_worker_progress(rows, changed)
+
+        if grid_cache["rate_guard"].tripped:
+            save_server_batch(rows)
+            raise WorkerRateLimited()
 
     p2_accounts = {
         (str(rows[i].get("network") or "mainnet"), str(rows[i].get("account") or "").lower())
@@ -13201,7 +13220,10 @@ def main() -> None:
             print("trail_worker: previous periodic run still active, skipping")
             return
         with server_batch_lock(blocking=True):
-            run_once(discover_positions=True)
+            try:
+                run_once(discover_positions=True)
+            except WorkerRateLimited:
+                print("trail_worker: consecutive HTTP 429; checkpoint saved, ending round", flush=True)
 
 
 if __name__ == "__main__":

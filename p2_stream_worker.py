@@ -294,7 +294,8 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
 
 
 def process_one_locked(
-    rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any] | None = None
+    rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any] | None = None,
+    rate_guard=None,
 ) -> bool:
     """Process one queued job while the caller owns the shared state lock."""
     if not path.exists():
@@ -308,6 +309,10 @@ def process_one_locked(
     except Exception as exc:
         # Do not include payloads, credentials or signed requests in errors.
         label = retry_label(exc)
+        if rate_guard is not None:
+            status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+            if rate_guard.record(status == 429):
+                print("p2-stream: consecutive HTTP 429; pausing requests for 60s", flush=True)
         inbox.settle(path, job, done=False, delay=retry_delay(exc, int(job.get("attempts") or 0) + 1), error=label)
         print(f"p2-stream: oid={job['oid']} retry={label}", flush=True)
     return True
@@ -326,11 +331,18 @@ def prepare_order_status(job: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: threading.Lock) -> None:
+def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: threading.Lock, rate_guard=None) -> None:
     import trail_worker as worker
     from hl_order import load_server_batch, server_batch_lock
     from simple_hyper.p2_coordination import periodic_waiting
+    if rate_guard is None:
+        from simple_hyper.rate_guard import RateGuard
+        rate_guard = RateGuard()
     while not stop.is_set():
+        delay = rate_guard.remaining()
+        if delay:
+            stop.wait(delay)
+            continue
         job = None
         try:
             # Leave jobs available for the periodic worker's safe checkpoints
@@ -349,6 +361,7 @@ def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: t
                     job["prepared_status"] = cached[1]
                 else:
                     status = prepare_order_status(job)
+                    rate_guard.record(False)
                     job["prepared_status"] = status
                     with prepared_lock:
                         if len(prepared) > 1000:
@@ -356,10 +369,13 @@ def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: t
                         prepared[key] = (time.monotonic(), status)
                 if not periodic_waiting(path.parent / "p2-periodic.lock"):
                     with server_batch_lock(blocking=False) as acquired:
-                        if acquired and process_one_locked(load_server_batch(), worker, path, job):
+                        if acquired and process_one_locked(load_server_batch(), worker, path, job, rate_guard):
                             continue
                 inbox.settle(path, job, done=False, delay=0.5)
         except Exception as exc:
+            status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+            if rate_guard.record(status_code == 429):
+                print("p2-stream: consecutive HTTP 429; pausing requests for 60s", flush=True)
             if job is not None:
                 inbox.settle(path, job, done=False, delay=retry_delay(exc, int(job.get("attempts") or 0) + 1), error=retry_label(exc))
             print(f"p2-stream: consumer retry={retry_label(exc)}", flush=True)
@@ -370,13 +386,15 @@ def run_stream(network: str, workers: int, path: Path) -> None:
     import websocket
     from hl_order import build_clients, load_server_batch
     from hyperliquid.utils import constants
+    from simple_hyper.rate_guard import RateGuard
 
     with inbox.connect(path):
         pass
     stop = threading.Event()
     prepared: dict = {}
     prepared_lock = threading.Lock()
-    threads = [threading.Thread(target=consumer, args=(stop, path, prepared, prepared_lock), daemon=True)
+    rate_guard = RateGuard()
+    threads = [threading.Thread(target=consumer, args=(stop, path, prepared, prepared_lock, rate_guard), daemon=True)
                for _ in range(workers)]
     for thread in threads:
         thread.start()
