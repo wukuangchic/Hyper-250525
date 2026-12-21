@@ -18,6 +18,7 @@ from simple_hyper import p2_events as inbox
 P2_REALTIME_SUBMISSION_BUDGET_SECONDS = 20
 P2_REPAIR_CACHE_SECONDS = 30
 P2_DEFAULT_WORKERS = 6
+P2_CLIENT_REUSE_SECONDS = 60
 _repair_lock = threading.Lock()
 _repair_cache: dict[tuple, tuple[float, int, list]] = {}
 
@@ -246,6 +247,77 @@ def terminal_event_status(worker: Any, path: Path, job: dict, row: dict, source:
     return None
 
 
+def complete_terminal_evidence(worker: Any, path: Path, job: dict, row: dict, source: dict):
+    """Return a terminal update and complete, deduplicated trades when available."""
+    response = terminal_event_status(worker, path, job, row, source)
+    expected = expected_fill_size(worker, response)
+    if expected is None or expected <= 0:
+        return None
+    coin = str(row.get("coin") or "")
+    side = "B" if source.get("side") == "buy" else "A"
+    raw = inbox.fills_for(path, job) + local_ledger_fills(worker, int(job["oid"]), coin)
+    trades = {}
+    for fill in raw:
+        if (str(fill.get("oid")) != str(job["oid"])
+                or not worker.fill_matches_coin(str(fill.get("coin") or ""), coin)
+                or str(fill.get("side") or "").upper() != side or fill.get("tid") is None):
+            continue
+        key = str(fill["tid"])
+        if key not in trades or trades[key].get("fee") is None:
+            trades[key] = fill
+    fills = list(trades.values())
+    if not fills or any(f.get("fee") is None for f in fills):
+        return None
+    merged = inbox.aggregate_fills(fills)
+    if merged is None or worker.decimal_or_none(merged.get("sz")) != expected:
+        return None
+    return response, fills, merged
+
+
+def stream_has_complete_evidence(worker: Any, path: Path, job: dict) -> bool:
+    """Check whether a REST status prefetch can be skipped. Recheck against state under lock."""
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            proof = db.execute(
+                "SELECT revision FROM fill_evidence WHERE network=? AND account=? AND oid=?",
+                (job["network"], job["account"].lower(), job["oid"]),
+            ).fetchone()
+            if proof and proof[0] == job["revision"]:
+                return True
+            row = db.execute(
+                """SELECT payload FROM events WHERE network=? AND account=? AND oid=?
+                   AND kind='order' ORDER BY received_at DESC LIMIT 1""",
+                (job["network"], job["account"].lower(), job["oid"]),
+            ).fetchone()
+        if not row:
+            return False
+        order = (json.loads(row[0]).get("order") or {})
+        side = {"B": "buy", "A": "sell"}.get(str(order.get("side") or "").upper())
+        if not side:
+            return False
+        return complete_terminal_evidence(worker, path, job, {"coin": order.get("coin")},
+                                          {"side": side, "size": order.get("origSz")}) is not None
+    except (sqlite3.Error, ValueError, TypeError, AttributeError):
+        return False
+
+
+def prepare_runtime_cache(worker: Any, runtime: dict, rows: list) -> dict:
+    """Reuse SDK clients briefly while discarding all changing account snapshots."""
+    now = time.monotonic()
+    if now - float(runtime.get("_created_at", 0)) >= P2_CLIENT_REUSE_SECONDS:
+        runtime.clear()
+        runtime["_created_at"] = now
+    retained = {k: runtime[k] for k in ("_created_at", "clients", "shared_worker_clients", "perp_assets")
+                if k in runtime}
+    runtime.clear()
+    runtime.update(retained)
+    for info, _exchange, _account, _signer, _role in runtime.get("clients", {}).values():
+        worker.clear_info_cache(info)
+    runtime.update(grid_rows=rows, grid_action_phase=worker.GRID_LIFECYCLE_PHASE_P2,
+                   p2_durable_submissions=True, p2_event_fills={}, p2_shared_leverage=True)
+    return runtime
+
+
 def record_fills_in_ledger(worker: Any, source: dict[str, Any], fills: list[dict[str, Any]]) -> None:
     """Commit the actual trades before creating their replacement."""
     from grid_economic_ledger import (
@@ -274,8 +346,9 @@ def record_fills_in_ledger(worker: Any, source: dict[str, Any], fills: list[dict
 
 
 def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any],
-                       outcome: dict | None = None) -> bool:
+                       outcome: dict | None = None, runtime: dict | None = None) -> bool:
     """Caller holds server_batch_lock. Return False when evidence is incomplete."""
+    started = time.monotonic()
     oid = int(job["oid"])
     matches = []
     for row in rows:
@@ -297,6 +370,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
         return False  # The scheduled worker performs the normal lineage backfill.
     response = None
     used_terminal_event = False
+    evidence = None
     intent = source.get("p2_replacement_intent")
     if isinstance(intent, dict) and intent.get("cloid"):
         intent_status = prepare_order_status(dict(job, oid=str(intent["cloid"])))
@@ -304,9 +378,14 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
             job["_unknown_intent_deferred"] = True
             return False  # An unknown client ID never authorizes another submission.
     else:
-        response = job.get("prepared_status")
-        if not isinstance(response, dict):
-            response = prepare_order_status(job)
+        evidence = complete_terminal_evidence(worker, path, job, row, source)
+        if evidence:
+            response = evidence[0]
+            used_terminal_event = True
+        else:
+            response = job.get("prepared_status")
+            if not isinstance(response, dict):
+                response = prepare_order_status(job)
         if str(response.get("status") or "").lower() == "unknownoid":
             fallback = terminal_event_status(worker, path, job, row, source)
             expected = expected_fill_size(worker, fallback)
@@ -324,15 +403,35 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
             used_terminal_event = True
         if worker.grid_order_status_name(response).lower() in {"open", "resting", "triggered"} and not source.get("replacement_pending"):
             return True
+    ledger_committed = False
+    if (evidence and worker.grid_order_status_name(evidence[0]).lower() == "filled"
+            and row.get("account") and source.get("status") == "active" and not source.get("replacement_pending")):
+        # Commit verified trades before the slower replacement context is built.
+        record_fills_in_ledger(worker, source, evidence[1])
+        ledger_committed = True
+        source.update(status="filled", fill=evidence[2], replacement_pending=True,
+                      filled_at=int(time.time()))
+        worker.save_server_batch(rows)
+        worker.audit_grid_action("p2_fill_evidence_confirmed", coin=row.get("coin"),
+                                 oid=oid, economic_chain_id=source.get("economic_chain_id"),
+                                 confirmed_at_ms=int(time.time() * 1000))
+        if outcome is not None:
+            outcome["refresh"] = True
     cache = {
         "grid_rows": rows, "grid_action_phase": worker.GRID_LIFECYCLE_PHASE_P2,
         "p2_durable_submissions": True, "p2_event_fills": {}, "p2_shared_leverage": True,
     }
+    if runtime is not None:
+        cache = prepare_runtime_cache(worker, runtime, rows)
+    context_started = time.monotonic()
     ctx = worker.lifecycle_context(row, cache)
+    context_elapsed = time.monotonic() - context_started
     if str(ctx["account"]).lower() != job["account"].lower():
         raise ValueError("event account does not match configured trading account")
     if response is not None:
         ctx.setdefault("order_status_by_oid", {})[oid] = response
+    if ledger_committed:
+        cache["p2_committed_fill_oids"] = {oid}
     if source.get("p2_replacement_intent"):
         if outcome is not None:
             outcome["refresh"] = True
@@ -346,8 +445,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
         return False
     if expected == 0:
         return True  # Cancellation handling remains with the periodic P2 scan.
-    fills = inbox.fills_for(path, job)
-    fills += local_ledger_fills(worker, oid, ctx["coin"])
+    fills = evidence[1] if evidence else inbox.fills_for(path, job) + local_ledger_fills(worker, oid, ctx["coin"])
     fills = [f for f in fills if str(f.get("oid")) == str(oid)
              and worker.fill_matches_coin(str(f.get("coin") or ""), ctx["coin"])]
     if used_terminal_event:
@@ -374,8 +472,14 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     cache["p2_submit_deadline"] = time.monotonic() + P2_REALTIME_SUBMISSION_BUDGET_SECONDS
     if outcome is not None:
         outcome["refresh"] = True
+    lifecycle_started = time.monotonic()
     worker.lifecycle_process_fills(row, ctx, cache, {oid})
+    lifecycle_elapsed = time.monotonic() - lifecycle_started
     worker.save_server_batch(rows)
+    worker.audit_grid_action("p2_processing_timing", oid=oid, coin=row.get("coin"),
+                             context_ms=round(context_elapsed * 1000, 1),
+                             lifecycle_ms=round(lifecycle_elapsed * 1000, 1),
+                             total_ms=round((time.monotonic() - started) * 1000, 1))
     return not any(
         isinstance(e, dict) and str(e.get("oid")) == str(oid)
         and (e.get("p2_replacement_intent") or e.get("replacement_pending") or e.get("status") == "active")
@@ -385,7 +489,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
 
 def process_one_locked(
     rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any] | None = None,
-    rate_guard=None, outcome: dict | None = None,
+    rate_guard=None, outcome: dict | None = None, runtime: dict | None = None,
 ) -> bool:
     """Process one queued job while the caller owns the shared state lock."""
     if not path.exists():
@@ -394,7 +498,7 @@ def process_one_locked(
     if job is None:
         return False
     try:
-        done = process_job_locked(rows, worker, path, job, outcome)
+        done = process_job_locked(rows, worker, path, job, outcome, runtime)
         delay = (P2_UNKNOWN_INTENT_RETRY_SECONDS if job.get("_unknown_intent_deferred")
                  else P2_UNKNOWN_OID_RETRY_SECONDS if job.get("_unknown_oid_deferred")
                  else incomplete_delay(int(job.get("attempts") or 0)))
@@ -427,13 +531,16 @@ def prepare_order_status(job: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: threading.Lock, rate_guard=None) -> None:
+def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: threading.Lock,
+             rate_guard=None, runtime: dict | None = None) -> None:
     import trail_worker as worker
     from hl_order import load_server_batch, server_batch_lock
     from simple_hyper.p2_coordination import periodic_waiting
     if rate_guard is None:
         from simple_hyper.rate_guard import RateGuard
         rate_guard = RateGuard()
+    if runtime is None:
+        runtime = {}
     while not stop.is_set():
         delay = rate_guard.remaining()
         if delay:
@@ -450,22 +557,23 @@ def consumer(stop: threading.Event, path: Path, prepared: dict, prepared_lock: t
                 job = inbox.claim(path)
                 if job is None:
                     continue
-                key = (job["network"], job["account"], job["oid"], job["revision"])
-                with prepared_lock:
-                    cached = prepared.get(key)
-                if cached and time.monotonic() - cached[0] < 15:
-                    job["prepared_status"] = cached[1]
-                else:
-                    status = prepare_order_status(job)
-                    rate_guard.record(False)
-                    job["prepared_status"] = status
+                if not stream_has_complete_evidence(worker, path, job):
+                    key = (job["network"], job["account"], job["oid"], job["revision"])
                     with prepared_lock:
-                        if len(prepared) > 1000:
-                            prepared.clear()
-                        prepared[key] = (time.monotonic(), status)
+                        cached = prepared.get(key)
+                    if cached and time.monotonic() - cached[0] < 15:
+                        job["prepared_status"] = cached[1]
+                    else:
+                        status = prepare_order_status(job)
+                        rate_guard.record(False)
+                        job["prepared_status"] = status
+                        with prepared_lock:
+                            if len(prepared) > 1000:
+                                prepared.clear()
+                            prepared[key] = (time.monotonic(), status)
                 if not periodic_waiting(path.parent / "p2-periodic.lock"):
                     with server_batch_lock(blocking=False) as acquired:
-                        if acquired and process_one_locked(load_server_batch(), worker, path, job, rate_guard):
+                        if acquired and process_one_locked(load_server_batch(), worker, path, job, rate_guard, runtime=runtime):
                             continue
                 inbox.settle(path, job, done=False, delay=0.5)
         except Exception as exc:
@@ -488,9 +596,11 @@ def run_stream(network: str, workers: int, path: Path) -> None:
         pass
     stop = threading.Event()
     prepared: dict = {}
+    # Access is serialized by server_batch_lock, including client reuse.
+    runtime: dict = {}
     prepared_lock = threading.Lock()
     rate_guard = RateGuard()
-    threads = [threading.Thread(target=consumer, args=(stop, path, prepared, prepared_lock, rate_guard), daemon=True)
+    threads = [threading.Thread(target=consumer, args=(stop, path, prepared, prepared_lock, rate_guard, runtime), daemon=True)
                for _ in range(workers)]
     for thread in threads:
         thread.start()

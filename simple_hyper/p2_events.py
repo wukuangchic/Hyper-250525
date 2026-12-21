@@ -34,6 +34,11 @@ def connect(path: Path) -> sqlite3.Connection:
             network TEXT NOT NULL, account TEXT NOT NULL, last_seen REAL NOT NULL DEFAULT 0,
             last_scan REAL NOT NULL DEFAULT 0, PRIMARY KEY(network, account)
         );
+        CREATE TABLE IF NOT EXISTS fill_evidence (
+            network TEXT NOT NULL, account TEXT NOT NULL, oid INTEGER NOT NULL,
+            revision INTEGER NOT NULL, confirmed_at REAL NOT NULL,
+            PRIMARY KEY(network, account, oid)
+        );
     """)
     return db
 
@@ -85,6 +90,7 @@ def event_identity(kind: str, payload: dict[str, Any]) -> str:
 def ingest(path: Path, network: str, account: str, kind: str, payloads: list[dict[str, Any]]) -> int:
     account = account.lower()
     count = 0
+    touched: set[int] = set()
     with connect(path) as db:
         for payload in payloads:
             if not isinstance(payload, dict):
@@ -111,7 +117,59 @@ def ingest(path: Path, network: str, account: str, kind: str, payloads: list[dic
                     revision=revision+1, done=0, next_at=0, last_error=NULL
             """, (network, account, oid))
             count += 1
+            touched.add(oid)
+        for oid in touched:
+            refresh_fill_evidence(db, network, account, oid)
     return count
+
+
+def refresh_fill_evidence(db: sqlite3.Connection, network: str, account: str, oid: int) -> None:
+    """Confirm complete exchange trades from the feed, without touching trading state."""
+    key = (network, account, oid)
+    rows = db.execute(
+        """SELECT kind,payload FROM events WHERE network=? AND account=? AND oid=?
+           ORDER BY received_at DESC""", key,
+    ).fetchall()
+    try:
+        orders = [json.loads(r["payload"]) for r in rows if r["kind"] == "order"]
+        orders.sort(key=lambda e: int(e.get("statusTimestamp") or 0), reverse=True)
+        event = orders[0] if orders else {}
+        order = event.get("order") or {}
+        original = Decimal(str(order.get("origSz")))
+        remaining = Decimal(str(order.get("sz")))
+        coin, side = order.get("coin"), order.get("side")
+        if (event.get("status") != "filled" or str(order.get("oid")) != str(oid)
+                or not coin or side not in {"A", "B"} or not original.is_finite()
+                or not remaining.is_finite() or original <= 0 or remaining != 0):
+            raise ValueError()
+        trades = {}
+        for r in rows:
+            if r["kind"] != "fill":
+                continue
+            fill = json.loads(r["payload"])
+            if (str(fill.get("oid")) != str(oid) or fill.get("coin") != coin
+                    or fill.get("side") != side or fill.get("tid") is None or fill.get("fee") is None):
+                raise ValueError()
+            size = Decimal(str(fill.get("sz")))
+            price = Decimal(str(fill.get("px")))
+            fee = Decimal(str(fill.get("fee")))
+            if not size.is_finite() or not price.is_finite() or not fee.is_finite() or size <= 0 or price <= 0:
+                raise ValueError()
+            tid = str(fill["tid"])
+            if tid in trades and trades[tid] != size:
+                raise ValueError()
+            trades[tid] = size
+        if not trades or sum(trades.values(), Decimal(0)) != original:
+            raise ValueError()
+    except (ValueError, TypeError, InvalidOperation, AttributeError, OverflowError):
+        db.execute("DELETE FROM fill_evidence WHERE network=? AND account=? AND oid=?", key)
+        return
+    revision = db.execute(
+        "SELECT revision FROM jobs WHERE network=? AND account=? AND oid=?", key,
+    ).fetchone()[0]
+    db.execute("""INSERT INTO fill_evidence VALUES(?,?,?,?,?)
+        ON CONFLICT(network,account,oid) DO UPDATE SET revision=excluded.revision""",
+               (*key, revision, time.time()))
 
 
 def claim(path: Path) -> dict[str, Any] | None:

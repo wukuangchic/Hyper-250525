@@ -69,6 +69,25 @@ class InboxTests(unittest.TestCase):
         inbox.settle(self.path, job, done=False, delay=0)
         self.assertIsNotNone(inbox.claim(self.path))
 
+    def test_complete_feed_evidence_is_persisted_and_partial_is_not(self):
+        update = {"order": {"oid": 9, "coin": "BTC", "side": "B",
+                            "origSz": "0.3", "sz": "0"}, "status": "filled",
+                  "statusTimestamp": 1234}
+        inbox.ingest(self.path, "mainnet", "a", "order", [update])
+        inbox.ingest(self.path, "mainnet", "a", "fill", [fill()])
+        with stream.closing(inbox.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fill_evidence").fetchone()[0], 0)
+        inbox.ingest(self.path, "mainnet", "a", "fill", [fill(tid=2, sz="0.2")])
+        with stream.closing(inbox.connect(self.path)) as db:
+            proof = db.execute("SELECT revision,confirmed_at FROM fill_evidence WHERE oid=9").fetchone()
+            self.assertIsNotNone(proof)
+            self.assertGreater(proof["confirmed_at"], 0)
+        job = inbox.claim(self.path)
+        self.assertTrue(stream.stream_has_complete_evidence(worker, self.path, job))
+        inbox.ingest(self.path, "mainnet", "a", "fill", [fill(tid=3, sz="0.1")])
+        with stream.closing(inbox.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fill_evidence").fetchone()[0], 0)
+
     def test_health_requires_matching_account_and_recent_full_scan(self):
         accounts = {("mainnet", "0xabc")}
         inbox.mark_health(self.path, "mainnet", "0xABC", connected=True)
@@ -162,6 +181,56 @@ class DurableSubmissionTests(unittest.TestCase):
 
 
 class LedgerAndDispatchTests(unittest.TestCase):
+    def test_already_committed_fill_does_not_write_ledger_twice(self):
+        source = {"oid": 9, "economic_chain_id": "chain"}
+        ctx = {"order_status_by_oid": {9: status()}}
+        cache = {"p2_event_raw_fills": [fill(sz="0.3")], "p2_committed_fill_oids": {9}}
+        with patch.object(stream, "record_fills_in_ledger") as record, \
+             patch.object(worker, "economic_chain_id", return_value="chain"):
+            self.assertTrue(worker.lifecycle_record_p2_fill({}, source, ctx, cache))
+        record.assert_not_called()
+
+    def test_reuses_clients_but_discards_account_snapshots(self):
+        runtime = {"_created_at": __import__("time").monotonic(), "clients": {
+            ("mainnet", 20, ""): ("info", None, "a", "s", {})},
+            "user_states": {"old": 1}, "open_orders": {"old": 2}, "fills": {"old": 3}}
+        rows = []
+        with patch.object(worker, "clear_info_cache") as clear:
+            result = stream.prepare_runtime_cache(worker, runtime, rows)
+        self.assertIs(result, runtime)
+        self.assertIn("clients", result)
+        for key in ("user_states", "open_orders", "fills"):
+            self.assertNotIn(key, result)
+        clear.assert_called_once_with("info")
+
+    def test_complete_event_skips_rest_and_records_before_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            update = {"order": {"oid": 9, "coin": "BTC", "side": "B",
+                                "origSz": "0.3", "sz": "0"}, "status": "filled",
+                      "statusTimestamp": 1234}
+            inbox.ingest(path, "mainnet", "a", "order", [update])
+            inbox.ingest(path, "mainnet", "a", "fill", [fill(sz="0.3")])
+            job = inbox.claim(path)
+            rows = [{"type": "grid", "status": "active", "coin": "BTC", "account": "a",
+                     "levels": [{"oid": 9, "status": "active", "side": "buy",
+                                 "size": "0.3", "economic_chain_id": "chain"}]}]
+            ctx = {"account": "a", "coin": "BTC", "open_oids": set(), "fills_by_oid": {}}
+            order = []
+            def context(*args):
+                order.append("context")
+                return ctx
+            with patch.object(stream, "local_ledger_fills", return_value=[]), \
+                 patch.object(stream, "prepare_order_status") as probe, \
+                 patch.object(stream, "record_fills_in_ledger", side_effect=lambda *a: order.append("ledger")), \
+                 patch.object(worker, "lifecycle_context", side_effect=context), \
+                 patch.object(worker, "save_server_batch"), patch.object(worker, "audit_grid_action"), \
+                 patch.object(worker, "lifecycle_process_fills", side_effect=lambda r, *a: r["levels"].clear()):
+                self.assertTrue(stream.stream_has_complete_evidence(worker, path, job))
+                self.assertTrue(stream.process_job_locked(rows, worker, path, job))
+            self.assertEqual(order, ["ledger", "context"])
+            probe.assert_not_called()
+
     def test_unknown_intent_does_not_build_context_or_resubmit(self):
         rows = [{"type": "grid", "status": "active", "coin": "BTC", "levels": [
             {"oid": 9, "status": "filled", "economic_chain_id": "chain",
@@ -207,10 +276,13 @@ class LedgerAndDispatchTests(unittest.TestCase):
             ctx = {"account": "a", "coin": "BTC", "open_oids": set(), "fills_by_oid": {}}
             outcome = {}
             with patch.object(stream, "local_ledger_fills", return_value=[]), \
+                 patch.object(stream, "record_fills_in_ledger") as record, \
                  patch.object(worker, "lifecycle_context", return_value=ctx), \
                  patch.object(worker, "save_server_batch"), \
+                 patch.object(worker, "audit_grid_action"), \
                  patch.object(worker, "lifecycle_process_fills", side_effect=lambda r, *a: r["levels"].clear()) as process:
                 self.assertTrue(stream.process_job_locked(rows, worker, path, job, outcome))
+            record.assert_called_once()
             self.assertTrue(outcome["refresh"])
             self.assertEqual(ctx["order_status_by_oid"][9]["order"]["status"], "filled")
             process.assert_called_once()
@@ -382,6 +454,7 @@ class LedgerAndDispatchTests(unittest.TestCase):
             with patch.object(worker, "lifecycle_context", return_value=ctx), \
                  patch.object(worker, "lifecycle_order_status_by_oid", return_value=status()), \
                  patch.object(worker, "save_server_batch"), \
+                 patch.object(worker, "audit_grid_action"), \
                  patch.object(worker, "lifecycle_process_fills", side_effect=lambda r, c, cache, ids: r["levels"].clear()) as process:
                 self.assertTrue(stream.process_job_locked(rows, worker, path, job))
                 self.assertEqual(Decimal(ctx["fills_by_oid"][9]["sz"]), Decimal("0.3"))

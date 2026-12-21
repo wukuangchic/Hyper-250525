@@ -9453,7 +9453,8 @@ def lifecycle_record_p2_fill(
         if not merged or decimal_or_none(merged.get("sz")) != expected:
             return False
         economic_chain_id(row, source)
-        record_fills_in_ledger(sys.modules[__name__], source, raw)
+        if oid not in cache.get("p2_committed_fill_oids", set()):
+            record_fills_in_ledger(sys.modules[__name__], source, raw)
         source["fill"] = merged
         cache.pop("lifecycle_economic_chain_accounting", None)
         cache.pop("lifecycle_economic_chain_fill_oids", None)
@@ -12993,24 +12994,30 @@ def run_once(*, discover_positions: bool = False) -> None:
         from simple_hyper.p2_events import has_ready
 
         path = inbox_path()
-        outcome: dict[str, Any] = {}
-        started = time.monotonic()
-        try:
-            processed = has_ready(path) and process_one_locked(
-                rows, sys.modules[__name__], path, outcome=outcome
-            )
-        except Exception as exc:
-            print(f"trail_worker: p2 inbox deferred={type(exc).__name__}")
-            return
-        if processed:
+        runtime = grid_cache.setdefault("p2_pump_runtime", {})
+        deadline = time.monotonic() + 5
+        for _ in range(3):
+            outcome: dict[str, Any] = {}
+            started = time.monotonic()
+            try:
+                processed = has_ready(path) and process_one_locked(
+                    rows, sys.modules[__name__], path, outcome=outcome, runtime=runtime
+                )
+            except Exception as exc:
+                print(f"trail_worker: p2 inbox deferred={type(exc).__name__}")
+                return
+            if not processed:
+                return
             grid_cache["p2_pump_count"] = int(grid_cache.get("p2_pump_count") or 0) + 1
             grid_cache["p2_pump_elapsed_ms"] = float(grid_cache.get("p2_pump_elapsed_ms") or 0) + (time.monotonic() - started) * 1000
-        if outcome.get("refresh"):
-            for name in ("open_orders", "user_states", "spot_user_states", "fills", "books", "mids",
-                         "lifecycle_economic_chain_accounting", "lifecycle_economic_chain_fill_oids"):
-                grid_cache.pop(name, None)
-            for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
-                clear_info_cache(info)
+            if outcome.get("refresh"):
+                for name in ("open_orders", "user_states", "spot_user_states", "fills", "books", "mids",
+                             "lifecycle_economic_chain_accounting", "lifecycle_economic_chain_fill_oids"):
+                    grid_cache.pop(name, None)
+                for info, _exchange, _account, _signer, _role in grid_cache.get("clients", {}).values():
+                    clear_info_cache(info)
+            if time.monotonic() >= deadline:
+                return
 
     def process_grid_index(index: int, label: str) -> None:
         nonlocal changed
@@ -13104,8 +13111,8 @@ def run_once(*, discover_positions: bool = False) -> None:
             # P5 only recenters queued P3 pairs; it has no active-order selection.
             for index in active_grid_indexes:
                 process_grid_index(index, f"grid {phase}")
-                if phase in {GRID_LIFECYCLE_PHASE_P2, GRID_LIFECYCLE_PHASE_P4,
-                             GRID_LIFECYCLE_PHASE_P7, GRID_LIFECYCLE_PHASE_P8}:
+                # Keep emergency P0 and the P3 pool uninterrupted.
+                if phase != GRID_LIFECYCLE_PHASE_P0:
                     pump_p2_events()
         if phase != GRID_LIFECYCLE_PHASE_P0:
             pump_p2_events()
@@ -13175,6 +13182,7 @@ def run_once(*, discover_positions: bool = False) -> None:
         clear_info_cache(info)
     for index in sorted(active_grid_indexes, key=lambda i: str(rows[i].get("coin") or "")):
         process_grid_index(index, "grid p11")
+        pump_p2_events()
         if grid_cache.get("p11_executed"):
             break
 
