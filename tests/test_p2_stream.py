@@ -162,6 +162,88 @@ class DurableSubmissionTests(unittest.TestCase):
 
 
 class LedgerAndDispatchTests(unittest.TestCase):
+    def test_unknown_intent_does_not_build_context_or_resubmit(self):
+        rows = [{"type": "grid", "status": "active", "coin": "BTC", "levels": [
+            {"oid": 9, "status": "filled", "economic_chain_id": "chain",
+             "p2_replacement_intent": {"cloid": "0x" + "1" * 32}}]}]
+        job = {"network": "mainnet", "account": "a", "oid": 9}
+        outcome = {}
+        with patch.object(stream, "prepare_order_status", return_value={"status": "unknownOid"}) as probe, \
+             patch.object(worker, "lifecycle_context") as context:
+            self.assertFalse(stream.process_job_locked(rows, worker, Path("unused"), job, outcome))
+        self.assertEqual(probe.call_args.args[0]["oid"], "0x" + "1" * 32)
+        self.assertTrue(job["_unknown_intent_deferred"])
+        self.assertFalse(outcome)
+        context.assert_not_called()
+
+    def test_terminal_event_rejects_wrong_side_size_and_newer_open_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            update = {"order": {"oid": 9, "coin": "BTC", "side": "B",
+                                "origSz": "0.3", "sz": "0"}, "status": "filled",
+                      "statusTimestamp": 1234}
+            inbox.ingest(path, "mainnet", "a", "order", [update])
+            job = inbox.claim(path)
+            row, source = {"coin": "BTC"}, {"side": "buy", "size": "0.3"}
+            self.assertIsNotNone(stream.terminal_event_status(worker, path, job, row, source))
+            self.assertIsNone(stream.terminal_event_status(worker, path, job, row, dict(source, side="sell")))
+            self.assertIsNone(stream.terminal_event_status(worker, path, job, row, dict(source, size="0.2")))
+            inbox.ingest(path, "mainnet", "a", "order", [dict(update, status="open", statusTimestamp=1235)])
+            self.assertIsNone(stream.terminal_event_status(worker, path, job, row, source))
+
+    def test_unknown_oid_with_complete_terminal_event_uses_existing_fill_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            update = {"order": {"oid": 9, "coin": "BTC", "side": "B",
+                                "origSz": "0.3", "sz": "0"}, "status": "filled",
+                      "statusTimestamp": 1234}
+            inbox.ingest(path, "mainnet", "a", "order", [update])
+            inbox.ingest(path, "mainnet", "a", "fill", [fill(sz="0.3")])
+            job = inbox.claim(path)
+            job["prepared_status"] = {"status": "unknownOid"}
+            rows = [{"type": "grid", "status": "active", "coin": "BTC", "account": "a",
+                     "levels": [{"oid": 9, "status": "active", "side": "buy",
+                                 "size": "0.3", "economic_chain_id": "chain"}]}]
+            ctx = {"account": "a", "coin": "BTC", "open_oids": set(), "fills_by_oid": {}}
+            outcome = {}
+            with patch.object(stream, "local_ledger_fills", return_value=[]), \
+                 patch.object(worker, "lifecycle_context", return_value=ctx), \
+                 patch.object(worker, "save_server_batch"), \
+                 patch.object(worker, "lifecycle_process_fills", side_effect=lambda r, *a: r["levels"].clear()) as process:
+                self.assertTrue(stream.process_job_locked(rows, worker, path, job, outcome))
+            self.assertTrue(outcome["refresh"])
+            self.assertEqual(ctx["order_status_by_oid"][9]["order"]["status"], "filled")
+            process.assert_called_once()
+
+    def test_unknown_oid_without_complete_evidence_defers_without_context_or_refresh(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "inbox.sqlite3"
+            update = {"order": {"oid": 9, "coin": "BTC", "side": "B",
+                                "origSz": "0.3", "sz": "0"}, "status": "filled",
+                      "statusTimestamp": 1234}
+            inbox.ingest(path, "mainnet", "a", "order", [update])
+            inbox.ingest(path, "mainnet", "a", "fill", [fill(sz="0.1")])
+            job = inbox.claim(path)
+            job["prepared_status"] = {"status": "unknownOid"}
+            rows = [{"type": "grid", "status": "active", "coin": "BTC", "levels": [
+                {"oid": 9, "status": "active", "side": "buy", "size": "0.3",
+                 "economic_chain_id": "chain"}]}]
+            outcome = {}
+            with patch.object(stream, "local_ledger_fills", return_value=[]), \
+                 patch.object(worker, "lifecycle_context") as context:
+                self.assertFalse(stream.process_job_locked(rows, worker, path, job, outcome))
+                context.assert_not_called()
+                self.assertTrue(job["_unknown_oid_deferred"])
+                self.assertFalse(outcome)
+                stream.process_one_locked(rows, worker, path, job, outcome=outcome)
+            with stream.closing(stream.sqlite3.connect(path)) as db:
+                done, delay, error = db.execute(
+                    "SELECT done,next_at-?,last_error FROM jobs WHERE oid=9",
+                    (__import__("time").time(),)).fetchone()
+            self.assertEqual(done, 0)
+            self.assertGreater(delay, 3500)
+            self.assertEqual(error, "unknown_oid_evidence_incomplete")
+
     def test_repair_window_widens_and_respects_order_creation(self):
         now = 100_000_000
         response = status()
@@ -261,6 +343,7 @@ class LedgerAndDispatchTests(unittest.TestCase):
             path = Path(directory) / "inbox.sqlite3"
             inbox.ingest(path, "mainnet", "a", "fill", [fill()])
             job = inbox.claim(path)
+            job["prepared_status"] = status()
             info = Mock()
             info.user_fills_by_time.return_value = [fill()]
             ctx = {"account": "a", "coin": "BTC", "info": info, "open_oids": set(), "fills_by_oid": {}}
@@ -277,6 +360,7 @@ class LedgerAndDispatchTests(unittest.TestCase):
             path = Path(directory) / "inbox.sqlite3"
             inbox.ingest(path, "mainnet", "a", "fill", [fill()])
             job = inbox.claim(path)
+            job["prepared_status"] = status("open", "0.3", "0.2")
             ctx = {"account": "a", "coin": "BTC", "open_oids": {9}, "fills_by_oid": {}}
             rows = [{"type": "grid", "status": "active", "levels": [
                 {"oid": 9, "status": "active", "economic_chain_id": "chain"}]}]
@@ -291,6 +375,7 @@ class LedgerAndDispatchTests(unittest.TestCase):
             path = Path(directory) / "inbox.sqlite3"
             inbox.ingest(path, "mainnet", "a", "fill", [fill(), fill(tid=2, sz="0.2", px="103")])
             job = inbox.claim(path)
+            job["prepared_status"] = status()
             ctx = {"account": "a", "coin": "BTC", "open_oids": set(), "fills_by_oid": {}}
             rows = [{"type": "grid", "status": "active", "levels": [
                 {"oid": 9, "status": "active", "economic_chain_id": "chain"}]}]

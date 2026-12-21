@@ -12993,12 +12993,19 @@ def run_once(*, discover_positions: bool = False) -> None:
         from simple_hyper.p2_events import has_ready
 
         path = inbox_path()
+        outcome: dict[str, Any] = {}
+        started = time.monotonic()
         try:
-            processed = has_ready(path) and process_one_locked(rows, sys.modules[__name__], path)
+            processed = has_ready(path) and process_one_locked(
+                rows, sys.modules[__name__], path, outcome=outcome
+            )
         except Exception as exc:
             print(f"trail_worker: p2 inbox deferred={type(exc).__name__}")
             return
         if processed:
+            grid_cache["p2_pump_count"] = int(grid_cache.get("p2_pump_count") or 0) + 1
+            grid_cache["p2_pump_elapsed_ms"] = float(grid_cache.get("p2_pump_elapsed_ms") or 0) + (time.monotonic() - started) * 1000
+        if outcome.get("refresh"):
             for name in ("open_orders", "user_states", "spot_user_states", "fills", "books", "mids",
                          "lifecycle_economic_chain_accounting", "lifecycle_economic_chain_fill_oids"):
                 grid_cache.pop(name, None)
@@ -13207,6 +13214,11 @@ def run_once(*, discover_positions: bool = False) -> None:
             "trail_worker: p9 manual_p3_inbox "
             f"imported={len(inbox_details)} recovered={len(inbox_applied) - len(inbox_details)} "
             f"rejected={len(inbox_rejected)} deferred={len(inbox_retries)} settled={inbox_settled}"
+        )
+    if grid_cache.get("p2_pump_count"):
+        print(
+            f"trail_worker: p2_pump count={grid_cache['p2_pump_count']} "
+            f"elapsed_ms={grid_cache['p2_pump_elapsed_ms']:.1f}"
         )
     emit_worker_api_stats(grid_cache)
 

@@ -196,6 +196,56 @@ def expected_fill_size(worker: Any, response: Any) -> Any:
     return None
 
 
+P2_UNKNOWN_OID_RETRY_SECONDS = 3600
+P2_UNKNOWN_INTENT_RETRY_SECONDS = 300
+
+
+def terminal_event_status(worker: Any, path: Path, job: dict, row: dict, source: dict) -> dict | None:
+    """Use a matching durable order update only when it proves terminal size."""
+    from contextlib import closing
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            records = db.execute(
+                """SELECT payload FROM events WHERE network=? AND account=? AND oid=?
+                   AND kind='order' ORDER BY received_at DESC""",
+                (job["network"], job["account"].lower(), job["oid"]),
+            ).fetchall()
+        events = [json.loads(payload) for (payload,) in records]
+        events.sort(key=lambda e: int(e.get("statusTimestamp") or 0), reverse=True)
+        for event in events:
+            order = event.get("order") or {}
+            if not isinstance(order, dict) or str(order.get("oid")) != str(job["oid"]):
+                continue
+            if not worker.fill_matches_coin(str(order.get("coin") or ""), str(row.get("coin") or "")):
+                continue
+            side = str(source.get("side") or "").lower()
+            event_side = str(order.get("side") or "").upper()
+            if side not in {"buy", "sell"} or event_side != ("B" if side == "buy" else "A"):
+                return None
+            status = str(event.get("status") or "")
+            response = {"status": "order", "order": {
+                "status": status, "order": order, "statusTimestamp": event.get("statusTimestamp"),
+            }}
+            original = worker.decimal_or_none(order.get("origSz"))
+            remaining = worker.decimal_or_none(order.get("sz"))
+            if (original is None or remaining is None or not original.is_finite()
+                    or not remaining.is_finite() or original <= 0 or remaining < 0
+                    or remaining > original):
+                return None
+            source_size = worker.decimal_or_none(source.get("size"))
+            if source_size is None or not source_size.is_finite() or source_size != original:
+                return None
+            if status.lower() == "filled" and remaining != 0:
+                return None
+            if status.lower() == "filled" or worker.grid_order_status_is_cancelled(response):
+                return response
+            # The latest update is not terminal. Older updates cannot override it.
+            return None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    return None
+
+
 def record_fills_in_ledger(worker: Any, source: dict[str, Any], fills: list[dict[str, Any]]) -> None:
     """Commit the actual trades before creating their replacement."""
     from grid_economic_ledger import (
@@ -223,7 +273,8 @@ def record_fills_in_ledger(worker: Any, source: dict[str, Any], fills: list[dict
         db.close()
 
 
-def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any]) -> bool:
+def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any],
+                       outcome: dict | None = None) -> bool:
     """Caller holds server_batch_lock. Return False when evidence is incomplete."""
     oid = int(job["oid"])
     matches = []
@@ -240,8 +291,39 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     if len(matches) != 1:
         raise ValueError("multiple local entries for exchange oid")
     row, source = matches[0]
+    if row.get("account") and str(row["account"]).lower() != str(job["account"]).lower():
+        raise ValueError("event account does not match configured trading account")
     if not str(source.get("economic_chain_id") or "").strip():
         return False  # The scheduled worker performs the normal lineage backfill.
+    response = None
+    used_terminal_event = False
+    intent = source.get("p2_replacement_intent")
+    if isinstance(intent, dict) and intent.get("cloid"):
+        intent_status = prepare_order_status(dict(job, oid=str(intent["cloid"])))
+        if str(intent_status.get("status") or "").lower() == "unknownoid":
+            job["_unknown_intent_deferred"] = True
+            return False  # An unknown client ID never authorizes another submission.
+    else:
+        response = job.get("prepared_status")
+        if not isinstance(response, dict):
+            response = prepare_order_status(job)
+        if str(response.get("status") or "").lower() == "unknownoid":
+            fallback = terminal_event_status(worker, path, job, row, source)
+            expected = expected_fill_size(worker, fallback)
+            fills = inbox.fills_for(path, job) + local_ledger_fills(worker, oid, str(row.get("coin") or ""))
+            side = "B" if source.get("side") == "buy" else "A"
+            fills = [f for f in fills if str(f.get("oid")) == str(oid)
+                     and str(f.get("side") or "").upper() == side
+                     and worker.fill_matches_coin(str(f.get("coin") or ""), str(row.get("coin") or ""))]
+            aggregate = inbox.aggregate_fills(fills)
+            actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
+            if fallback is None or expected is None or expected <= 0 or actual != expected:
+                job["_unknown_oid_deferred"] = True
+                return False
+            response = fallback
+            used_terminal_event = True
+        if worker.grid_order_status_name(response).lower() in {"open", "resting", "triggered"} and not source.get("replacement_pending"):
+            return True
     cache = {
         "grid_rows": rows, "grid_action_phase": worker.GRID_LIFECYCLE_PHASE_P2,
         "p2_durable_submissions": True, "p2_event_fills": {}, "p2_shared_leverage": True,
@@ -249,12 +331,13 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     ctx = worker.lifecycle_context(row, cache)
     if str(ctx["account"]).lower() != job["account"].lower():
         raise ValueError("event account does not match configured trading account")
-    if isinstance(job.get("prepared_status"), dict):
-        ctx.setdefault("order_status_by_oid", {})[oid] = job["prepared_status"]
+    if response is not None:
+        ctx.setdefault("order_status_by_oid", {})[oid] = response
     if source.get("p2_replacement_intent"):
+        if outcome is not None:
+            outcome["refresh"] = True
         changed = worker.lifecycle_reconcile_p2_intents(row, ctx, cache, {oid})
         return bool(changed) and not source.get("p2_replacement_intent")
-    response = worker.lifecycle_order_status_by_oid(ctx, oid)
     status = worker.grid_order_status_name(response).lower()
     if status in {"open", "resting", "triggered"}:
         return True  # A later terminal update or the periodic scan handles it.
@@ -265,6 +348,11 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
         return True  # Cancellation handling remains with the periodic P2 scan.
     fills = inbox.fills_for(path, job)
     fills += local_ledger_fills(worker, oid, ctx["coin"])
+    fills = [f for f in fills if str(f.get("oid")) == str(oid)
+             and worker.fill_matches_coin(str(f.get("coin") or ""), ctx["coin"])]
+    if used_terminal_event:
+        side = "B" if source.get("side") == "buy" else "A"
+        fills = [f for f in fills if str(f.get("side") or "").upper() == side]
     aggregate = inbox.aggregate_fills(fills)
     actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
     if actual != expected:
@@ -284,6 +372,8 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     if oid in ctx["open_oids"]:
         return False
     cache["p2_submit_deadline"] = time.monotonic() + P2_REALTIME_SUBMISSION_BUDGET_SECONDS
+    if outcome is not None:
+        outcome["refresh"] = True
     worker.lifecycle_process_fills(row, ctx, cache, {oid})
     worker.save_server_batch(rows)
     return not any(
@@ -295,7 +385,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
 
 def process_one_locked(
     rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any] | None = None,
-    rate_guard=None,
+    rate_guard=None, outcome: dict | None = None,
 ) -> bool:
     """Process one queued job while the caller owns the shared state lock."""
     if not path.exists():
@@ -304,8 +394,14 @@ def process_one_locked(
     if job is None:
         return False
     try:
-        done = process_job_locked(rows, worker, path, job)
-        inbox.settle(path, job, done=done, delay=0 if done else incomplete_delay(int(job.get("attempts") or 0)))
+        done = process_job_locked(rows, worker, path, job, outcome)
+        delay = (P2_UNKNOWN_INTENT_RETRY_SECONDS if job.get("_unknown_intent_deferred")
+                 else P2_UNKNOWN_OID_RETRY_SECONDS if job.get("_unknown_oid_deferred")
+                 else incomplete_delay(int(job.get("attempts") or 0)))
+        inbox.settle(path, job, done=done, delay=0 if done else delay,
+                     error=("unknown_intent_cloid" if job.get("_unknown_intent_deferred")
+                            else "unknown_oid_evidence_incomplete" if job.get("_unknown_oid_deferred")
+                            else None))
     except Exception as exc:
         # Do not include payloads, credentials or signed requests in errors.
         label = retry_label(exc)
