@@ -8028,6 +8028,12 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         clients[client_key] = build_worker_clients(cache, network, timeout, raw_coin)
     info, exchange, account, _signer, _role = clients[client_key]
     coin, asset = lifecycle_resolve_perp_asset(row, cache, info, network, dex)
+    trading_info = info
+    if phase == GRID_LIFECYCLE_PHASE_P2 and cache.get("p2_parallel_context"):
+        from simple_hyper.p2_context import prefetch_context
+
+        info, read_timings = prefetch_context(info, account, dex)
+        cache["p2_context_read_ms"] = read_timings
     now = int(time.time()) if phase == GRID_LIFECYCLE_PHASE_P11 else int(cache.setdefault("now", int(time.time())))
     precheck_action_limit(info, account, cache, network, now)
     needs_mid = phase in {
@@ -8152,7 +8158,7 @@ def lifecycle_context(row: dict[str, Any], cache: dict[str, Any]) -> dict[str, A
         "cache": cache,
         "network": network,
         "dex": dex,
-        "info": info,
+        "info": trading_info,
         "exchange": exchange,
         "account": account,
         "coin": coin,

@@ -423,6 +423,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     }
     if runtime is not None:
         cache = prepare_runtime_cache(worker, runtime, rows)
+    cache["p2_parallel_context"] = True
     context_started = time.monotonic()
     ctx = worker.lifecycle_context(row, cache)
     context_elapsed = time.monotonic() - context_started
@@ -478,6 +479,7 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     worker.save_server_batch(rows)
     worker.audit_grid_action("p2_processing_timing", oid=oid, coin=row.get("coin"),
                              context_ms=round(context_elapsed * 1000, 1),
+                             context_read_ms=cache.get("p2_context_read_ms", {}),
                              lifecycle_ms=round(lifecycle_elapsed * 1000, 1),
                              total_ms=round((time.monotonic() - started) * 1000, 1))
     return not any(
