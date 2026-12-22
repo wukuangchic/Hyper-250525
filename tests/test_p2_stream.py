@@ -1,5 +1,6 @@
 import concurrent.futures
 import copy
+import sqlite3
 import tempfile
 import unittest
 from decimal import Decimal
@@ -29,6 +30,34 @@ class InboxTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "events.sqlite3"
+
+    def test_inbox_operations_close_connections(self):
+        connections = []
+        connect = inbox.connect
+
+        def tracked_connect(path):
+            db = connect(path)
+            connections.append(db)
+            return db
+
+        with patch.object(inbox, "connect", side_effect=tracked_connect):
+            inbox.mark_health(self.path, "mainnet", "a", connected=True)
+            inbox.mark_full_scan(self.path, {("mainnet", "a")})
+            self.assertTrue(inbox.scan_can_wait(self.path, {("mainnet", "a")}))
+            inbox.ingest(self.path, "mainnet", "a", "fill", [fill()])
+            job = inbox.claim(self.path)
+            inbox.fills_for(self.path, job)
+            inbox.settle(self.path, job, done=True)
+            with self.assertRaises(ValueError):
+                with inbox.session(self.path) as db:
+                    db.execute("DELETE FROM events")
+                    raise ValueError("rollback")
+
+        self.assertGreater(len(connections), 5)
+        for db in connections:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        self.assertEqual(len(inbox.fills_for(self.path, job)), 1)
 
     def test_duplicate_and_revision_during_lease(self):
         self.assertEqual(inbox.ingest(self.path, "mainnet", "0xABC", "fill", [fill(), fill()]), 1)

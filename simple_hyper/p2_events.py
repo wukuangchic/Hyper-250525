@@ -6,17 +6,19 @@ import json
 import sqlite3
 import time
 import uuid
+from contextlib import closing, contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def connect(path: Path) -> sqlite3.Connection:
     db = sqlite3.connect(path, timeout=15)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA busy_timeout=15000")
-    db.executescript("""
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA busy_timeout=15000")
+        db.executescript("""
         CREATE TABLE IF NOT EXISTS events (
             event_id TEXT PRIMARY KEY, network TEXT NOT NULL, account TEXT NOT NULL,
             oid INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL,
@@ -39,12 +41,22 @@ def connect(path: Path) -> sqlite3.Connection:
             revision INTEGER NOT NULL, confirmed_at REAL NOT NULL,
             PRIMARY KEY(network, account, oid)
         );
-    """)
+        """)
+    except BaseException:
+        db.close()
+        raise
     return db
 
 
+@contextmanager
+def session(path: Path) -> Iterator[sqlite3.Connection]:
+    """Commit or roll back the transaction and always close the connection."""
+    with closing(connect(path)) as db, db:
+        yield db
+
+
 def mark_health(path: Path, network: str, account: str, *, connected: bool) -> None:
-    with connect(path) as db:
+    with session(path) as db:
         db.execute("""INSERT INTO stream_health(network,account,last_seen) VALUES(?,?,?)
             ON CONFLICT(network,account) DO UPDATE SET last_seen=excluded.last_seen,
                 last_scan=CASE WHEN excluded.last_seen=0 THEN 0 ELSE last_scan END""",
@@ -56,7 +68,7 @@ def scan_can_wait(path: Path, accounts: set[tuple[str, str]]) -> bool:
     if not accounts or not path.exists() or any(not account for _, account in accounts):
         return False
     try:
-        with connect(path) as db:
+        with session(path) as db:
             now = time.time()
             for network, account in accounts:
                 row = db.execute("SELECT last_seen,last_scan FROM stream_health WHERE network=? AND account=?",
@@ -71,7 +83,7 @@ def scan_can_wait(path: Path, accounts: set[tuple[str, str]]) -> bool:
 def mark_full_scan(path: Path, accounts: set[tuple[str, str]]) -> None:
     if not path.exists():
         return
-    with connect(path) as db:
+    with session(path) as db:
         for network, account in accounts:
             if account:
                 db.execute("UPDATE stream_health SET last_scan=? WHERE network=? AND account=?",
@@ -91,7 +103,7 @@ def ingest(path: Path, network: str, account: str, kind: str, payloads: list[dic
     account = account.lower()
     count = 0
     touched: set[int] = set()
-    with connect(path) as db:
+    with session(path) as db:
         for payload in payloads:
             if not isinstance(payload, dict):
                 continue
@@ -174,7 +186,7 @@ def refresh_fill_evidence(db: sqlite3.Connection, network: str, account: str, oi
 
 def claim(path: Path) -> dict[str, Any] | None:
     now, token = time.time(), uuid.uuid4().hex
-    with connect(path) as db:
+    with session(path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""
             SELECT * FROM jobs WHERE done=0 AND next_at<=? AND lease_until<=?
@@ -201,7 +213,7 @@ def has_ready(path: Path) -> bool:
 
 
 def settle(path: Path, job: dict[str, Any], *, done: bool, delay: float = 0, error: str | None = None) -> None:
-    with connect(path) as db:
+    with session(path) as db:
         # A new event received during processing must remain eligible.
         db.execute("""
             UPDATE jobs SET done=CASE WHEN revision=? THEN ? ELSE 0 END,
@@ -213,7 +225,7 @@ def settle(path: Path, job: dict[str, Any], *, done: bool, delay: float = 0, err
 
 
 def fills_for(path: Path, job: dict[str, Any]) -> list[dict[str, Any]]:
-    with connect(path) as db:
+    with session(path) as db:
         rows = db.execute("""
             SELECT payload FROM events WHERE network=? AND account=? AND oid=? AND kind='fill'
         """, (job["network"], job["account"], job["oid"])).fetchall()

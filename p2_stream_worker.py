@@ -592,7 +592,7 @@ def run_stream(network: str, workers: int, path: Path) -> None:
     from hyperliquid.utils import constants
     from simple_hyper.rate_guard import RateGuard
 
-    with inbox.connect(path):
+    with inbox.session(path):
         pass
     stop = threading.Event()
     prepared: dict = {}
