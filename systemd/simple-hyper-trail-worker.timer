@@ -1,8 +1,8 @@
 [Unit]
-Description=Run Simple-Hyper trail/grid worker every minute
+Description=Run Simple-Hyper trail/grid worker every five minutes
 
 [Timer]
-OnCalendar=*-*-* *:*:00
+OnCalendar=*-*-* *:00/5:00
 AccuracySec=1s
 Persistent=false
 Unit=simple-hyper-trail-worker-dispatch.service
