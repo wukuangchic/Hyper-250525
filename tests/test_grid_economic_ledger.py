@@ -313,6 +313,12 @@ class GridEconomicLedgerTests(unittest.TestCase):
                     for item in chain_summaries(connection)
                 }
                 self.assertEqual(set(summaries), {"root_1", "root_2"})
+                for chain, expected in summaries.items():
+                    oids = {}
+                    self.assertEqual(chain_summaries(connection, target_chain=chain, fill_oids=oids), [expected])
+                    self.assertEqual(set(oids), {chain})
+                    self.assertEqual(len(oids[chain]), expected["oid_count"])
+                self.assertEqual(chain_summaries(connection, target_chain="missing"), [])
                 self.assertTrue(summaries["root_1"]["flat"])
                 self.assertEqual(summaries["root_1"]["cash_flow"], "4.0")
                 self.assertEqual(

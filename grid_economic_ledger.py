@@ -717,7 +717,8 @@ def p5_debt_transfer_adjustments_from_actions(
     return p5_debt_transfer_adjustments_from_records(records)
 
 
-def chain_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+def chain_summaries(connection: sqlite3.Connection, *, target_chain: str | None = None,
+                    fill_oids: dict[str, set[str]] | None = None) -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     allocations_by_oid: dict[str, list[sqlite3.Row]] = defaultdict(list)
     allocation_table_exists = connection.execute(
@@ -726,34 +727,36 @@ def chain_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
         WHERE type = 'table' AND name = 'fill_chain_allocations'
         """
     ).fetchone() is not None
+    where = "(economic_chain_id IS NOT NULL AND economic_chain_id != '')"
+    params = {}
+    if target_chain is not None:
+        where = "economic_chain_id = :chain"
+        params["chain"] = target_chain
     if allocation_table_exists:
+        # Keep all sibling weights for every bundle containing this chain.
+        allocation_where = ""
+        if target_chain is not None:
+            relevant = "SELECT source_oid FROM fill_chain_allocations WHERE economic_chain_id = :chain"
+            allocation_where = f"WHERE source_oid IN ({relevant})"
+            where = (f"({where} AND NOT EXISTS (SELECT 1 FROM fill_chain_allocations "
+                     f"WHERE source_oid = fills.oid)) OR oid IN ({relevant})")
+        else:
+            where += " OR EXISTS (SELECT 1 FROM fill_chain_allocations WHERE source_oid = fills.oid)"
         for allocation in connection.execute(
-            """
+            f"""
             SELECT source_oid, economic_chain_id, allocation_size
-            FROM fill_chain_allocations
+            FROM fill_chain_allocations {allocation_where}
             ORDER BY source_oid, economic_chain_id
-            """
+            """, params
         ):
             allocations_by_oid[str(allocation["source_oid"])].append(allocation)
-    allocation_filter = (
-        """
-           OR EXISTS (
-                SELECT 1 FROM fill_chain_allocations
-                WHERE fill_chain_allocations.source_oid = fills.oid
-           )
-        """
-        if allocation_table_exists
-        else ""
-    )
     rows = connection.execute(
         f"""
         SELECT economic_chain_id, origin_action, time_ms, side, px, sz, fee,
                closed_pnl, coin, oid
-        FROM fills
-        WHERE (economic_chain_id IS NOT NULL AND economic_chain_id != '')
-        {allocation_filter}
+        FROM fills WHERE {where}
         ORDER BY economic_chain_id, time_ms, fill_key
-        """
+        """, params
     )
     for row in rows:
         oid = str(row["oid"] or "")
@@ -777,6 +780,10 @@ def chain_summaries(connection: sqlite3.Connection) -> list[dict[str, Any]]:
                 pieces.append((chain_id, Decimal("1")))
 
         for chain_id, ratio in pieces:
+            if target_chain is not None and chain_id != target_chain:
+                continue
+            if fill_oids is not None and row["oid"] is not None:
+                fill_oids.setdefault(chain_id, set()).add(oid)
             item = grouped.setdefault(
                 chain_id,
                 {

@@ -7380,7 +7380,10 @@ def lifecycle_chain_accounting_for_order(
     chain_id = str(order.get("economic_chain_id") or "").strip()
     if not chain_id or cache is None:
         return None
-    if "lifecycle_economic_chain_accounting" not in cache:
+    target = chain_id if cache.get("p2_parallel_context") else None
+    if ("lifecycle_economic_chain_accounting" not in cache
+            or cache.get("accounting_target_chain") != target):
+        cache["accounting_target_chain"] = target
         metrics_map: dict[str, dict[str, Any]] | None = None
         fill_oids_by_chain: dict[str, set[str]] | None = None
         if ECONOMIC_LEDGER_DB_PATH.is_file():
@@ -7395,7 +7398,9 @@ def lifecycle_chain_accounting_for_order(
                 )
                 connection.row_factory = sqlite3.Row
                 try:
-                    summaries = chain_summaries(connection)
+                    connection.execute("BEGIN")
+                    fill_oids_by_chain = {}
+                    summaries = chain_summaries(connection, target_chain=target, fill_oids=fill_oids_by_chain)
                     metrics_map = {
                         str(summary["economic_chain_id"]): {
                             "net_size": decimal_or_none(summary.get("net_size")) or Decimal("0"),
@@ -7416,6 +7421,9 @@ def lifecycle_chain_accounting_for_order(
                         ECONOMIC_LEDGER_DB_PATH.parent / "p0-pool.sqlite3"
                     )
                     for pool_chain_id, qty, side, price, fee, total, _oid, time_ms in pool_allocations:
+                        if target is not None and pool_chain_id != target:
+                            continue
+                        fill_oids_by_chain.setdefault(pool_chain_id, set()).add(str(_oid))
                         # Pool executions are deliberately not mapped to a chain in
                         # the ordinary fill ledger. Only claimed quantities count.
                         summary = metrics_map.setdefault(pool_chain_id, {
@@ -7440,6 +7448,8 @@ def lifecycle_chain_accounting_for_order(
                         )
                     )
                     for transfer_chain_id, adjustment in state_adjustments.items():
+                        if target is not None and transfer_chain_id != target:
+                            continue
                         summary = metrics_map.setdefault(
                             transfer_chain_id,
                             {
@@ -7452,30 +7462,6 @@ def lifecycle_chain_accounting_for_order(
                             },
                         )
                         summary["debt_transfer_net"] += adjustment
-                    allocated_oids: dict[str, set[str]] = {}
-                    has_allocation_table = connection.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fill_chain_allocations'"
-                    ).fetchone() is not None
-                    if has_allocation_table:
-                        for allocation in connection.execute(
-                            "SELECT source_oid, economic_chain_id FROM fill_chain_allocations"
-                        ):
-                            allocated_oids.setdefault(str(allocation[0]), set()).add(
-                                str(allocation[1])
-                            )
-                    fill_oids_by_chain = {}
-                    for pool_chain_id, _qty, _side, _price, _fee, _total, oid, _time in pool_allocations:
-                        fill_oids_by_chain.setdefault(pool_chain_id, set()).add(str(oid))
-                    for fill in connection.execute(
-                        "SELECT oid, economic_chain_id FROM fills WHERE oid IS NOT NULL"
-                    ):
-                        oid = str(fill[0])
-                        allocated_chain_ids = allocated_oids.get(oid)
-                        chain_ids = allocated_chain_ids or (
-                            {str(fill[1])} if fill[1] else set()
-                        )
-                        for fill_chain_id in chain_ids:
-                            fill_oids_by_chain.setdefault(fill_chain_id, set()).add(oid)
                 finally:
                     connection.close()
             except Exception as exc:
