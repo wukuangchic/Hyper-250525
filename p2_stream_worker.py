@@ -403,6 +403,9 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
             used_terminal_event = True
         if worker.grid_order_status_name(response).lower() in {"open", "resting", "triggered"} and not source.get("replacement_pending"):
             return True
+    cutoff = job.get("_periodic_cutoff")
+    if cutoff is not None and inbox.after_cutoff(path, job["network"], job["account"], oid, cutoff, response):
+        return False
     ledger_committed = False
     if (evidence and worker.grid_order_status_name(evidence[0]).lower() == "filled"
             and row.get("account") and source.get("status") == "active" and not source.get("replacement_pending")):
@@ -466,6 +469,8 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
         actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
     if aggregate is None or actual != expected:
         return False
+    if cutoff is not None and inbox.after_cutoff(path, job["network"], job["account"], oid, cutoff, response, aggregate):
+        return False
     ctx["fills_by_oid"][oid] = aggregate
     cache["p2_event_raw_fills"] = fills
     if oid in ctx["open_oids"]:
@@ -501,14 +506,17 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
 def process_one_locked(
     rows: list[dict[str, Any]], worker: Any, path: Path, job: dict[str, Any] | None = None,
     rate_guard=None, outcome: dict | None = None, runtime: dict | None = None,
+    cutoff: float | None = None,
 ) -> bool:
     """Process one queued job while the caller owns the shared state lock."""
     if not path.exists():
         return False
-    job = job or inbox.claim(path)
+    job = job or inbox.claim(path, cutoff=cutoff)
     if job is None:
         return False
     try:
+        if cutoff is not None:
+            job["_periodic_cutoff"] = cutoff
         done = process_job_locked(rows, worker, path, job, outcome, runtime)
         delay = (P2_UNKNOWN_INTENT_RETRY_SECONDS if job.get("_unknown_intent_deferred")
                  else P2_UNKNOWN_OID_RETRY_SECONDS if job.get("_unknown_oid_deferred")

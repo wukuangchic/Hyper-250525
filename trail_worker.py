@@ -9377,6 +9377,8 @@ def lifecycle_reconcile_p2_intents(
         intent = source.get("p2_replacement_intent")
         if not isinstance(intent, dict) or not intent.get("cloid"):
             continue
+        if periodic_p2_deferred(ctx, cache, source.get("oid")):
+            continue
         try:
             response = ctx["info"].query_order_by_cloid(
                 ctx["account"], Cloid.from_str(str(intent["cloid"]))
@@ -9465,6 +9467,15 @@ def p2_stage(cache, name):
         timings[name] = round(timings.get(name, 0) + (time.monotonic() - started) * 1000, 1)
 
 
+def periodic_p2_deferred(ctx, cache, oid, status=None, fill=None):
+    cutoff = cache.get("p2_cutoff")
+    if cutoff is None:
+        return False
+    from simple_hyper.p2_events import after_cutoff
+    from p2_stream_worker import inbox_path
+    return after_cutoff(inbox_path(), ctx["network"], ctx["account"], oid, cutoff, status, fill)
+
+
 def lifecycle_process_fills(
     row: dict[str, Any],
     ctx: dict[str, Any],
@@ -9485,6 +9496,8 @@ def lifecycle_process_fills(
         if is_reconciled_history(entry):
             continue
         if bool(entry.get("replacement_pending")):
+            if periodic_p2_deferred(ctx, cache, entry.get("oid"), fill=entry.get("fill")):
+                continue
             with p2_stage(cache, "chain"):
                 net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
             net_size_before_by_entry[id(entry)] = net_size_before
@@ -9506,9 +9519,13 @@ def lifecycle_process_fills(
             oid = int(entry.get("oid"))
         except (TypeError, ValueError):
             continue
-        if oid in ctx["open_oids"]:
+        if oid in ctx["open_oids"] or periodic_p2_deferred(ctx, cache, oid):
             continue
         fill = ctx["fills_by_oid"].get(oid)
+        if cache.get("p2_cutoff") is not None and fill is None:
+            terminal = lifecycle_order_status_by_oid(ctx, oid)
+            if periodic_p2_deferred(ctx, cache, oid, terminal):
+                continue
         with p2_stage(cache, "chain"):
             net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
         net_size_before_by_entry[id(entry)] = net_size_before
@@ -9522,10 +9539,14 @@ def lifecycle_process_fills(
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
             order_status = lifecycle_order_status_by_oid(ctx, oid)
+        if periodic_p2_deferred(ctx, cache, oid, order_status, fill):
+            continue
         if fill is None and order_status is not None and cache.get("p2_durable_submissions"):
             fill = lifecycle_targeted_fill(ctx, oid, order_status, cache)
             from p2_stream_worker import expected_fill_size
             expected = expected_fill_size(sys.modules[__name__], order_status)
+            if periodic_p2_deferred(ctx, cache, oid, order_status, fill):
+                continue
             if expected is not None and expected > 0 and fill is None:
                 continue
         # ``origSz > sz`` can also be caused by an in-place resize.  In P2,
@@ -9749,16 +9770,20 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
             oid = int(entry.get("oid"))
         except (TypeError, ValueError):
             continue
-        if oid in ctx["open_oids"]:
+        if oid in ctx["open_oids"] or periodic_p2_deferred(ctx, cache, oid):
             continue
         fill = ctx["fills_by_oid"].get(oid)
         order_status = None
         if fill is None or lifecycle_leg(entry) == 1:
             order_status = lifecycle_order_status_by_oid(ctx, oid)
+        if periodic_p2_deferred(ctx, cache, oid, order_status, fill):
+            continue
         if fill is None and order_status is not None and cache.get("p2_durable_submissions"):
             fill = lifecycle_targeted_fill(ctx, oid, order_status, cache)
             from p2_stream_worker import expected_fill_size
             expected = expected_fill_size(sys.modules[__name__], order_status)
+            if periodic_p2_deferred(ctx, cache, oid, order_status, fill):
+                continue
             if expected is not None and expected > 0 and fill is None:
                 continue
         status_name = grid_order_status_name(order_status)
@@ -12883,6 +12908,7 @@ def lifecycle_p10_topup_isolated_margin(
 
 def run_once(*, discover_positions: bool = False) -> None:
     from simple_hyper.rate_guard import RateGuard
+    p2_cutoff = time.time()
     rows = load_server_batch()
     recovered_manual_p3 = lifecycle_reconcile_manual_p3_inbox(rows)
     if recovered_manual_p3:
@@ -12931,6 +12957,7 @@ def run_once(*, discover_positions: bool = False) -> None:
     mids_cache: dict[tuple[str, str], dict[str, Any]] = {}
     grid_cache: dict[str, Any] = {
         "rate_guard": RateGuard(),
+        "p2_cutoff": p2_cutoff,
         "grid_rows": rows,
         "p2_durable_submissions": True,
         "p2_shared_leverage": True,
@@ -13007,7 +13034,7 @@ def run_once(*, discover_positions: bool = False) -> None:
             started = time.monotonic()
             try:
                 processed = has_ready(path) and process_one_locked(
-                    rows, sys.modules[__name__], path, outcome=outcome, runtime=runtime
+                    rows, sys.modules[__name__], path, outcome=outcome, runtime=runtime, cutoff=p2_cutoff
                 )
             except Exception as exc:
                 print(f"trail_worker: p2 inbox deferred={type(exc).__name__}")

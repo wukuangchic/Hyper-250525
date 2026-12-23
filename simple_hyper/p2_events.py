@@ -184,14 +184,34 @@ def refresh_fill_evidence(db: sqlite3.Connection, network: str, account: str, oi
                (*key, revision, time.time()))
 
 
-def claim(path: Path) -> dict[str, Any] | None:
+def after_cutoff(path, network, account, oid, cutoff, status=None, fill=None):
+    """Defer the entire OID if a newer revision or REST terminal event exists."""
+    if cutoff is None:
+        return False
+    wrapper = (status or {}).get("order") or {}
+    for timestamp in (wrapper.get("statusTimestamp"), (fill or {}).get("time")):
+        if timestamp and int(timestamp) >= cutoff * 1000:
+            return True
+    if not path.is_file():
+        return False
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        return db.execute("""SELECT 1 FROM events WHERE network=? AND account=?
+            AND oid=? AND received_at>=? LIMIT 1""",
+            (network, account.lower(), oid, cutoff)).fetchone() is not None
+
+
+def claim(path: Path, *, cutoff: float | None = None) -> dict[str, Any] | None:
     now, token = time.time(), uuid.uuid4().hex
     with session(path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("""
             SELECT * FROM jobs WHERE done=0 AND next_at<=? AND lease_until<=?
+            AND (? IS NULL OR NOT EXISTS (
+                SELECT 1 FROM events e WHERE e.network=jobs.network AND e.account=jobs.account
+                AND e.oid=jobs.oid AND e.received_at>=?
+            ))
             ORDER BY next_at, rowid LIMIT 1
-        """, (now, now)).fetchone()
+        """, (min(now, cutoff) if cutoff is not None else now, now, cutoff, cutoff)).fetchone()
         if row is None:
             return None
         db.execute("""
