@@ -18,7 +18,7 @@ from simple_hyper import p2_events as inbox
 P2_REALTIME_SUBMISSION_BUDGET_SECONDS = 20
 P2_REPAIR_CACHE_SECONDS = 30
 P2_DEFAULT_WORKERS = 6
-P2_CLIENT_REUSE_SECONDS = 60
+P2_CLIENT_REUSE_SECONDS = 30 * 60
 _repair_lock = threading.Lock()
 _repair_cache: dict[tuple, tuple[float, int, list]] = {}
 
@@ -304,7 +304,7 @@ def stream_has_complete_evidence(worker: Any, path: Path, job: dict) -> bool:
 def prepare_runtime_cache(worker: Any, runtime: dict, rows: list) -> dict:
     """Reuse SDK clients briefly while discarding all changing account snapshots."""
     now = time.monotonic()
-    if now - float(runtime.get("_created_at", 0)) >= P2_CLIENT_REUSE_SECONDS:
+    if "_created_at" not in runtime or now - float(runtime["_created_at"]) >= P2_CLIENT_REUSE_SECONDS:
         runtime.clear()
         runtime["_created_at"] = now
     retained = {k: runtime[k] for k in ("_created_at", "clients", "shared_worker_clients", "perp_assets")
@@ -473,11 +473,20 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     cache["p2_submit_deadline"] = time.monotonic() + P2_REALTIME_SUBMISSION_BUDGET_SECONDS
     if outcome is not None:
         outcome["refresh"] = True
+    cache["p2_stage_ms"] = {}
     lifecycle_started = time.monotonic()
     worker.lifecycle_process_fills(row, ctx, cache, {oid})
     lifecycle_elapsed = time.monotonic() - lifecycle_started
+    save_started = time.monotonic()
     worker.save_server_batch(rows)
+    api_ms = {}
+    for item in cache.get("api_stats", {}).values():
+        method = item["method"]
+        api_ms[method] = round(api_ms.get(method, 0) + item["total_ms"], 1)
     worker.audit_grid_action("p2_processing_timing", oid=oid, coin=row.get("coin"),
+                             runner="periodic" if outcome is not None else "stream",
+                             final_save_ms=round((time.monotonic() - save_started) * 1000, 1),
+                             stage_ms=cache["p2_stage_ms"], api_ms=api_ms,
                              context_ms=round(context_elapsed * 1000, 1),
                              context_read_ms=cache.get("p2_context_read_ms", {}),
                              lifecycle_ms=round(lifecycle_elapsed * 1000, 1),
@@ -510,6 +519,9 @@ def process_one_locked(
                             else None))
     except Exception as exc:
         # Do not include payloads, credentials or signed requests in errors.
+        # Discard the failed client only. Durable intents still require reconciliation.
+        if runtime is not None:
+            runtime.clear()
         label = retry_label(exc)
         if rate_guard is not None:
             status = getattr(exc, "status_code", None) or getattr(exc, "code", None)

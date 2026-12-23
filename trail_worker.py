@@ -9466,6 +9466,19 @@ def lifecycle_record_p2_fill(
         return False
 
 
+@contextmanager
+def p2_stage(cache, name):
+    timings = cache.get("p2_stage_ms")
+    if timings is None:
+        yield
+        return
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[name] = round(timings.get(name, 0) + (time.monotonic() - started) * 1000, 1)
+
+
 def lifecycle_process_fills(
     row: dict[str, Any],
     ctx: dict[str, Any],
@@ -9486,7 +9499,8 @@ def lifecycle_process_fills(
         if is_reconciled_history(entry):
             continue
         if bool(entry.get("replacement_pending")):
-            net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
+            with p2_stage(cache, "chain"):
+                net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
             net_size_before_by_entry[id(entry)] = net_size_before
             if net_size_before is not None:
                 expected_leg = (
@@ -9509,7 +9523,8 @@ def lifecycle_process_fills(
         if oid in ctx["open_oids"]:
             continue
         fill = ctx["fills_by_oid"].get(oid)
-        net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
+        with p2_stage(cache, "chain"):
+            net_size_before = lifecycle_chain_net_size_before_order(entry, cache)
         net_size_before_by_entry[id(entry)] = net_size_before
         if net_size_before is not None:
             expected_leg = (
@@ -9564,7 +9579,8 @@ def lifecycle_process_fills(
         if cache.get("p2_durable_submissions") and not lifecycle_record_p2_fill(row, source, ctx, cache):
             continue
         if cache.get("p2_durable_submissions"):
-            before = lifecycle_chain_net_size_before_order(source, cache)
+            with p2_stage(cache, "chain"):
+                before = lifecycle_chain_net_size_before_order(source, cache)
             net_size_before_by_entry[id(source)] = before
             if before is not None:
                 source["grid_leg"] = 0 if abs(before) <= Decimal("0.000000000001") else 1
@@ -9698,7 +9714,8 @@ def lifecycle_process_fills(
         set_grid_order_reduce_only(child, replacement_reduces_position)
         if replacement_reduces_position:
             child["zero_target_reduce_only"] = True
-        lifecycle_ensure_context_book(ctx, cache)
+        with p2_stage(cache, "book"):
+            lifecycle_ensure_context_book(ctx, cache)
         if cache.get("p2_durable_submissions"):
             cache["p2_submission_source"] = source
         try:
@@ -9899,7 +9916,8 @@ def lifecycle_process_anomalies(row: dict[str, Any], ctx: dict[str, Any], cache:
 def persist_lifecycle_intent(cache: dict[str, Any]) -> None:
     rows = cache.get("grid_rows")
     if isinstance(rows, list):
-        save_server_batch(rows)
+        with p2_stage(cache, "intent_save"):
+            save_server_batch(rows)
 
 
 def lifecycle_birth_intents(row: dict[str, Any]) -> list[dict[str, Any]]:

@@ -210,6 +210,28 @@ class DurableSubmissionTests(unittest.TestCase):
 
 
 class LedgerAndDispatchTests(unittest.TestCase):
+    def test_client_expiry_and_failure(self):
+        runtime = {"_created_at": 10, "clients": {}, "books": {"old": 1}}
+        with patch.object(stream.time, "monotonic", return_value=1809):
+            stream.prepare_runtime_cache(worker, runtime, [])
+        self.assertIn("clients", runtime)
+        self.assertNotIn("books", runtime)
+        with patch.object(stream.time, "monotonic", return_value=1810):
+            stream.prepare_runtime_cache(worker, runtime, [])
+        self.assertNotIn("clients", runtime)
+        with patch.object(stream, "process_job_locked", side_effect=ConnectionError), patch.object(inbox, "settle") as settle:
+            stream.process_one_locked([], worker, Path(__file__), {"oid": 1}, runtime=runtime)
+        self.assertFalse(runtime)
+        self.assertFalse(settle.call_args.kwargs["done"])
+
+    def test_stage_timing_includes_repeated_calls(self):
+        cache = {"p2_stage_ms": {}}
+        with patch.object(worker.time, "monotonic", side_effect=[1, 2, 3, 5]):
+            for _ in range(2):
+                with worker.p2_stage(cache, "chain"):
+                    pass
+        self.assertEqual(cache["p2_stage_ms"]["chain"], 3000)
+
     def test_already_committed_fill_does_not_write_ledger_twice(self):
         source = {"oid": 9, "economic_chain_id": "chain"}
         ctx = {"order_status_by_oid": {9: status()}}
