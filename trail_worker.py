@@ -118,6 +118,7 @@ GRID_ROE_STOP_THRESHOLD = Decimal("-0.40")
 GRID_SURVIVAL_ACTIVE_ORDERS_PER_SIDE = 1
 GRID_WITHDRAWABLE_REDUCE_ONLY_THRESHOLD = Decimal("5")
 GRID_WITHDRAWABLE_PAUSE_THRESHOLD = Decimal("10")
+GRID_P1_WITHDRAWABLE_THRESHOLD = Decimal("1")
 GRID_LIFECYCLE_VERSION = 2
 GRID_LEGACY_PAUSE_STATUS = "legacy_pause"
 GRID_MARGIN_STATUS = "margin"
@@ -668,6 +669,8 @@ def raw_action_limit_deficit(cache: dict[str, Any] | None) -> int:
 
 
 def lifecycle_p3_restore_allowed(cache: dict[str, Any] | None) -> bool:
+    if cache and cache.get("lifecycle_p1_cancelled"):
+        return False
     return raw_action_limit_deficit(cache) <= GRID_P3_MAX_RAW_DEFICIT
 
 
@@ -8226,6 +8229,27 @@ def lifecycle_terminal_candidate(
     return candidate_row, entry
 
 
+def lifecycle_p1_position_size(ctx: dict[str, Any]) -> Decimal | None:
+    """Only query the selected candidate's DEX. A failed read isn't a flat position."""
+    state = ctx["info"].user_state(ctx["account"], dex=ctx["dex"])
+    if not isinstance(state, dict) or not isinstance(state.get("assetPositions"), list):
+        return None
+    for item in state["assetPositions"]:
+        position = item.get("position") if isinstance(item, dict) else None
+        if not isinstance(position, dict) or not position.get("coin"):
+            return None
+        coin = str(position["coin"])
+        if ctx["dex"] and ":" not in coin:
+            coin = f"{ctx['dex']}:{coin}"
+        if position_matches_coin(coin, ctx["coin"]):
+            try:
+                size = decimal_or_none(position.get("szi"))
+            except InvalidOperation:
+                return None
+            return size if size is not None and size.is_finite() else None
+    return Decimal("0")
+
+
 def lifecycle_cancel_terminal_entry(
     exchange: Any,
     coin: str,
@@ -8233,7 +8257,7 @@ def lifecycle_cancel_terminal_entry(
     entry: dict[str, Any],
     now: int,
     cache: dict[str, Any],
-    position_size: Decimal = Decimal("0"),
+    position_size: Decimal,
 ) -> bool:
     try:
         oid = int(entry["oid"])
@@ -8253,6 +8277,8 @@ def lifecycle_cancel_terminal_entry(
         entry["terminal_cancel_attempted_at"] = now
         return False
 
+    # Only confirmed cancellations block P3. The cache lasts one worker round.
+    cache["lifecycle_p1_cancelled"] = True
     # P1 cancels a non-reduce-only leg to release margin, but that does not
     # complete its economic chain. Preserve the order as P3 debt so it can be
     # restored when the P3 budget allows, instead of silently dropping it.
@@ -8286,6 +8312,8 @@ def lifecycle_cancel_terminal_entry(
     audit_grid_action(
         "grid_p1_terminal_cancel_requeued",
         coin=coin,
+        position_size=decimal_to_plain(position_size),
+        withdrawable=row.get("account_usdc_withdrawable"),
         grid_id=row.get("id"),
         economic_chain_id=chain_id,
         cancelled_oid=oid,
@@ -11545,7 +11573,11 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
     elif phase == GRID_LIFECYCLE_PHASE_P1:
         account_key = lifecycle_row_account_key(row, ctx["network"], ctx["account"])
         attempted = cache.setdefault("lifecycle_p1_accounts", set())
-        if ctx["withdrawable"] is not None and ctx["withdrawable"] < GRID_WITHDRAWABLE_PAUSE_THRESHOLD and account_key not in attempted:
+        if (
+            ctx["withdrawable"] is not None
+            and ctx["withdrawable"] < GRID_P1_WITHDRAWABLE_THRESHOLD
+            and account_key not in attempted
+        ):
             candidate = lifecycle_terminal_candidate(
                 cache.get("grid_rows") or [row],
                 ctx["network"],
@@ -11553,12 +11585,16 @@ def maintain_grid(row: dict[str, Any], cache: dict[str, Any] | None = None) -> t
                 cache,
             )
             if candidate is not None and candidate[0] is row:
-                attempted.add(account_key)
                 candidate_row, entry = candidate
                 candidate_coin = str(candidate_row.get("coin") or ctx["coin"])
+                position_size = lifecycle_p1_position_size(ctx)
+                if position_size is None:
+                    audit_grid_action("grid_p1_position_unavailable", coin=candidate_coin)
+                    return row, changed
+                attempted.add(account_key)
                 if lifecycle_cancel_terminal_entry(
                     ctx["exchange"], candidate_coin, candidate_row, entry,
-                    ctx["now"], cache, ctx["position_size"],
+                    ctx["now"], cache, position_size,
                 ):
                     counters["p1_requeued"] = int(counters.get("p1_requeued") or 0) + 1
                     changed = True
@@ -13107,6 +13143,9 @@ def run_once(*, discover_positions: bool = False) -> None:
                 continue
         if phase == GRID_LIFECYCLE_PHASE_P3:
             if not lifecycle_p3_restore_allowed(grid_cache):
+                if grid_cache.get("lifecycle_p1_cancelled"):
+                    print("trail_worker: p3 restore skipped reason=p1_cancelled")
+                    continue
                 print(
                     "trail_worker: p3 restore skipped "
                     f"raw_deficit={raw_action_limit_deficit(grid_cache)} "

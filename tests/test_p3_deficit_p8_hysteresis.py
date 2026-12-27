@@ -6,6 +6,35 @@ import trail_worker as worker
 
 
 class RestoreBudgetTests(unittest.TestCase):
+    def test_p1_success_blocks_entire_p3_phase_for_one_round_only(self):
+        rows = [{"type": "grid", "status": "active", "coin": coin,
+                 "levels": [{"status": worker.GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": n}]}
+                for n, coin in enumerate(("BTC", "xyz:JPY"), 1)]
+        phases = []
+
+        def maintain(row, cache):
+            phase = cache["grid_action_phase"]
+            phases.append(phase)
+            cache["action_limit_headroom"] = 20000
+            if phase == "p1" and row is rows[0] and first_round:
+                cache["lifecycle_p1_cancelled"] = True
+            return row, False
+
+        with patch("trail_worker.load_server_batch", return_value=rows), \
+             patch("trail_worker.maintain_grid", side_effect=maintain), \
+             patch("trail_worker.prune_done_rows", return_value=(rows, False)), \
+             patch("trail_worker.prune_grid_level_history", return_value=False), \
+             patch("trail_worker.save_server_batch"):
+            first_round = True
+            worker.run_once()
+            self.assertNotIn("p3", phases)
+            self.assertIn("p4", phases)
+            self.assertIn("p7", phases)
+            first_round = False
+            phases.clear()
+            worker.run_once()
+            self.assertEqual(phases.count("p3"), 2)
+
     def test_worker_skips_only_p3_when_headroom_is_low(self):
         rows = [{"type": "grid", "status": "active", "coin": "BTC",
                  "levels": [{"status": worker.GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 1}]}]

@@ -7,7 +7,7 @@ from argparse import Namespace
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hl_order import (
     GRID_TARGET_ORDERS_PER_SIDE,
@@ -119,6 +119,7 @@ from trail_worker import (
     lifecycle_p3_p7_projection,
     lifecycle_p3_failure_is_unknown,
     lifecycle_p3_restore_budget,
+    lifecycle_p3_restore_allowed,
     lifecycle_accumulate_p8_partial_debt,
     lifecycle_process_p8,
     lifecycle_process_p5_restructure,
@@ -557,6 +558,8 @@ class GridAvgTests(unittest.TestCase):
         }
         mkts_exchange = FakeExchange()
         xyz_exchange = FakeExchange()
+        info = Mock()
+        info.user_state.return_value = {"assetPositions": []}
         cache = {
             "grid_action_phase": "p1", "grid_rows": [ustech, jpy],
             "action_limit_headroom": 100,
@@ -567,10 +570,10 @@ class GridAvgTests(unittest.TestCase):
                 "network": "mainnet", "account": "0xabc", "coin": row["coin"],
                 "asset": {"szDecimals": 2, "maxLeverage": 20},
                 "exchange": mkts_exchange if row is ustech else xyz_exchange,
-                "info": object(), "now": 123, "now_ms": 123000,
+                "info": info, "dex": row["dex"], "now": 123, "now_ms": 123000,
                 "position_size": Decimal("0"), "position_value": Decimal("0"),
                 "current_mid": Decimal("100"), "best_bid": Decimal("99.9"),
-                "best_ask": Decimal("100.1"), "withdrawable": Decimal("1"),
+                "best_ask": Decimal("100.1"), "withdrawable": Decimal("0.99"),
                 "liquidation_px": None, "open_orders": [], "open_oids": {9},
                 "fills_by_oid": {},
             }
@@ -588,8 +591,48 @@ class GridAvgTests(unittest.TestCase):
         self.assertEqual(len(jpy["levels"]), 1)
         self.assertEqual(jpy_entry["status"], GRID_CHAIN_DEBT_STATUS)
         self.assertEqual(jpy_entry["p3_queue_reason"], "P1 撤单释放保证金，原单排队恢复")
-        self.assertEqual(jpy_entry["status"], GRID_CHAIN_DEBT_STATUS)
-        self.assertEqual(jpy_entry["p3_queue_reason"], "P1 撤单释放保证金，原单排队恢复")
+        info.user_state.assert_called_once_with("0xabc", dex="xyz")
+        self.assertTrue(cache["lifecycle_p1_cancelled"])
+
+    def test_p1_live_context_threshold_direction_and_confirmed_cancel_only(self) -> None:
+        for balance, position, success, expected_seq in (
+            ("1", "-0.5", True, None),
+            ("1.01", "-0.5", True, None),
+            ("0.999", "-0.5", True, 3),
+            ("0", "0.5", True, 10),
+            ("0.5", None, True, 10),
+            ("0.5", "-0.5", False, None),
+            ("0.5", "invalid", True, None),
+        ):
+            with self.subTest(balance=balance, position=position, success=success):
+                info, exchange = Mock(), Mock()
+                info.meta.return_value = {"universe": [{"name": "BTC", "szDecimals": 5, "maxLeverage": 20}]}
+                info.spot_user_state.return_value = {"balances": [{"token": 0, "total": balance, "hold": "0"}]}
+                info.user_state.return_value = {"assetPositions": [] if position is None else [
+                    {"position": {"coin": "BTC", "szi": position}}]}
+                exchange.bulk_cancel.return_value = {"status": "ok", "response": {"data": {
+                    "statuses": ["success" if success else {"error": "not cancelled"}]}}}
+                entry = {"oid": 7, "status": "active", "side": "sell", "size": "0.01",
+                         "price": "49000", "economic_chain_id": "chain-A", "grid_leg": 0}
+                row = {"type": "grid", "status": "active", "grid_lifecycle_version": 2,
+                       "coin": "BTC", "account": "acct", "position_size": "0",
+                       "levels": [entry, {"status": GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 4},
+                                  {"status": GRID_CHAIN_DEBT_STATUS, "p3_queue_seq": 9}]}
+                cache = {"grid_action_phase": "p1", "grid_rows": [row], "action_limit_headroom": 20000}
+                with (
+                    patch("trail_worker.build_clients", return_value=(info, exchange, "acct", "signer", {})),
+                    patch("trail_worker.precheck_action_limit"),
+                    patch("trail_worker.lifecycle_chain_net_size", return_value=Decimal("0")),
+                    patch("trail_worker.audit_grid_action"),
+                ):
+                    maintain_grid(row, cache)
+                self.assertEqual(info.user_state.call_count, int(Decimal(balance) < 1))
+                self.assertEqual(exchange.bulk_cancel.call_count, int(Decimal(balance) < 1 and position != "invalid"))
+                self.assertEqual(entry.get("p3_queue_seq"), expected_seq)
+                self.assertEqual(entry["status"], GRID_CHAIN_DEBT_STATUS if expected_seq else "active")
+                self.assertEqual(entry["oid"], None if expected_seq else 7)
+                self.assertEqual((entry["economic_chain_id"], entry["size"]), ("chain-A", "0.01"))
+                self.assertEqual(lifecycle_p3_restore_allowed(cache), expected_seq is None)
 
     def test_raw_deficit_preserves_negative_headroom(self) -> None:
         self.assertEqual(raw_action_limit_deficit({"action_limit_headroom": 101}), -101)
