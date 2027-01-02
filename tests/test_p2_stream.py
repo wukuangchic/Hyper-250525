@@ -117,6 +117,66 @@ class InboxTests(unittest.TestCase):
         with stream.closing(inbox.connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM fill_evidence").fetchone()[0], 0)
 
+    def test_clipped_short_close_survives_unknown_oid_and_duplicate_delivery(self):
+        event = {"order": {"oid": 9, "coin": "BTC", "side": "B", "reduceOnly": True,
+                           "origSz": "0.3", "sz": "0"}, "status": "filled", "statusTimestamp": 1002}
+        trades = [dict(fill(), startPosition="-0.2", dir="Close Short"),
+                  dict(fill(tid=2, px="102"), startPosition="-0.1", dir="Close Short")]
+        inbox.ingest(self.path, "mainnet", "a", "order", [event])
+        inbox.ingest(self.path, "mainnet", "a", "fill", trades[:1])
+        with stream.closing(inbox.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fill_evidence").fetchone()[0], 0)
+        self.assertEqual(inbox.ingest(self.path, "mainnet", "a", "fill", trades), 1)
+        with stream.closing(inbox.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fill_evidence").fetchone()[0], 1)
+        job = inbox.claim(self.path)
+        job["prepared_status"] = {"status": "unknownOid"}
+        source = {"oid": 9, "status": "active", "size": "0.3", "side": "buy",
+                  "reduce_only": True, "economic_chain_id": "chain"}
+        row = {"type": "grid", "status": "active", "coin": "BTC", "account": "a",
+               "levels": [source]}
+        ctx = {"account": "a", "coin": "BTC", "open_oids": set(), "fills_by_oid": {}}
+        def process(r, context, cache, targets):
+            self.assertTrue(worker.lifecycle_record_p2_fill(r, source, context, cache))
+            r["levels"].remove(source)
+        with patch.object(stream, "local_ledger_fills", return_value=trades[::-1]), \
+             patch.object(stream, "shared_repair_fills") as repair, \
+             patch.object(stream, "record_fills_in_ledger") as ledger, \
+             patch.object(worker, "lifecycle_context", return_value=ctx), \
+             patch.object(worker, "save_server_batch"), patch.object(worker, "audit_grid_action"), \
+             patch.object(worker, "lifecycle_process_fills", side_effect=process) as dispatch:
+            for _ in range(2):
+                self.assertTrue(stream.process_job_locked([row], worker, self.path, job))
+        repair.assert_not_called()
+        ledger.assert_called_once()
+        self.assertEqual(len(ledger.call_args.args[2]), 2)
+        dispatch.assert_called_once()
+        self.assertEqual(source["filled_size"], "0.2")
+        self.assertEqual(source["fill"]["px"], "101")
+        self.assertEqual(source["fill"]["fee"], "0.02")
+
+    def test_clipped_close_requires_terminal_matching_position_evidence(self):
+        response = status()
+        event = response["order"]
+        event["statusTimestamp"] = 1001
+        event["order"].update(side="A", reduceOnly=True)
+        trade = dict(fill(), side="A", startPosition="0.1", dir="Close Long")
+        self.assertTrue(inbox.reduce_only_full_close(event, [trade, trade]))
+        for change in ({"startPosition": "0.11"}, {"startPosition": "-0.1"}, {"startPosition": None},
+                       {"startPosition": "NaN"}, {"time": 999}, {"fee": None}, {"tid": None},
+                       {"oid": 8}, {"coin": "ETH"}, {"side": "B"}, {"dir": "Open Short"}):
+            with self.subTest(change=change):
+                self.assertIsNone(stream.confirmed_order_fill(worker, response, [dict(trade, **change)]))
+        for change in ({"reduceOnly": False}, {"reduceOnly": "false"}, {"sz": "0.01"}):
+            modified = dict(event, order=dict(event["order"], **change))
+            self.assertFalse(inbox.reduce_only_full_close(modified, [trade]))
+        for name in ("open", "canceled", "reduceOnlyCanceled"):
+            self.assertFalse(inbox.reduce_only_full_close(dict(event, status=name), [trade]))
+        self.assertFalse(inbox.reduce_only_full_close(event, [trade, dict(trade, px="101")]))
+        earlier = dict(trade, startPosition="0.25", tid=2, time=1000)
+        self.assertFalse(inbox.reduce_only_full_close(event, [trade, earlier]))
+        self.assertTrue(inbox.reduce_only_full_close(event, [trade, dict(earlier, startPosition="0.2", time=1001)]))
+
     def test_health_requires_matching_account_and_recent_full_scan(self):
         accounts = {("mainnet", "0xabc")}
         inbox.mark_health(self.path, "mainnet", "0xABC", connected=True)

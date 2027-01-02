@@ -691,6 +691,40 @@ class GridAvgTests(unittest.TestCase):
         self.assertTrue(exchange.request[-1])
         self.assertEqual(info.book_calls, 1)
 
+    def test_p2_periodic_clipped_close_uses_execution_and_preserves_chain(self):
+        source = {"oid": 9, "side": "sell", "is_buy": False, "status": "active", "grid_leg": 1,
+                  "economic_chain_id": "chain", "reduce_only": True, "size": "0.3", "price": "100"}
+        row = {"gap_rate": "0.01", "min_order_value": "10", "levels": [source]}
+        response = {"status": "order", "order": {"status": "filled", "statusTimestamp": 1001,
+                    "order": {"oid": 9, "coin": "BTC", "side": "A", "origSz": "0.3",
+                              "sz": "0", "reduceOnly": True}}}
+        trade = {"oid": 9, "coin": "BTC", "side": "A", "tid": 23, "time": 1001, "px": "100",
+                 "sz": "0.2", "startPosition": "0.2", "dir": "Close Long", "fee": "0.01"}
+        ctx = {"network": "mainnet", "coin": "BTC", "asset": {"szDecimals": 2, "maxLeverage": 20},
+               "now": 123, "position_size": Decimal("0"), "current_mid": Decimal("100"),
+               "best_bid": None, "best_ask": None, "open_orders": [], "order_status_by_oid": {9: response},
+               "open_oids": set(), "fills_by_oid": {}, "info": Mock(), "account": "a", "exchange": Mock()}
+        cache = {"p2_durable_submissions": True}
+        with patch("p2_stream_worker.local_ledger_fills", return_value=[trade]), \
+             patch("p2_stream_worker.local_event_fills", return_value=[trade]), \
+             patch("p2_stream_worker.shared_repair_fills") as repair, \
+             patch("p2_stream_worker.record_fills_in_ledger") as ledger, \
+             patch("trail_worker.lifecycle_chain_net_size_before_order", return_value=Decimal("0.3")), \
+             patch("trail_worker.lifecycle_ensure_context_book"), patch("trail_worker.audit_grid_action"), \
+             patch("trail_worker.lifecycle_submit_order", return_value="submitted") as submit:
+            self.assertEqual(lifecycle_process_fills(row, ctx, cache), (1, True))
+            self.assertEqual(lifecycle_process_fills(row, ctx, cache, {9}), (0, False))
+        repair.assert_not_called()
+        ledger.assert_called_once()
+        self.assertEqual(ledger.call_args.args[2], [trade])
+        submit.assert_called_once()
+        child, = row["levels"]
+        self.assertEqual((child["side"], child["size"], child["source_oid"]), ("buy", "0.2", 9))
+        self.assertEqual(child["economic_chain_id"], "chain")
+        self.assertEqual(child["grid_leg"], 1)  # Account flat does not imply chain flat.
+        self.assertNotIn("p8_partial_debts", row)
+        self.assertNotIn("partial_unfilled_size", source)
+
     def test_p2_replacement_keeps_bundle_chain_manifest(self) -> None:
         class FakeInfo:
             def l2_snapshot(self, coin):

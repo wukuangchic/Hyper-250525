@@ -9447,15 +9447,11 @@ def lifecycle_record_p2_fill(
     row: dict[str, Any], source: dict[str, Any], ctx: dict[str, Any], cache: dict[str, Any]
 ) -> bool:
     """Require complete exchange fills and a committed ledger entry before replacement."""
-    from p2_stream_worker import expected_fill_size, record_fills_in_ledger
-    from simple_hyper.p2_events import aggregate_fills
+    from p2_stream_worker import confirmed_order_fill, record_fills_in_ledger
 
     try:
         oid = int(source["oid"])
         response = lifecycle_order_status_by_oid(ctx, oid)
-        expected = expected_fill_size(sys.modules[__name__], response)
-        if expected is None or expected <= 0:
-            return False
         if "p2_event_raw_fills" in cache:
             raw = cache["p2_event_raw_fills"]
         elif oid in ctx.get("targeted_raw_fills", {}):
@@ -9467,13 +9463,14 @@ def lifecycle_record_p2_fill(
             if not raw:
                 lifecycle_targeted_fill(ctx, oid, response, cache)
                 raw = ctx.get("targeted_raw_fills", {}).get(oid, [])
-        merged = aggregate_fills(raw)
-        if not merged or decimal_or_none(merged.get("sz")) != expected:
+        merged = confirmed_order_fill(sys.modules[__name__], response, raw, source)
+        if not merged:
             return False
         economic_chain_id(row, source)
         if oid not in cache.get("p2_committed_fill_oids", set()):
             record_fills_in_ledger(sys.modules[__name__], source, raw)
         source["fill"] = merged
+        source["filled_size"] = merged["sz"]
         cache.pop("lifecycle_economic_chain_accounting", None)
         cache.pop("lifecycle_economic_chain_fill_oids", None)
         return True

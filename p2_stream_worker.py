@@ -64,7 +64,8 @@ def targeted_order_fills(worker: Any, ctx: dict, oid: int, response: dict, cache
     network = str(ctx.get("network") or "mainnet")
     account = str(ctx["account"])
     coin = str(ctx["coin"])
-    key = (network, account.lower(), coin, oid, str(expected))
+    key = (network, account.lower(), coin, oid, str(expected), worker.grid_order_status_name(response),
+           order_data(response).get("reduceOnly") is True, response["order"].get("statusTimestamp"))
     resolved = cache.setdefault("targeted_order_fills", {})
     if key in resolved:
         return resolved[key]
@@ -87,8 +88,7 @@ def targeted_order_fills(worker: Any, ctx: dict, oid: int, response: dict, cache
         trades = unique(items)
         if any(f.get("fee") is None for f in trades):
             return False
-        merged = inbox.aggregate_fills(trades)
-        return merged is not None and worker.decimal_or_none(merged.get("sz")) == expected
+        return confirmed_order_fill(worker, response, trades) is not None
 
     fills = matching(local_ledger_fills(worker, oid, coin))
     fills += matching(local_event_fills(inbox_path(), network, account, oid))
@@ -186,6 +186,7 @@ def order_data(response: Any) -> dict[str, Any]:
 
 
 def expected_fill_size(worker: Any, response: Any) -> Any:
+    """Nominal execution. Only confirmed_order_fill can accept a clipped close."""
     data = order_data(response)
     original = worker.decimal_or_none(data.get("origSz"))
     remaining = worker.decimal_or_none(data.get("sz"))
@@ -195,6 +196,27 @@ def expected_fill_size(worker: Any, response: Any) -> Any:
     if worker.grid_order_status_is_cancelled(response) and original is not None and remaining is not None:
         return original - remaining
     return None
+
+
+def confirmed_order_fill(worker: Any, response: dict, fills: list[dict], source: dict | None = None):
+    """Use the same execution proof for streaming, REST repair and ledger commit."""
+    expected = expected_fill_size(worker, response)
+    merged = inbox.aggregate_fills(fills)
+    if expected is None or not expected.is_finite() or expected <= 0 or not merged:
+        return None
+    actual = worker.decimal_or_none(merged["sz"])
+    if actual == expected:
+        return merged
+    if actual is None or actual > expected or not inbox.reduce_only_full_close(response["order"], fills):
+        return None
+    order = order_data(response)
+    if source is not None and (
+        source.get("side") != ("buy" if order["side"] == "B" else "sell")
+        or worker.decimal_or_none(source.get("size")) != expected
+        or str(source.get("oid", order["oid"])) != str(order["oid"])
+    ):
+        return None
+    return merged
 
 
 P2_UNKNOWN_OID_RETRY_SECONDS = 3600
@@ -268,8 +290,8 @@ def complete_terminal_evidence(worker: Any, path: Path, job: dict, row: dict, so
     fills = list(trades.values())
     if not fills or any(f.get("fee") is None for f in fills):
         return None
-    merged = inbox.aggregate_fills(fills)
-    if merged is None or worker.decimal_or_none(merged.get("sz")) != expected:
+    merged = confirmed_order_fill(worker, response, fills, source)
+    if merged is None:
         return None
     return response, fills, merged
 
@@ -388,15 +410,12 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
                 response = prepare_order_status(job)
         if str(response.get("status") or "").lower() == "unknownoid":
             fallback = terminal_event_status(worker, path, job, row, source)
-            expected = expected_fill_size(worker, fallback)
             fills = inbox.fills_for(path, job) + local_ledger_fills(worker, oid, str(row.get("coin") or ""))
             side = "B" if source.get("side") == "buy" else "A"
             fills = [f for f in fills if str(f.get("oid")) == str(oid)
                      and str(f.get("side") or "").upper() == side
                      and worker.fill_matches_coin(str(f.get("coin") or ""), str(row.get("coin") or ""))]
-            aggregate = inbox.aggregate_fills(fills)
-            actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
-            if fallback is None or expected is None or expected <= 0 or actual != expected:
+            if fallback is None or confirmed_order_fill(worker, fallback, fills, source) is None:
                 job["_unknown_oid_deferred"] = True
                 return False
             response = fallback
@@ -455,9 +474,8 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
     if used_terminal_event:
         side = "B" if source.get("side") == "buy" else "A"
         fills = [f for f in fills if str(f.get("side") or "").upper() == side]
-    aggregate = inbox.aggregate_fills(fills)
-    actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
-    if actual != expected:
+    aggregate = confirmed_order_fill(worker, response, fills, source)
+    if aggregate is None:
         # Reconnects can miss fills. Widen only when the smaller window
         # cannot prove the full executed size. Never submit on partial evidence.
         start, end = repair_window(response, source, int(job.get("attempts") or 0),
@@ -465,9 +483,8 @@ def process_job_locked(rows: list[dict[str, Any]], worker: Any, path: Path, job:
         recent = shared_repair_fills(ctx, start, end, job["network"])
         fills += [f for f in recent if isinstance(f, dict) and str(f.get("oid")) == str(oid)
                   and worker.fill_matches_coin(str(f.get("coin") or ""), ctx["coin"])]
-        aggregate = inbox.aggregate_fills(fills)
-        actual = worker.decimal_or_none(aggregate.get("sz")) if aggregate else None
-    if aggregate is None or actual != expected:
+        aggregate = confirmed_order_fill(worker, response, fills, source)
+    if aggregate is None:
         return False
     if cutoff is not None and inbox.after_cutoff(path, job["network"], job["account"], oid, cutoff, response, aggregate):
         return False

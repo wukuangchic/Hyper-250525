@@ -135,6 +135,51 @@ def ingest(path: Path, network: str, account: str, kind: str, payloads: list[dic
     return count
 
 
+def reduce_only_full_close(event: dict, fills: list[dict]) -> bool:
+    """Prove a smaller execution from the exchange terminal event and signed positions."""
+    try:
+        order = event["order"]
+        side = order["side"]
+        original = Decimal(str(order["origSz"]))
+        terminal = int(event["statusTimestamp"])
+        if (event["status"] != "filled" or order.get("reduceOnly") is not True
+                or side not in ("A", "B") or not order["coin"] or not order["oid"]
+                or not original.is_finite() or original <= 0 or Decimal(str(order["sz"])) != 0
+                or terminal <= 0 or not fills):
+            return False
+        # In units of the position being closed, both sides must descend to zero.
+        sign, direction = (1, "Close Long") if side == "A" else (-1, "Close Short")
+        trades = {}
+        for fill in fills:
+            if (str(fill["oid"]) != str(order["oid"]) or fill["coin"] != order["coin"]
+                    or fill["side"] != side or fill.get("dir", direction) != direction
+                    or fill.get("tid") in (None, "")):
+                return False
+            tid = str(fill["tid"])
+            start = sign * Decimal(str(fill["startPosition"]))
+            size = Decimal(str(fill["sz"]))
+            price = Decimal(str(fill["px"]))
+            fee = Decimal(str(fill["fee"]))
+            timestamp = int(fill["time"])
+            if (not all(n.is_finite() for n in (start, size, price, fee))
+                    or not 0 < size <= start < original or price <= 0
+                    or not 0 < timestamp <= terminal or timestamp < int(order.get("timestamp") or 0)):
+                return False
+            trade = (timestamp, -start, size, price, fee)
+            if trades.setdefault(tid, trade) != trade:
+                return False
+        # Same-millisecond trades can arrive out of order. Validate the whole
+        # position sequence rather than comparing the first position to one fill.
+        remaining = None
+        for timestamp, negative_start, size, _, _ in sorted(trades.values()):
+            if remaining is not None and remaining != -negative_start:
+                return False
+            remaining = -negative_start - size
+        return remaining == 0 and timestamp == terminal
+    except (KeyError, ValueError, TypeError, InvalidOperation, AttributeError, OverflowError):
+        return False
+
+
 def refresh_fill_evidence(db: sqlite3.Connection, network: str, account: str, oid: int) -> None:
     """Confirm complete exchange trades from the feed, without touching trading state."""
     key = (network, account, oid)
@@ -155,10 +200,12 @@ def refresh_fill_evidence(db: sqlite3.Connection, network: str, account: str, oi
                 or not remaining.is_finite() or original <= 0 or remaining != 0):
             raise ValueError()
         trades = {}
+        fills = []
         for r in rows:
             if r["kind"] != "fill":
                 continue
             fill = json.loads(r["payload"])
+            fills.append(fill)
             if (str(fill.get("oid")) != str(oid) or fill.get("coin") != coin
                     or fill.get("side") != side or fill.get("tid") is None or fill.get("fee") is None):
                 raise ValueError()
@@ -171,7 +218,8 @@ def refresh_fill_evidence(db: sqlite3.Connection, network: str, account: str, oi
             if tid in trades and trades[tid] != size:
                 raise ValueError()
             trades[tid] = size
-        if not trades or sum(trades.values(), Decimal(0)) != original:
+        if not trades or (sum(trades.values(), Decimal(0)) != original
+                          and not reduce_only_full_close(event, fills)):
             raise ValueError()
     except (ValueError, TypeError, InvalidOperation, AttributeError, OverflowError):
         db.execute("DELETE FROM fill_evidence WHERE network=? AND account=? AND oid=?", key)
